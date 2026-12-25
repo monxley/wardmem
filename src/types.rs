@@ -49,6 +49,7 @@ pub enum OriginKind {
     Email,
     ExternalAgent,
     ManualEdit,
+    Imported,
 }
 
 impl OriginKind {
@@ -60,6 +61,7 @@ impl OriginKind {
             Self::Email => "email",
             Self::ExternalAgent => "external_agent",
             Self::ManualEdit => "manual_edit",
+            Self::Imported => "imported",
         }
     }
 
@@ -71,6 +73,7 @@ impl OriginKind {
             "email" => Ok(Self::Email),
             "external_agent" => Ok(Self::ExternalAgent),
             "manual_edit" => Ok(Self::ManualEdit),
+            "imported" => Ok(Self::Imported),
             other => Err(Error::InvalidOrigin(other.to_string())),
         }
     }

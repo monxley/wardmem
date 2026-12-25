@@ -1,0 +1,23 @@
+# Example wardgate policy for a wardmem upstream.
+# Default deny. Clients may search, read, inspect history, verify, and propose.
+# Promote, revoke, export, reindex, and verified writes stay blocked here;
+# the owner performs those through the local wardmem CLI.
+version: 1
+defaults:
+  action: deny
+  max_calls: 1000
+  max_payload_bytes: 65536
+  rate_per_second: 5
+  burst: 10
+  redact_secrets_in_responses: true
+tools:
+  - { name: memory_search, action: allow }
+  - { name: memory_get, action: allow }
+  - { name: memory_history, action: allow }
+  - { name: memory_verify, action: allow }
+  - { name: memory_propose, action: allow }
+  - { name: memory_write, action: deny }
+  - { name: memory_promote, action: deny }
+  - { name: memory_revoke, action: deny }
+  - { name: memory_export_md, action: deny }
+  - { name: memory_reindex, action: deny }

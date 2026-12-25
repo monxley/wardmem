@@ -5,8 +5,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use wardmem::acl::Principal;
+use wardmem::import::{import_obsidian, ImportOptions};
 use wardmem::mcp::{
     generate_token, parse_bind, parse_capability, parse_guard_mode, serve_http, serve_stdio,
+    HttpAllowlist,
 };
 use wardmem::store::{MemoryStore, StoreConfig};
 use wardmem::TrustLevel;
@@ -38,6 +40,26 @@ enum Command {
         export_root: Option<PathBuf>,
         #[arg(long)]
         token_env: Option<String>,
+        #[arg(long = "allowed-host")]
+        allowed_hosts: Vec<String>,
+        #[arg(long = "allowed-origin")]
+        allowed_origins: Vec<String>,
+    },
+    ImportObsidian {
+        #[arg(long)]
+        src: PathBuf,
+        #[arg(long)]
+        vault: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        namespace: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        redact: bool,
+        #[arg(long, default_value = "agent_draft")]
+        trust: String,
     },
     Reindex {
         #[arg(long)]
@@ -118,6 +140,8 @@ fn run() -> wardmem::Result<ExitCode> {
             guard_mode,
             export_root,
             token_env,
+            allowed_hosts,
+            allowed_origins,
         } => {
             let mut store = open_store(vault, data_dir)?;
             store.set_guard_mode(parse_guard_mode(&guard_mode)?);
@@ -129,13 +153,51 @@ fn run() -> wardmem::Result<ExitCode> {
                 }
                 "http" => {
                     let addr: SocketAddr = parse_bind(&bind)?;
-                    tokio_block(serve_http(store, addr, export_root))?;
+                    let allowlist = HttpAllowlist::parse(&allowed_hosts, &allowed_origins)?;
+                    tokio_block(serve_http(store, addr, export_root, allowlist))?;
                     Ok(ExitCode::SUCCESS)
                 }
                 other => Err(wardmem::Error::Message(format!(
                     "unknown transport {other}"
                 ))),
             }
+        }
+        Command::ImportObsidian {
+            src,
+            vault,
+            data_dir,
+            namespace,
+            dry_run,
+            redact,
+            trust,
+        } => {
+            let trust = TrustLevel::parse(&trust)?;
+            let options = ImportOptions {
+                src,
+                namespace,
+                dry_run,
+                trust,
+                redact,
+            };
+            let report = if dry_run {
+                import_obsidian(None, &options)?
+            } else {
+                let mut store = open_store(vault, data_dir)?;
+                if redact {
+                    store.set_guard_mode(wardmem::GuardMode::Redact);
+                }
+                import_obsidian(Some(&mut store), &options)?
+            };
+            println!(
+                "imported {} skipped {} dry_run={}",
+                report.imported,
+                report.skipped.len(),
+                report.dry_run
+            );
+            for skip in &report.skipped {
+                println!("skipped {} {}", skip.path, skip.rule_ids.join(","));
+            }
+            Ok(ExitCode::SUCCESS)
         }
         Command::Reindex { vault, data_dir } => {
             let mut store = open_store(vault, data_dir)?;

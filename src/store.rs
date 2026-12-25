@@ -1,12 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
 use ulid::Ulid;
 use walkdir::WalkDir;
 
 use crate::acl::{authorize_namespace, require, Capability, Principal, TokenStore};
 use crate::audit::{verify_notes, AuditEntry, AuditLog, VerifyReport};
+use crate::clock::{now_rfc3339, today_utc};
 use crate::error::{Error, Result};
 use crate::guard::{scan_text, GuardMode};
 use crate::hash::canonical_note_hash;
@@ -53,6 +53,7 @@ pub struct WriteRequest {
     pub extra: yaml_serde::Mapping,
     pub write_verified: bool,
     pub force_trust: Option<TrustLevel>,
+    pub audit_op: Option<String>,
 }
 
 impl WriteRequest {
@@ -79,6 +80,7 @@ impl WriteRequest {
             extra: yaml_serde::Mapping::new(),
             write_verified: false,
             force_trust: None,
+            audit_op: None,
         }
     }
 }
@@ -119,6 +121,30 @@ impl MemoryStore {
 
     pub fn set_guard_mode(&mut self, mode: GuardMode) {
         self.guard_mode = mode;
+    }
+
+    pub fn guard_mode(&self) -> GuardMode {
+        self.guard_mode
+    }
+
+    pub fn log_reject_secret(
+        &mut self,
+        namespace: &str,
+        client_id: &str,
+        rule_ids: &[String],
+    ) -> Result<()> {
+        let now = now_rfc3339();
+        self.audit.append(crate::audit::AuditAppend {
+            ts: &now,
+            op: "reject_secret",
+            id: "",
+            namespace,
+            client_id,
+            trust_level: TrustLevel::Quarantined,
+            content_hash: "",
+            rule_ids,
+        })?;
+        Ok(())
     }
 
     pub fn tokens_mut(&mut self) -> &mut TokenStore {
@@ -169,7 +195,7 @@ impl MemoryStore {
         if report.has_secrets() {
             if self.guard_mode == GuardMode::Reject {
                 let rule_ids = report.secret_rule_ids();
-                let now = Utc::now().to_rfc3339();
+                let now = now_rfc3339();
                 let _ = self.audit.append(crate::audit::AuditAppend {
                     ts: &now,
                     op: "reject_secret",
@@ -228,11 +254,8 @@ impl MemoryStore {
         };
         let warnings = report.heuristic_rule_ids();
         let id = Ulid::generate().to_string();
-        let now = Utc::now().to_rfc3339();
-        let date = req
-            .date
-            .clone()
-            .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+        let now = now_rfc3339();
+        let date = req.date.clone().unwrap_or_else(today_utc);
         let valid_from = req.valid_from.clone().unwrap_or_else(|| now.clone());
 
         let mut note = Note {
@@ -288,7 +311,9 @@ impl MemoryStore {
         let relative = note_relative_path(&req.namespace, &filename)?;
         write_note(&self.config.vault_root, &relative, &note)?;
 
-        let op = if supersedes.is_some() {
+        let op = if let Some(op) = req.audit_op.as_deref() {
+            op
+        } else if supersedes.is_some() {
             "supersede"
         } else {
             "write"
@@ -525,7 +550,7 @@ impl MemoryStore {
         let note = self.get_as_for_promote(principal, id)?;
         let namespace = note.namespace().unwrap_or_default();
         authorize_namespace(principal, Some(&namespace))?;
-        let now = Utc::now().to_rfc3339();
+        let now = now_rfc3339();
         self.index.set_valid_to(id, &now)?;
         let hash = note.get_str("hash").unwrap_or_default();
         self.audit.append(crate::audit::AuditAppend {
