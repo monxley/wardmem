@@ -69,6 +69,57 @@ pub fn resolve_in_vault(vault_root: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(current)
 }
 
+/// Confine a synced relative path to `{namespace}/...` inside the vault.
+pub fn resolve_in_namespace(
+    vault_root: &Path,
+    namespace: &str,
+    relative: &Path,
+) -> Result<PathBuf> {
+    validate_namespace(namespace)?;
+    if relative.as_os_str().is_empty() {
+        return Err(Error::Message("synced note path is empty".to_string()));
+    }
+    if relative.is_absolute() {
+        return Err(Error::PathEscape(relative.to_path_buf()));
+    }
+    let mut first_normal = None;
+    for component in relative.components() {
+        match component {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::PathEscape(relative.to_path_buf()));
+            }
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                if first_normal.is_none() {
+                    first_normal = Some(name.to_os_string());
+                }
+            }
+        }
+    }
+    let Some(first) = first_normal else {
+        return Err(Error::PathEscape(relative.to_path_buf()));
+    };
+    if first != namespace {
+        return Err(Error::Message(
+            "synced path is outside the active namespace".to_string(),
+        ));
+    }
+    let dest = resolve_in_vault(vault_root, relative)?;
+    fs::create_dir_all(vault_root.join(namespace))?;
+    let ns_root = fs::canonicalize(vault_root.join(namespace))?;
+    if dest.exists() {
+        let resolved = fs::canonicalize(&dest)?;
+        if !resolved.starts_with(&ns_root) {
+            return Err(Error::PathEscape(relative.to_path_buf()));
+        }
+        return Ok(resolved);
+    }
+    if !dest.starts_with(&ns_root) && !dest.starts_with(vault_root.join(namespace)) {
+        return Err(Error::PathEscape(relative.to_path_buf()));
+    }
+    Ok(dest)
+}
+
 pub fn note_relative_path(namespace: &str, filename: &str) -> Result<PathBuf> {
     validate_namespace(namespace)?;
     if filename.contains('/') || filename.contains('\\') || filename.contains("..") {

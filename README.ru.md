@@ -10,7 +10,7 @@ Markdown-заметки остаются источником истины. SQLi
 
 ## Статус
 
-**v0.5.0** добавляет классические информационные метрики, стохастический канал доверия, маршрутизацию аномалий в стиле Хелстрома, изоляцию побочных каналов и операции quarantine-first поверх v0.4. Совместимость с v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1 (ячейки 4096 байт, VOPRF, Noise_NK), v0.3 Memory Engine и v0.4 sync/ops сохранена.
+**v0.5.1** — исправление безопасности, корректности и надёжности поверх v0.5.0. Совместимость с v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1 (ячейки 4096 байт, VOPRF, Noise_NK), v0.3 Memory Engine, v0.4 sync/ops и метриками v0.5 сохранена.
 
 - Markdown-заметки с YAML frontmatter и пересобираемым индексом SQLite FTS5
 - Проверки записи на секреты/PII, prompt-injection и Unicode
@@ -22,6 +22,7 @@ Markdown-заметки остаются источником истины. SQLi
 - **v0.3 Memory Engine:** би-темпоральный Merkle-DAG BLAKE3, MV-CRDT/AGM, taint/`retract`, гибридный поиск из трёх слоёв + `memory_pack`, ACT-R/`PINNED`/MDL. См. [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md)
 - **v0.4:** E2EE `wardmem sync`, `epoch_lag = 1`, PQNoise (`X25519 + ML-KEM-768`), список OHTTP-реле, Tor `.onion` v3, пуассоновский cover-трафик, `migrate`, `fleet`, Prometheus `/metrics`
 - **v0.5:** верность Бхаттачария и L1 trace distance, каналы доверия из 4 состояний, откат consolidate, карантин аномалий с `anomaly_score`, scoped `memory_verify`, `wardmem audit-leakage`, `wardmem backup --verify`
+- **v0.5.1:** проверяемый sync внутри namespace, локальное понижение trust удалённых заметок, сессии sync с привязкой к PQNoise и нумерованными AEAD-кадрами, UTF-8-безопасные сниппеты, независимые 384-битные скетчи и энтропия смешанного PSD-состояния
 
 Метки времени используют [`jiff`](https://crates.io/crates/jiff). Прямые и необязательные зависимости от `chrono` удалены, поэтому [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543) больше не совпадает с этим lockfile. В advisory нет исправленного релиза `chrono`.
 
@@ -615,9 +616,12 @@ wardmem serve --vault ./vault --data-dir ./data --transport amcp \
 | Prompt injection / секреты в записи | Проверки записи; карантин до promote |
 | Утечка между пространствами имён | ACL на хешированных токенах |
 | Сетевой наблюдатель связывает MCP-вызовы | Ячейки AMCP/1 4096 байт, VOPRF, Noise_NK |
-| Недоверенное реле sync | E2EE ChaCha20-Poly1305; реле видит шифротекст |
+| Недоверенное реле sync | E2EE ChaCha20-Poly1305 с монотонным `seq` и AAD `(seq \|\| direction \|\| version)`; реле видит шифротекст |
+| Поддельные или чужие узлы sync | Пересчёт `content_hash` / `dag_hash`, проверка родителей и циклов, confinement пути к namespace, без тихой перезаписи |
+| Удалённый пир сам ставит `verified` | Синхронизированные заметки получают `quarantined` или `agent_draft` до локального promote; проверки записи сохраняются |
 | Ложный отказ на границе эпохи | `epoch_lag = 1` |
-| Сбор трафика «сейчас, расшифровка потом» | PQNoise `X25519 + ML-KEM-768`, ключи затираются при drop |
+| Сбор трафика «сейчас, расшифровка потом» | PQNoise `X25519 + ML-KEM-768` входит в ключи сессии sync и привязан к transcript handshake; ключи затираются при drop |
+| Даунгрейд PQNoise | PQ-слушатель отвергает классических клиентов `SYNC1` |
 | Корреляция IP клиента и реле | Список OHTTP-провайдеров и Tor `.onion` v3 через SOCKS5 |
 | Анализ простоя и нагрузки | Пуассоновский мультиплексор, по умолчанию 1 ячейка/с |
 | Сбор метрик | Только счётчики и датчики, без текста заметок |
@@ -730,6 +734,12 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 | Пункт | Объём | Статус |
 |---|---|---|
 | Информационные метрики, каналы доверия, изоляция, ops | Дедуп Bhattacharyya/L1, стохастическое доверие, карантин аномалий, scoped verify, backup/аудит утечек | Выпущено |
+
+### v0.5.1
+
+| Пункт | Объём | Статус |
+|---|---|---|
+| Исправление безопасности, корректности и надёжности | Проверяемый sync внутри namespace, привязка сессии PQNoise, нумерованные AEAD-кадры, UTF-8-безопасные сниппеты, математика скетчей/PSD, SQLite busy timeout | Выпущено |
 
 Подробности архитектуры: [`docs/RFC-v0.1.md`](docs/RFC-v0.1.md), [`docs/AMCP-1.md`](docs/AMCP-1.md), [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md).
 

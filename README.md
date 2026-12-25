@@ -10,7 +10,7 @@ Markdown notes stay the source of truth. SQLite FTS5 is a rebuildable index. Eve
 
 ## Status
 
-**v0.5.0** adds classical information metrics, a stochastic trust channel, Helstrom-style anomaly routing, side-channel isolation, and quarantine-first operations on top of v0.4. v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1 (`4096`-byte cells, VOPRF, Noise_NK), v0.3 Memory Engine, and v0.4 sync/ops stay backward compatible.
+**v0.5.1** is a security, correctness, and reliability hotfix on top of v0.5.0. v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1 (`4096`-byte cells, VOPRF, Noise_NK), v0.3 Memory Engine, v0.4 sync/ops, and v0.5 metrics stay backward compatible.
 
 - Markdown notes with YAML frontmatter and a rebuildable SQLite FTS5 index
 - Secret/PII, prompt-injection, and Unicode write guards
@@ -22,6 +22,7 @@ Markdown notes stay the source of truth. SQLite FTS5 is a rebuildable index. Eve
 - **v0.3 Memory Engine:** bi-temporal BLAKE3 Merkle-DAG, MV-CRDT/AGM, taint/`retract`, 3-layer hybrid retrieval + `memory_pack`, ACT-R/`PINNED`/MDL. See [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md)
 - **v0.4:** E2EE `wardmem sync`, `epoch_lag = 1`, PQNoise (`X25519 + ML-KEM-768`), multi-provider OHTTP, Tor `.onion` v3, Poisson cover traffic, `migrate`, `fleet`, Prometheus `/metrics`
 - **v0.5:** Bhattacharyya fidelity and L1 trace distance, 4-state trust channels, consolidation rollback gate, anomaly quarantine with `anomaly_score`, scoped `memory_verify`, `wardmem audit-leakage`, `wardmem backup --verify`
+- **v0.5.1:** hash-verified namespace-confined sync, local trust downgrade for remote notes, PQNoise-bound sync sessions with sequenced AEAD frames, UTF-8-safe snippets, independent 384-bit sketches, and mixed-state PSD entropy
 
 Timestamps use [`jiff`](https://crates.io/crates/jiff). Direct and optional `chrono` dependencies were removed so [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543) no longer matches this lockfile. The advisory lists no patched `chrono` release.
 
@@ -615,9 +616,12 @@ Tests use `--poisson-zero-ms` so the multiplexer emits immediately. Cover cells 
 | Prompt injection / secret writes | Write guards; quarantine until promote |
 | Namespace leak across clients | Hashed token ACL |
 | Network observer linking MCP calls | AMCP/1 4096-byte cells, VOPRF, Noise_NK |
-| Untrusted sync relay | E2EE ChaCha20-Poly1305; relay sees ciphertext |
+| Untrusted sync relay | E2EE ChaCha20-Poly1305 with monotonic `seq` and AAD `(seq \|\| direction \|\| version)`; relay sees ciphertext |
+| Forged or cross-namespace sync nodes | Recomputed `content_hash` / `dag_hash`, parent/cycle checks, namespace path confinement, no silent overwrite |
+| Remote peer self-asserting `verified` | Synced notes are stored as `quarantined` or `agent_draft` until a local promote; write guards still run |
 | Epoch-boundary false rejects | `epoch_lag = 1` |
-| Harvest-now-decrypt-later on the handshake | PQNoise `X25519 + ML-KEM-768`, keys zeroized on drop |
+| Harvest-now-decrypt-later on the handshake | PQNoise `X25519 + ML-KEM-768` mixed into sync session keys and bound to the handshake transcript; keys zeroized on drop |
+| PQNoise downgrade | A PQ listener rejects classical `SYNC1` clients |
 | Client IP / relay correlation | Multi-provider OHTTP list and Tor `.onion` v3 SOCKS5 |
 | Traffic analysis of idle vs busy links | Poisson multiplexer, default 1 cell/s |
 | Metrics scraping | Counters and gauges only; no note text |
@@ -730,6 +734,12 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 | Item | Scope | Status |
 |---|---|---|
 | Information metrics, trust channels, isolation, ops | Bhattacharyya/L1 dedup, stochastic trust, anomaly quarantine, scoped verify, backup/leakage audit | Released |
+
+### v0.5.1
+
+| Item | Scope | Status |
+|---|---|---|
+| Security, correctness, and reliability hotfix | Verifiable namespace-confined sync, PQNoise session binding, sequenced AEAD frames, UTF-8-safe snippets, sketch/PSD math, SQLite busy timeout | Released |
 
 Architecture details: [`docs/RFC-v0.1.md`](docs/RFC-v0.1.md), [`docs/AMCP-1.md`](docs/AMCP-1.md), [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md).
 

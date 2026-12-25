@@ -25,16 +25,11 @@ impl DensitySnapshot {
         for value in &mut hist {
             *value /= total;
         }
-        // Rank-1 PSD: ρ = √p √pᵀ, which is real symmetric with trace 1.
+        // Mixed state diag(p): eigenvalues are the histogram masses, so a
+        // non-degenerate distribution has non-zero von Neumann entropy.
         let mut rho = [[0.0; PSD_DIM]; PSD_DIM];
-        let mut sqrt = [0.0; PSD_DIM];
         for i in 0..PSD_DIM {
-            sqrt[i] = hist[i].sqrt();
-        }
-        for i in 0..PSD_DIM {
-            for j in 0..PSD_DIM {
-                rho[i][j] = sqrt[i] * sqrt[j];
-            }
+            rho[i][i] = hist[i];
         }
         Self { rho }
     }
@@ -74,48 +69,24 @@ pub fn trace_distance(left: &DensitySnapshot, right: &DensitySnapshot) -> f64 {
 }
 
 fn jacobi_eigenvalues(mut a: [[f64; PSD_DIM]; PSD_DIM]) -> [f64; PSD_DIM] {
-    for _ in 0..64 {
+    const MAX_SWEEPS: usize = 64;
+    for _ in 0..MAX_SWEEPS {
         let mut max = 0.0;
-        let mut p = 0usize;
-        let mut q = 1usize;
-        for (i, row) in a.iter().enumerate() {
-            for (j, cell) in row.iter().enumerate().skip(i + 1) {
-                let value = cell.abs();
+        for p in 0..PSD_DIM {
+            for q in (p + 1)..PSD_DIM {
+                let apq = a[p][q];
+                let value = apq.abs();
                 if value > max {
                     max = value;
-                    p = i;
-                    q = j;
                 }
+                if value < 1e-15 {
+                    continue;
+                }
+                jacobi_rotate(&mut a, p, q);
             }
         }
         if max < 1e-14 {
             break;
-        }
-        let app = a[p][p];
-        let aqq = a[q][q];
-        let apq = a[p][q];
-        let tau = (aqq - app) / (2.0 * apq);
-        let t = if tau >= 0.0 {
-            1.0 / (tau + (1.0 + tau * tau).sqrt())
-        } else {
-            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-        };
-        let c = 1.0 / (1.0 + t * t).sqrt();
-        let s = t * c;
-        a[p][p] = app - t * apq;
-        a[q][q] = aqq + t * apq;
-        a[p][q] = 0.0;
-        a[q][p] = 0.0;
-        for k in 0..PSD_DIM {
-            if k == p || k == q {
-                continue;
-            }
-            let akp = a[k][p];
-            let akq = a[k][q];
-            a[k][p] = c * akp - s * akq;
-            a[p][k] = a[k][p];
-            a[k][q] = s * akp + c * akq;
-            a[q][k] = a[k][q];
         }
     }
     let mut values = [0.0; PSD_DIM];
@@ -123,6 +94,38 @@ fn jacobi_eigenvalues(mut a: [[f64; PSD_DIM]; PSD_DIM]) -> [f64; PSD_DIM] {
         *slot = a[i][i];
     }
     values
+}
+
+fn jacobi_rotate(a: &mut [[f64; PSD_DIM]; PSD_DIM], p: usize, q: usize) {
+    let app = a[p][p];
+    let aqq = a[q][q];
+    let apq = a[p][q];
+    if apq.abs() < 1e-18 {
+        return;
+    }
+    let tau = (aqq - app) / (2.0 * apq);
+    let t = if tau >= 0.0 {
+        1.0 / (tau + (1.0 + tau * tau).sqrt())
+    } else {
+        -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+    };
+    let c = 1.0 / (1.0 + t * t).sqrt();
+    let s = t * c;
+    a[p][p] = app - t * apq;
+    a[q][q] = aqq + t * apq;
+    a[p][q] = 0.0;
+    a[q][p] = 0.0;
+    for k in 0..PSD_DIM {
+        if k == p || k == q {
+            continue;
+        }
+        let akp = a[k][p];
+        let akq = a[k][q];
+        a[k][p] = c * akp - s * akq;
+        a[p][k] = a[k][p];
+        a[k][q] = s * akp + c * akq;
+        a[q][k] = a[k][q];
+    }
 }
 
 #[cfg(test)]
@@ -153,5 +156,32 @@ mod tests {
         let a = DensitySnapshot::from_histogram(&left);
         let b = DensitySnapshot::from_histogram(&right);
         assert!(trace_distance(&a, &b) > 0.9);
+    }
+
+    #[test]
+    fn uniform_and_mixed_histograms_have_nonzero_von_neumann_entropy() {
+        let uniform = DensitySnapshot::from_histogram(&[1.0; PSD_DIM]);
+        let entropy = uniform.von_neumann_entropy();
+        assert!(
+            entropy > 1.0,
+            "uniform mixed state must have substantial entropy, got {entropy}"
+        );
+        let mixed = DensitySnapshot::from_histogram(&[8.0, 4.0, 2.0, 1.0, 1.0]);
+        assert!(
+            mixed.von_neumann_entropy() > 0.5,
+            "mixed histogram entropy must be non-zero, got {}",
+            mixed.von_neumann_entropy()
+        );
+        let pure = DensitySnapshot::from_histogram(&[1.0]);
+        assert!(pure.von_neumann_entropy() < 1e-9);
+    }
+
+    #[test]
+    fn jacobi_detects_drift_between_distinct_mixed_states() {
+        let a = DensitySnapshot::from_histogram(&[10.0, 1.0, 1.0, 1.0]);
+        let b = DensitySnapshot::from_histogram(&[1.0, 1.0, 1.0, 10.0]);
+        assert!(trace_distance(&a, &b) > 0.2);
+        assert!(a.von_neumann_entropy() > 0.0);
+        assert!(b.von_neumann_entropy() > 0.0);
     }
 }

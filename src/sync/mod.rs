@@ -4,12 +4,16 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
+use tokio::time::timeout;
 use zeroize::Zeroize;
 
 use crate::amcp::pqnoise;
@@ -23,6 +27,10 @@ use crate::store::MemoryStore;
 
 const SYNC_DST: &[u8] = b"wardmem-sync-e2ee-v4";
 const EPOCH_SECS: u64 = 600;
+const MAX_SYNC_FRAME: usize = 1024 * 1024;
+const SYNC_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const SYNC_VERSION_CLASSICAL: u8 = 1;
+const SYNC_VERSION_PQ: u8 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DagMeta {
@@ -165,7 +173,7 @@ pub async fn listen(
     let listener = TcpListener::bind(bind)
         .await
         .map_err(|err| Error::Message(err.to_string()))?;
-    let store = std::sync::Arc::new(tokio::sync::Mutex::new(store));
+    let store = Arc::new(Mutex::new(store));
     loop {
         let (stream, _) = listener
             .accept()
@@ -174,8 +182,7 @@ pub async fn listen(
         let store = store.clone();
         let namespace = namespace.clone();
         tokio::spawn(async move {
-            let mut store = store.lock().await;
-            let _ = serve_peer(&mut store, &namespace, key, stream, pq).await;
+            let _ = serve_peer(store, &namespace, key, stream, pq).await;
         });
     }
 }
@@ -191,8 +198,8 @@ pub async fn pull(
     let mut stream = TcpStream::connect(peer)
         .await
         .map_err(|err| Error::Message(err.to_string()))?;
-    let session = client_handshake(&mut stream, &key, pq).await?;
-    let result = run_client(store, namespace, &mut stream, &session).await;
+    let mut session = client_handshake(&mut stream, &key, pq).await?;
+    let result = run_client(store, namespace, &mut stream, &mut session).await;
     session_zeroize(session);
     match result {
         Ok(report) => {
@@ -210,12 +217,38 @@ pub async fn pull(
 struct Session {
     send: [u8; 32],
     recv: [u8; 32],
+    send_seq: FrameSeq,
+    recv_seq: FrameSeq,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         self.send.zeroize();
         self.recv.zeroize();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PqSessionMaterial {
+    send: [u8; 32],
+    recv: [u8; 32],
+    transcript: [u8; 32],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FrameSeq {
+    seq: u64,
+    direction: u8,
+    version: u8,
+}
+
+impl FrameSeq {
+    pub(crate) fn new(direction: u8, version: u8) -> Self {
+        Self {
+            seq: 0,
+            direction,
+            version,
+        }
     }
 }
 
@@ -239,13 +272,23 @@ async fn client_handshake(stream: &mut TcpStream, ns_key: &[u8; 32], pq: bool) -
         }
         let mut server_pk = [0u8; 32];
         server_pk.copy_from_slice(&offer[..32]);
-        let _keys = pqnoise::initiator_handshake(stream, &server_pk, &offer[32..]).await?;
+        let keys = pqnoise::initiator_handshake(stream, &server_pk, &offer[32..]).await?;
+        return Ok(derive_session(
+            ns_key,
+            &nonce,
+            true,
+            Some(PqSessionMaterial {
+                send: keys.send,
+                recv: keys.recv,
+                transcript: keys.transcript,
+            }),
+        ));
     }
-    Ok(derive_session(ns_key, &nonce, true))
+    Ok(derive_session(ns_key, &nonce, true, None))
 }
 
 async fn serve_peer(
-    store: &mut MemoryStore,
+    store: Arc<Mutex<MemoryStore>>,
     namespace: &str,
     key: [u8; 32],
     mut stream: TcpStream,
@@ -259,7 +302,12 @@ async fn serve_peer(
     if &hello[..5] != b"SYNC1" && !peer_pq {
         return Err(Error::Message("unsupported sync preamble".to_string()));
     }
-    if pq && peer_pq {
+    if pq && !peer_pq {
+        return Err(Error::Message(
+            "PQNoise listener rejected non-PQ SYNC1 downgrade".to_string(),
+        ));
+    }
+    let pq_material = if pq && peer_pq {
         let kem = pqnoise::PqKeypair::generate()?;
         let mut x_sk = [0u8; 32];
         rng::fill(&mut x_sk)?;
@@ -270,36 +318,47 @@ async fn serve_peer(
         offer.extend_from_slice(&kem.ek_bytes);
         write_raw(&mut stream, &offer).await?;
         let first = read_pq_first(&mut stream).await?;
-        let _keys = pqnoise::responder_handshake(&mut stream, &first, &x_sk, &kem.seed).await?;
+        let keys = pqnoise::responder_handshake(&mut stream, &first, &x_sk, &kem.seed).await?;
         x_sk.zeroize();
+        Some(PqSessionMaterial {
+            send: keys.send,
+            recv: keys.recv,
+            transcript: keys.transcript,
+        })
     } else if peer_pq && !pq {
         return Err(Error::Message(
             "peer requested PQNoise but listener is suite 1".to_string(),
         ));
-    }
+    } else {
+        None
+    };
     let mut nonce = [0u8; 16];
     nonce.copy_from_slice(&hello[5..]);
-    let session = derive_session(&key, &nonce, false);
-    run_server(store, namespace, &mut stream, &session).await
+    let mut session = derive_session(&key, &nonce, false, pq_material);
+    run_server(store, namespace, &mut stream, &mut session).await
 }
 
 async fn read_pq_first(stream: &mut TcpStream) -> Result<Vec<u8>> {
-    let mut len_buf = [0u8; 2];
-    stream.read_exact(&mut len_buf).await?;
-    let len = u16::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > 65535 {
-        return Err(Error::Message("invalid pqnoise frame".to_string()));
-    }
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf).await?;
-    Ok(buf)
+    timeout(SYNC_READ_TIMEOUT, async {
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).await?;
+        let len = u16::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > 65535 {
+            return Err(Error::Message("invalid pqnoise frame".to_string()));
+        }
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).await?;
+        Ok(buf)
+    })
+    .await
+    .map_err(|_| Error::Message("sync read timed out".to_string()))?
 }
 
 async fn run_client(
     store: &mut MemoryStore,
     namespace: &str,
     stream: &mut TcpStream,
-    session: &Session,
+    session: &mut Session,
 ) -> Result<SyncReport> {
     let local = inventory(store, namespace)?;
     let hello = SyncMsg {
@@ -311,8 +370,8 @@ async fn run_client(
         want: Vec::new(),
         nodes: Vec::new(),
     };
-    write_msg(stream, &session.send, &hello).await?;
-    let remote = read_msg(stream, &session.recv).await?;
+    write_msg(stream, session, &hello).await?;
+    let remote = read_msg(stream, session).await?;
     if !epoch_accepted(EPOCH_SECS, remote.epoch, crate::amcp::state::now_unix()) {
         return Err(Error::Message("sync epoch rejected".to_string()));
     }
@@ -321,7 +380,7 @@ async fn run_client(
         let nodes = load_nodes(store, &missing_remote)?;
         write_msg(
             stream,
-            &session.send,
+            session,
             &SyncMsg {
                 op: "nodes".to_string(),
                 namespace: namespace.to_string(),
@@ -338,7 +397,7 @@ async fn run_client(
     let want: Vec<String> = missing_local.iter().map(|n| n.dag_hash.clone()).collect();
     write_msg(
         stream,
-        &session.send,
+        session,
         &SyncMsg {
             op: "want".to_string(),
             namespace: namespace.to_string(),
@@ -352,10 +411,10 @@ async fn run_client(
     .await?;
     let mut pulled = 0usize;
     if !want.is_empty() {
-        let incoming = read_msg(stream, &session.recv).await?;
+        let incoming = read_msg(stream, session).await?;
         pulled = apply_nodes(store, namespace, &incoming.nodes)?;
     }
-    let ack = read_msg(stream, &session.recv).await?;
+    let ack = read_msg(stream, session).await?;
     let after = inventory(store, namespace)?;
     Ok(SyncReport {
         namespace: namespace.to_string(),
@@ -372,22 +431,25 @@ async fn run_client(
 }
 
 async fn run_server(
-    store: &mut MemoryStore,
+    store: Arc<Mutex<MemoryStore>>,
     namespace: &str,
     stream: &mut TcpStream,
-    session: &Session,
+    session: &mut Session,
 ) -> Result<()> {
-    let hello = read_msg(stream, &session.recv).await?;
+    let hello = read_msg(stream, session).await?;
     if hello.namespace != namespace {
         return Err(Error::Message("sync namespace mismatch".to_string()));
     }
     if !epoch_accepted(EPOCH_SECS, hello.epoch, crate::amcp::state::now_unix()) {
         return Err(Error::Message("sync epoch rejected".to_string()));
     }
-    let local = inventory(store, namespace)?;
+    let local = {
+        let store = store.lock().await;
+        inventory(&store, namespace)?
+    };
     write_msg(
         stream,
-        &session.send,
+        session,
         &SyncMsg {
             op: "inventory".to_string(),
             namespace: namespace.to_string(),
@@ -401,21 +463,30 @@ async fn run_server(
     .await?;
     let incoming_from_client = missing_nodes(&local, &hello.inventory);
     if !incoming_from_client.is_empty() {
-        let incoming = read_msg(stream, &session.recv).await?;
-        apply_nodes(store, namespace, &incoming.nodes)?;
+        let incoming = read_msg(stream, session).await?;
+        let mut store = store.lock().await;
+        apply_nodes(&mut store, namespace, &incoming.nodes)?;
     }
-    let want = read_msg(stream, &session.recv).await?;
-    let local = inventory(store, namespace)?;
+    let want = read_msg(stream, session).await?;
+    let (nodes, after) = {
+        let store = store.lock().await;
+        let local = inventory(&store, namespace)?;
+        let nodes = if !want.want.is_empty() {
+            let wanted: Vec<DagMeta> = local
+                .iter()
+                .filter(|node| want.want.iter().any(|hash| hash == &node.dag_hash))
+                .cloned()
+                .collect();
+            load_nodes(&store, &wanted)?
+        } else {
+            Vec::new()
+        };
+        (nodes, inventory(&store, namespace)?)
+    };
     if !want.want.is_empty() {
-        let wanted: Vec<DagMeta> = local
-            .iter()
-            .filter(|node| want.want.iter().any(|hash| hash == &node.dag_hash))
-            .cloned()
-            .collect();
-        let nodes = load_nodes(store, &wanted)?;
         write_msg(
             stream,
-            &session.send,
+            session,
             &SyncMsg {
                 op: "nodes".to_string(),
                 namespace: namespace.to_string(),
@@ -428,10 +499,9 @@ async fn run_server(
         )
         .await?;
     }
-    let after = inventory(store, namespace)?;
     write_msg(
         stream,
-        &session.send,
+        session,
         &SyncMsg {
             op: "ack".to_string(),
             namespace: namespace.to_string(),
@@ -455,25 +525,123 @@ fn load_nodes(store: &MemoryStore, metas: &[DagMeta]) -> Result<Vec<SyncNode>> {
             markdown,
         });
     }
-    Ok(topo_nodes(nodes))
+    topo_nodes(nodes)
 }
 
 fn apply_nodes(store: &mut MemoryStore, namespace: &str, nodes: &[SyncNode]) -> Result<usize> {
-    let ordered = topo_nodes(nodes.to_vec());
+    apply_synced_nodes(
+        store,
+        namespace,
+        &nodes
+            .iter()
+            .map(|node| (node.meta.clone(), node.markdown.clone()))
+            .collect::<Vec<_>>(),
+    )
+}
+
+pub fn apply_synced_nodes(
+    store: &mut MemoryStore,
+    namespace: &str,
+    nodes: &[(DagMeta, String)],
+) -> Result<usize> {
+    let packed: Vec<SyncNode> = nodes
+        .iter()
+        .map(|(meta, markdown)| SyncNode {
+            meta: meta.clone(),
+            markdown: markdown.clone(),
+        })
+        .collect();
+    detect_cycles(&packed)?;
+    let ordered = topo_nodes(packed)?;
+    let mut known: HashSet<String> = HashSet::new();
+    for note in store.indexed_notes()? {
+        if note.namespace != namespace {
+            continue;
+        }
+        if let Some(dag) = note.dag_hash {
+            known.insert(dag);
+        }
+        known.insert(note.hash);
+    }
     let mut applied = 0usize;
     for node in ordered {
         if node.meta.dag_hash.is_empty() {
-            continue;
+            return Err(Error::Message(
+                "synced node is missing dag_hash".to_string(),
+            ));
         }
-        store.apply_synced_markdown(namespace, Path::new(&node.meta.path), &node.markdown)?;
+        for parent in &node.meta.parent_hashes {
+            if parent.is_empty() {
+                continue;
+            }
+            if !known.contains(parent) {
+                return Err(Error::Message(format!(
+                    "synced node is missing parent {parent}"
+                )));
+            }
+        }
+        store.apply_synced_markdown_checked(
+            namespace,
+            Path::new(&node.meta.path),
+            &node.markdown,
+            Some(&node.meta.dag_hash),
+        )?;
+        known.insert(node.meta.dag_hash.clone());
+        if let Ok(parsed) = crate::vault::Note::parse(&node.markdown) {
+            if let Some(hash) = parsed.get_str("hash") {
+                known.insert(hash);
+            }
+        }
         applied += 1;
     }
     Ok(applied)
 }
 
-fn topo_nodes(mut nodes: Vec<SyncNode>) -> Vec<SyncNode> {
+fn detect_cycles(nodes: &[SyncNode]) -> Result<()> {
+    let mut graph: HashMap<&str, Vec<&str>> = HashMap::new();
+    for node in nodes {
+        graph.insert(
+            node.meta.dag_hash.as_str(),
+            node.meta.parent_hashes.iter().map(String::as_str).collect(),
+        );
+    }
+    let mut visiting = HashSet::new();
+    let mut visited = HashSet::new();
+    for hash in graph.keys().copied() {
+        if dfs_cycle(hash, &graph, &mut visiting, &mut visited) {
+            return Err(Error::Message("synced DAG contains a cycle".to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn dfs_cycle<'a>(
+    hash: &'a str,
+    graph: &HashMap<&'a str, Vec<&'a str>>,
+    visiting: &mut HashSet<&'a str>,
+    visited: &mut HashSet<&'a str>,
+) -> bool {
+    if visited.contains(hash) {
+        return false;
+    }
+    if !visiting.insert(hash) {
+        return true;
+    }
+    if let Some(parents) = graph.get(hash) {
+        for parent in parents {
+            if graph.contains_key(parent) && dfs_cycle(parent, graph, visiting, visited) {
+                return true;
+            }
+        }
+    }
+    visiting.remove(hash);
+    visited.insert(hash);
+    false
+}
+
+fn topo_nodes(nodes: Vec<SyncNode>) -> Result<Vec<SyncNode>> {
     let mut by_hash: HashMap<String, SyncNode> = HashMap::new();
-    for node in nodes.drain(..) {
+    for node in nodes {
         by_hash.insert(node.meta.dag_hash.clone(), node);
     }
     let mut remaining: HashSet<String> = by_hash.keys().cloned().collect();
@@ -491,12 +659,7 @@ fn topo_nodes(mut nodes: Vec<SyncNode>) -> Vec<SyncNode> {
             .cloned()
             .collect();
         if ready.is_empty() {
-            for hash in remaining.drain() {
-                if let Some(node) = by_hash.remove(&hash) {
-                    ordered.push(node);
-                }
-            }
-            break;
+            return Err(Error::Message("synced DAG contains a cycle".to_string()));
         }
         for hash in ready {
             remaining.remove(&hash);
@@ -505,14 +668,34 @@ fn topo_nodes(mut nodes: Vec<SyncNode>) -> Vec<SyncNode> {
             }
         }
     }
-    ordered
+    Ok(ordered)
 }
 
-fn derive_session(ns_key: &[u8; 32], nonce: &[u8; 16], initiator: bool) -> Session {
+fn derive_session(
+    ns_key: &[u8; 32],
+    nonce: &[u8; 16],
+    initiator: bool,
+    pq: Option<PqSessionMaterial>,
+) -> Session {
     let mut hasher = blake3::Hasher::new();
     hasher.update(SYNC_DST);
     hasher.update(ns_key);
     hasher.update(nonce);
+    let version = if let Some(material) = pq {
+        // Mix directional PQ keys in a party-independent order so both peers
+        // derive the same sync session: initiator-send || responder-send.
+        if initiator {
+            hasher.update(&material.send);
+            hasher.update(&material.recv);
+        } else {
+            hasher.update(&material.recv);
+            hasher.update(&material.send);
+        }
+        hasher.update(&material.transcript);
+        SYNC_VERSION_PQ
+    } else {
+        SYNC_VERSION_CLASSICAL
+    };
     let mut okm = [0u8; 64];
     hasher.finalize_xof().fill(&mut okm);
     let mut k1 = [0u8; 32];
@@ -521,70 +704,130 @@ fn derive_session(ns_key: &[u8; 32], nonce: &[u8; 16], initiator: bool) -> Sessi
     k2.copy_from_slice(&okm[32..]);
     okm.zeroize();
     if initiator {
-        Session { send: k1, recv: k2 }
+        Session {
+            send: k1,
+            recv: k2,
+            send_seq: FrameSeq::new(0, version),
+            recv_seq: FrameSeq::new(1, version),
+        }
     } else {
-        Session { send: k2, recv: k1 }
+        Session {
+            send: k2,
+            recv: k1,
+            send_seq: FrameSeq::new(1, version),
+            recv_seq: FrameSeq::new(0, version),
+        }
     }
 }
 
-async fn write_msg(stream: &mut TcpStream, key: &[u8; 32], msg: &SyncMsg) -> Result<()> {
+async fn write_msg(stream: &mut TcpStream, session: &mut Session, msg: &SyncMsg) -> Result<()> {
     let mut payload = Vec::new();
     ciborium::into_writer(msg, &mut payload)
         .map_err(|err| Error::Message(format!("cbor encode: {err}")))?;
-    let sealed = seal(key, &payload)?;
+    let sealed = seal_frame(&session.send, &payload, &mut session.send_seq)?;
     write_raw(stream, &sealed).await
 }
 
-async fn read_msg(stream: &mut TcpStream, key: &[u8; 32]) -> Result<SyncMsg> {
+async fn read_msg(stream: &mut TcpStream, session: &mut Session) -> Result<SyncMsg> {
     let sealed = read_raw(stream).await?;
-    let payload = open(key, &sealed)?;
+    let payload = open_frame(&session.recv, &sealed, &mut session.recv_seq)?;
     ciborium::from_reader(payload.as_slice())
         .map_err(|err| Error::Message(format!("cbor decode: {err}")))
 }
 
-fn seal(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>> {
-    let nonce_bytes = rng::random_bytes::<12>()?;
+fn nonce_from_seq(seq: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[4..].copy_from_slice(&seq.to_be_bytes());
+    nonce
+}
+
+fn frame_aad(seq: u64, direction: u8, version: u8) -> [u8; 10] {
+    let mut aad = [0u8; 10];
+    aad[..8].copy_from_slice(&seq.to_be_bytes());
+    aad[8] = direction;
+    aad[9] = version;
+    aad
+}
+
+pub(crate) fn seal_frame(key: &[u8; 32], plaintext: &[u8], seq: &mut FrameSeq) -> Result<Vec<u8>> {
+    let nonce_bytes = nonce_from_seq(seq.seq);
+    let aad = frame_aad(seq.seq, seq.direction, seq.version);
     let cipher = ChaCha20Poly1305::new_from_slice(key)
         .map_err(|_| Error::Message("invalid aead key".to_string()))?;
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
         .map_err(|_| Error::Message("sync encrypt failed".to_string()))?;
-    let mut out = Vec::with_capacity(12 + ciphertext.len());
-    out.extend_from_slice(&nonce_bytes);
+    let mut out = Vec::with_capacity(8 + ciphertext.len());
+    out.extend_from_slice(&seq.seq.to_be_bytes());
     out.extend_from_slice(&ciphertext);
+    seq.seq = seq.seq.saturating_add(1);
     Ok(out)
 }
 
-fn open(key: &[u8; 32], envelope: &[u8]) -> Result<Vec<u8>> {
-    if envelope.len() < 12 + 16 {
+pub(crate) fn open_frame(key: &[u8; 32], envelope: &[u8], seq: &mut FrameSeq) -> Result<Vec<u8>> {
+    if envelope.len() < 8 + 16 {
         return Err(Error::Message("invalid sync envelope".to_string()));
     }
+    let mut seq_bytes = [0u8; 8];
+    seq_bytes.copy_from_slice(&envelope[..8]);
+    let frame_seq = u64::from_be_bytes(seq_bytes);
+    if frame_seq != seq.seq {
+        return Err(Error::Message(
+            "sync frame seq mismatch (replay, reorder, or drop)".to_string(),
+        ));
+    }
+    let nonce_bytes = nonce_from_seq(frame_seq);
+    let aad = frame_aad(frame_seq, seq.direction, seq.version);
     let cipher = ChaCha20Poly1305::new_from_slice(key)
         .map_err(|_| Error::Message("invalid aead key".to_string()))?;
-    cipher
-        .decrypt(Nonce::from_slice(&envelope[..12]), &envelope[12..])
-        .map_err(|_| Error::Message("sync decrypt failed".to_string()))
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &envelope[8..],
+                aad: &aad,
+            },
+        )
+        .map_err(|_| Error::Message("sync decrypt failed".to_string()))?;
+    seq.seq = seq.seq.saturating_add(1);
+    Ok(plaintext)
 }
 
 async fn write_raw(stream: &mut TcpStream, payload: &[u8]) -> Result<()> {
-    stream
-        .write_all(&(payload.len() as u32).to_be_bytes())
-        .await?;
-    stream.write_all(payload).await?;
-    stream.flush().await?;
+    timeout(SYNC_READ_TIMEOUT, async {
+        stream
+            .write_all(&(payload.len() as u32).to_be_bytes())
+            .await?;
+        stream.write_all(payload).await?;
+        stream.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| Error::Message("sync write timed out".to_string()))?
+    .map_err(|err| Error::Message(err.to_string()))?;
     Ok(())
 }
 
 async fn read_raw(stream: &mut TcpStream) -> Result<Vec<u8>> {
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > 16 * 1024 * 1024 {
-        return Err(Error::Message("invalid sync frame".to_string()));
-    }
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf).await?;
-    Ok(buf)
+    timeout(SYNC_READ_TIMEOUT, async {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len == 0 || len > MAX_SYNC_FRAME {
+            return Err(Error::Message("invalid sync frame".to_string()));
+        }
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).await?;
+        Ok(buf)
+    })
+    .await
+    .map_err(|_| Error::Message("sync read timed out".to_string()))?
 }
 
 pub fn ciphertext_hides_plaintext(frame: &[u8], needle: &str) -> bool {
@@ -618,5 +861,97 @@ mod tests {
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].id, "b");
         assert_eq!(dag_heads(&remote), vec!["blake3:bb".to_string()]);
+    }
+
+    #[test]
+    fn session_keys_mix_pq_handshake_material() {
+        let ns_key = [7u8; 32];
+        let nonce = [9u8; 16];
+        let classical = derive_session(&ns_key, &nonce, true, None);
+        let mut pq_send = [1u8; 32];
+        let pq_recv = [2u8; 32];
+        let transcript = [3u8; 32];
+        let mixed = derive_session(
+            &ns_key,
+            &nonce,
+            true,
+            Some(PqSessionMaterial {
+                send: pq_send,
+                recv: pq_recv,
+                transcript,
+            }),
+        );
+        assert_ne!(classical.send, mixed.send);
+        assert_ne!(classical.recv, mixed.recv);
+        pq_send[0] ^= 0xff;
+        let mixed_other = derive_session(
+            &ns_key,
+            &nonce,
+            true,
+            Some(PqSessionMaterial {
+                send: pq_send,
+                recv: pq_recv,
+                transcript,
+            }),
+        );
+        assert_ne!(mixed.send, mixed_other.send);
+        let responder = derive_session(
+            &ns_key,
+            &nonce,
+            false,
+            Some(PqSessionMaterial {
+                send: pq_recv,
+                recv: [1u8; 32],
+                transcript,
+            }),
+        );
+        let initiator = derive_session(
+            &ns_key,
+            &nonce,
+            true,
+            Some(PqSessionMaterial {
+                send: [1u8; 32],
+                recv: pq_recv,
+                transcript,
+            }),
+        );
+        assert_eq!(initiator.send, responder.recv);
+        assert_eq!(initiator.recv, responder.send);
+        let _ = pq_recv;
+    }
+
+    #[test]
+    fn aead_frames_reject_replay_reorder_and_drop() {
+        let key = [4u8; 32];
+        let mut sender = FrameSeq::new(0, 2);
+        let mut receiver = FrameSeq::new(0, 2);
+        let first = seal_frame(&key, b"one", &mut sender).unwrap();
+        let second = seal_frame(&key, b"two", &mut sender).unwrap();
+        assert_eq!(open_frame(&key, &first, &mut receiver).unwrap(), b"one");
+        let replay = open_frame(&key, &first, &mut receiver).unwrap_err();
+        assert!(
+            replay.to_string().to_lowercase().contains("seq")
+                || replay.to_string().to_lowercase().contains("decrypt")
+                || replay.to_string().to_lowercase().contains("replay")
+        );
+
+        let mut receiver = FrameSeq::new(0, 2);
+        let reorder = open_frame(&key, &second, &mut receiver).unwrap_err();
+        assert!(
+            reorder.to_string().to_lowercase().contains("seq")
+                || reorder.to_string().to_lowercase().contains("decrypt")
+                || reorder.to_string().to_lowercase().contains("reorder")
+        );
+
+        let mut sender = FrameSeq::new(0, 2);
+        let mut receiver = FrameSeq::new(0, 2);
+        let _dropped = seal_frame(&key, b"drop-me", &mut sender).unwrap();
+        let after_drop = seal_frame(&key, b"after-drop", &mut sender).unwrap();
+        let dropped = open_frame(&key, &after_drop, &mut receiver).unwrap_err();
+        assert!(
+            dropped.to_string().to_lowercase().contains("seq")
+                || dropped.to_string().to_lowercase().contains("decrypt")
+                || dropped.to_string().to_lowercase().contains("drop")
+        );
     }
 }
