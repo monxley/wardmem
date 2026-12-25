@@ -8,18 +8,18 @@ Markdown notes stay the source of truth. SQLite FTS5 is a rebuildable index. Eve
 
 ## Status
 
-**PR1 in progress.** This crate currently provides the vault core:
+**PR2 in progress.** The crate now includes the PR1 vault core plus write guards and namespace ACL:
 
 - Markdown notes with YAML frontmatter, unknown-key preservation, and plain Markdown without frontmatter
 - Path safety against `..` traversal and symlinks that escape the vault root
 - Canonical BLAKE3 note hashes and `audit.jsonl` with sequence numbers and a hash chain
-- `verify` for modified notes, reordered or missing journal lines, and broken chains
-- SQLite WAL + FTS5 BM25 search, `reindex`, `supersedes` / `valid_from` / `valid_to`, `expected_hash`, and `as_of`
-- Default search hides `quarantined` notes unless `include_quarantined` is set
+- SQLite WAL + FTS5 BM25 search, `reindex`, versioning, and `as_of` queries
+- Secret/PII write guard (`reject` by default, optional `redact`) that never echoes matched values
+- Prompt-injection and Unicode heuristics ported from skill-gate (`SG-INJ-001..004`, `SG-UNI-001..003`)
+- Trust/`origin_kind` policy: `web`, `email`, and `external_agent` always quarantine
+- Hashed token ACL: `client_id`, namespaces, capabilities, optional expiry, constant-time lookup
 
-Not in PR1: write-time secret/PII/injection guards and namespace ACL (PR2), MCP `stdio`/HTTP server (PR3), remote HTTPS and Obsidian import (PR4). Local vectors are deferred to v0.2; the default build is FTS5-only and does not pull ONNX Runtime.
-
-Default write trust for external/remote agents is `quarantined` until `memory_promote`. Types and frontmatter already carry `trust_level`, `origin_kind`, `source_agent`, `source_ref`, `namespace`, `expected_hash`, `supersedes`, `valid_from`, and `valid_to`.
+Not in PR2: MCP `stdio`/HTTP server (PR3), remote HTTPS and Obsidian import (PR4). Local vectors are deferred to v0.2; the default build is FTS5-only and does not pull ONNX Runtime.
 
 ## Requirements
 
@@ -32,10 +32,11 @@ Default write trust for external/remote agents is `quarantined` until `memory_pr
 cargo build --locked
 cargo test --locked
 cargo fmt --check
+cargo clippy --locked -- -D warnings
 cargo clippy --all-targets --locked -- -D warnings
 ```
 
-CLI for the PR1 core:
+CLI for the current core:
 
 ```bash
 cargo run --locked -- reindex --vault ./vault --data-dir ./data
@@ -47,17 +48,20 @@ cargo run --locked -- search --vault ./vault --data-dir ./data --query "memory"
 
 ```text
 src/lib.rs          library crate used by later MCP/CLI work
-src/main.rs         PR1 CLI: reindex, verify, search
+src/main.rs         CLI: reindex, verify, search
 src/vault.rs        Markdown + YAML frontmatter
 src/path.rs         vault path safety
 src/hash.rs         canonical BLAKE3 note hashes
 src/audit.rs        append-only audit.jsonl + verify
 src/index.rs        SQLite WAL + FTS5
-src/store.rs        write, search, reindex, versioning
+src/store.rs        write, search, reindex, versioning, ACL entry points
+src/guard/          secret/PII, injection, and Unicode heuristics
+src/acl.rs          hashed tokens and capabilities
+src/policy.rs       trust and origin_kind assignment
 docs/RFC-v0.1.md    approved architecture RFC
 ```
 
-Vault files live under `<vault>/<namespace>/`. The audit journal and SQLite index live in a separate data directory so Obsidian sync does not touch them.
+Vault files live under `<vault>/<namespace>/`. The audit journal, SQLite index, and hashed token file live in a separate data directory so Obsidian sync does not touch them.
 
 ## Roadmap
 
