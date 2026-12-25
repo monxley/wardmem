@@ -2,9 +2,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::clock::is_expired;
 use crate::error::{Error, Result};
 use crate::hash::blake3_hex;
 
@@ -194,12 +194,6 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         diff |= a ^ b;
     }
     diff == 0
-}
-
-fn is_expired(expires_at: &str) -> bool {
-    DateTime::parse_from_rfc3339(expires_at)
-        .map(|dt| dt.with_timezone(&Utc) <= Utc::now())
-        .unwrap_or(true)
 }
 
 pub fn authorize_namespace(principal: &Principal, namespace: Option<&str>) -> Result<()> {

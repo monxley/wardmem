@@ -1,0 +1,14 @@
+# TLS reverse proxy for wardmem. The wardmem process stays on loopback.
+# Start wardmem with:
+#   wardmem serve --vault /var/lib/wardmem/vault --data-dir /var/lib/wardmem/data \
+#     --transport http --bind 127.0.0.1:8765 \
+#     --allowed-host wardmem.example.com \
+#     --allowed-origin https://wardmem.example.com
+
+wardmem.example.com {
+	encode gzip
+	reverse_proxy 127.0.0.1:8765 {
+		header_up Host {host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}

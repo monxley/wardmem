@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::clock::{normalize_timestamp, now_rfc3339};
 use crate::error::Result;
 use crate::types::TrustLevel;
 use crate::vault::{extract_wikilinks, Note};
@@ -244,12 +245,7 @@ impl Index {
             return Ok(Vec::new());
         }
         let limit = query.limit.clamp(1, 50) as i64;
-        let as_of = normalize_timestamp(
-            query
-                .as_of
-                .as_deref()
-                .unwrap_or(&chrono::Utc::now().to_rfc3339()),
-        );
+        let as_of = normalize_timestamp(query.as_of.as_deref().unwrap_or(&now_rfc3339()));
         let min_rank = trust_rank(query.min_trust);
         let include_quarantined = if query.include_quarantined { 1 } else { 0 };
 
@@ -407,19 +403,6 @@ fn trust_rank(level: TrustLevel) -> i64 {
         TrustLevel::AgentDraft => 1,
         TrustLevel::Verified => 2,
     }
-}
-
-pub fn normalize_timestamp(value: &str) -> String {
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(value) {
-        return dt
-            .with_timezone(&chrono::Utc)
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-    }
-    if let Ok(date) = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-        return format!("{date}T00:00:00Z");
-    }
-    value.to_string()
 }
 
 fn fts_query(query: &str) -> String {
