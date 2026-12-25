@@ -1,0 +1,37 @@
+name: cleanup-branches-dispatch
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete merged leftover branches (keep main)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -u
+          for b in \
+            cursor/wardmem-v040-89d5 \
+            cursor/add-security-skills \
+            cursor/amcp1-anonymous-mcp-130f \
+            cursor/fix-utf8-snippet-phone-2aa0 \
+            cursor/med-4-supersede-namespace-b579 \
+            cursor/readme-roadmap-status-5f0e \
+            cursor/readme-ru-95ca \
+            cursor/wardmem-pr1-core-aa79 \
+            cursor/wardmem-pr2-guard-acl-aa79 \
+            cursor/wardmem-pr3-mcp-cli-aa79 \
+            cursor/wardmem-pr4-obsidian-remote-aa79 \
+            cursor/wardmem-v0.3-memory-engine-f39a \
+            dependabot/cargo/getrandom-0.4.4 \
+            dependabot/github_actions/actions/checkout-7.0.1
+          do
+            if [ "$b" = "main" ]; then continue; fi
+            if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/$b" >/dev/null 2>&1; then
+              echo "deleted $b"
+            else
+              echo "skip $b"
+            fi
+          done
+          gh api "repos/${GITHUB_REPOSITORY}/branches" --jq '.[].name'
