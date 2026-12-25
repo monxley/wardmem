@@ -71,9 +71,9 @@ wardmem retract --vault ./vault --data-dir ./data --id <id> --reason poisoned
 wardmem consolidate --vault ./vault --data-dir ./data --namespace notes --check-drift
 wardmem serve --vault ./vault --data-dir ./data --transport amcp --bind 127.0.0.1:8765
 wardmem invite --data-dir ./data --namespace notes --cap read --ttl 10m
-wardmem connect 'wardmem://pair?...' --for cursor --store "$HOME/.wardmem/amcp"
-wardmem bridge --profile cursor --store "$HOME/.wardmem/amcp"
-wardmem delegate --store "$HOME/.wardmem/amcp" --profile cursor --count 3 --cap read
+wardmem connect 'wardmem://pair?...' --for default --store "$HOME/.wardmem/amcp"
+wardmem bridge --profile default --store "$HOME/.wardmem/amcp"
+wardmem delegate --store "$HOME/.wardmem/amcp" --profile default --count 3 --cap read
 wardmem migrate --vault ./vault --data-dir ./data --dry-run
 wardmem migrate --vault ./vault --data-dir ./data --backup-dir ./backup
 wardmem sync --vault ./vault --data-dir ./data --namespace notes --keygen
@@ -704,7 +704,7 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 | PR2 · [#2](https://github.com/monxley/wardmem/pull/2) | Проверки записи, политика доверия, ACL пространств имён | Смержен |
 | PR3 · [#3](https://github.com/monxley/wardmem/pull/3) | MCP-сервер `rmcp` (stdio + loopback HTTP), полный CLI | Смержен |
 | PR4 · [#5](https://github.com/monxley/wardmem/pull/5) | Импорт из Obsidian, allowlist для удалённого HTTPS, удаление chrono | Смержен |
-| Усиление безопасности · [#4](https://github.com/monxley/wardmem/pull/4), [#6](https://github.com/monxley/wardmem/pull/6) | 16 проверенных skills аудита безопасности в `.cursor/skills/`; проверка одного namespace в `apply_supersede_windows` | Смержен |
+| Усиление безопасности · [#6](https://github.com/monxley/wardmem/pull/6) | Проверка одного namespace в `apply_supersede_windows` | Смержен |
 | Документация · [#9](https://github.com/monxley/wardmem/pull/9) | Русский README и переключатели языка | Смержен |
 
 ### v0.2 (завершён на `main`)

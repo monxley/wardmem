@@ -71,9 +71,9 @@ wardmem retract --vault ./vault --data-dir ./data --id <id> --reason poisoned
 wardmem consolidate --vault ./vault --data-dir ./data --namespace notes --check-drift
 wardmem serve --vault ./vault --data-dir ./data --transport amcp --bind 127.0.0.1:8765
 wardmem invite --data-dir ./data --namespace notes --cap read --ttl 10m
-wardmem connect 'wardmem://pair?...' --for cursor --store "$HOME/.wardmem/amcp"
-wardmem bridge --profile cursor --store "$HOME/.wardmem/amcp"
-wardmem delegate --store "$HOME/.wardmem/amcp" --profile cursor --count 3 --cap read
+wardmem connect 'wardmem://pair?...' --for default --store "$HOME/.wardmem/amcp"
+wardmem bridge --profile default --store "$HOME/.wardmem/amcp"
+wardmem delegate --store "$HOME/.wardmem/amcp" --profile default --count 3 --cap read
 wardmem migrate --vault ./vault --data-dir ./data --dry-run
 wardmem migrate --vault ./vault --data-dir ./data --backup-dir ./backup
 wardmem sync --vault ./vault --data-dir ./data --namespace notes --keygen
@@ -704,7 +704,7 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 | PR2 · [#2](https://github.com/monxley/wardmem/pull/2) | Write guards, trust policy, namespace ACL | Merged |
 | PR3 · [#3](https://github.com/monxley/wardmem/pull/3) | `rmcp` MCP server (stdio + loopback HTTP), full CLI | Merged |
 | PR4 · [#5](https://github.com/monxley/wardmem/pull/5) | Obsidian import, remote HTTPS allowlists, chrono removal | Merged |
-| Security hardening · [#4](https://github.com/monxley/wardmem/pull/4), [#6](https://github.com/monxley/wardmem/pull/6) | 16 vetted security audit skills under `.cursor/skills/`; same-namespace check in `apply_supersede_windows` | Merged |
+| Security hardening · [#6](https://github.com/monxley/wardmem/pull/6) | Same-namespace check in `apply_supersede_windows` | Merged |
 | Docs · [#9](https://github.com/monxley/wardmem/pull/9) | Russian README and language switchers | Merged |
 
 ### v0.2 (complete on `main`)

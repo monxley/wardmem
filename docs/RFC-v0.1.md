@@ -43,9 +43,8 @@
 |---|---|---|---|
 | **Claude Code** | `stdio`, HTTP, SSE (`claude mcp add --transport stdio/http/sse`) | Документация Claude Code | `stdio`, основной локальный путь |
 | **Grok Build** | `stdio`, SSE, Streamable HTTP; OAuth или статический заголовок `Authorization: Bearer` | Документация Grok Build MCP | Подходит и `stdio`, и remote с Bearer |
-| **LM Studio** | Локальные и удалённые MCP с версии 0.3.17, формат `mcp.json` как у Cursor | Документация LM Studio | `stdio` или loopback HTTP |
+| **LM Studio** | Локальные и удалённые MCP с версии 0.3.17, стандартный формат `mcp.json` | Документация LM Studio | `stdio` или loopback HTTP |
 | **OpenCode** | Локальные серверы по `stdio`, удалённые по URL, OAuth по умолчанию | Документация OpenCode | `stdio` или remote |
-| **Cursor** | Официальная страница `cursor.com/docs/context/mcp` 25.12.2026 перенаправляет на документацию Grok Build | Не сверено напрямую | Совместимость через `stdio`/`mcp.json` проверить руками до релиза; LM Studio заявляет тот же формат `mcp.json` |
 | **Ollama** | Публичной документации Ollama как MCP-клиента не найдено; у сайта документации есть собственный MCP-сервер | Не подтверждено | Локальные модели подключаются через клиент-обёртку (LM Studio, OpenCode и т. п.) |
 | **Claude (custom connectors)** | Remote MCP из облака Anthropic, публичный HTTPS на порту 443. Доступно на Free (один коннектор), Pro, Max, Ultra, Team, Enterprise. Способы входа: OAuth, API key (в том числе `Authorization: Bearer`), без входа | Claude Help Center | Remote-режим обязан поддерживать статический Bearer, порт 443, публичный TLS |
 | **ChatGPT (custom MCP)** | Публичный HTTPS endpoint или Secure MCP Tunnel. Аутентификация: OAuth, без аутентификации, смешанная. Поддерживаются SSE и streaming HTTP | OpenAI Help Center, обновлено около 17.12.2026 | См. оговорку ниже |
