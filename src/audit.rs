@@ -1,0 +1,234 @@
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+use crate::hash::{genesis_hash, hash_chain};
+use crate::types::TrustLevel;
+use crate::vault::Note;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub seq: u64,
+    pub ts: String,
+    pub op: String,
+    pub id: String,
+    pub namespace: String,
+    pub client_id: String,
+    pub trust_level: String,
+    pub content_hash: String,
+    pub prev_hash: String,
+    pub entry_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyFailure {
+    pub seq: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub ok: bool,
+    pub entries: u64,
+    pub head_hash: String,
+    pub failure: Option<VerifyFailure>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditAppend<'a> {
+    pub ts: &'a str,
+    pub op: &'a str,
+    pub id: &'a str,
+    pub namespace: &'a str,
+    pub client_id: &'a str,
+    pub trust_level: TrustLevel,
+    pub content_hash: &'a str,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditLog {
+    path: PathBuf,
+}
+
+impl AuditLog {
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if !path.exists() {
+            fs::write(&path, b"")?;
+        }
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn read_all(&self) -> Result<Vec<AuditEntry>> {
+        let file = fs::File::open(&self.path)?;
+        let reader = BufReader::new(file);
+        let mut entries = Vec::new();
+        for (idx, line) in reader.lines().enumerate() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry: AuditEntry =
+                serde_json::from_str(&line).map_err(|e| Error::AuditCorrupt {
+                    seq: (idx as u64) + 1,
+                    reason: format!("invalid json: {e}"),
+                })?;
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    pub fn append(&self, draft: AuditAppend<'_>) -> Result<AuditEntry> {
+        let existing = self.read_all()?;
+        let seq = existing.last().map(|e| e.seq + 1).unwrap_or(1);
+        let prev_hash = existing
+            .last()
+            .map(|e| e.entry_hash.clone())
+            .unwrap_or_else(genesis_hash);
+
+        let mut entry = AuditEntry {
+            seq,
+            ts: draft.ts.to_string(),
+            op: draft.op.to_string(),
+            id: draft.id.to_string(),
+            namespace: draft.namespace.to_string(),
+            client_id: draft.client_id.to_string(),
+            trust_level: draft.trust_level.as_str().to_string(),
+            content_hash: draft.content_hash.to_string(),
+            prev_hash: prev_hash.clone(),
+            entry_hash: String::new(),
+        };
+        entry.entry_hash = hash_chain(&prev_hash, &canonical_record(&entry)?);
+
+        let mut file = OpenOptions::new().append(true).open(&self.path)?;
+        serde_json::to_writer(&mut file, &entry)?;
+        file.write_all(b"\n")?;
+        file.flush()?;
+        Ok(entry)
+    }
+}
+
+pub fn canonical_record(entry: &AuditEntry) -> Result<Vec<u8>> {
+    let value = serde_json::json!({
+        "seq": entry.seq,
+        "ts": entry.ts,
+        "op": entry.op,
+        "id": entry.id,
+        "namespace": entry.namespace,
+        "client_id": entry.client_id,
+        "trust_level": entry.trust_level,
+        "content_hash": entry.content_hash,
+        "prev_hash": entry.prev_hash,
+    });
+    Ok(serde_json::to_vec(&value)?)
+}
+
+pub fn verify_journal(entries: &[AuditEntry]) -> VerifyReport {
+    let mut expected_prev = genesis_hash();
+    for (idx, entry) in entries.iter().enumerate() {
+        let expected_seq = (idx as u64) + 1;
+        if entry.seq != expected_seq {
+            return fail(
+                entries,
+                entry.seq,
+                format!(
+                    "unexpected sequence number: found {}, expected {expected_seq}",
+                    entry.seq
+                ),
+            );
+        }
+        if entry.prev_hash != expected_prev {
+            return fail(
+                entries,
+                entry.seq,
+                "broken hash chain: prev_hash does not match previous entry_hash".to_string(),
+            );
+        }
+        match canonical_record(entry) {
+            Ok(canonical) => {
+                let expected_hash = hash_chain(&entry.prev_hash, &canonical);
+                if entry.entry_hash != expected_hash {
+                    return fail(
+                        entries,
+                        entry.seq,
+                        "broken hash chain: entry_hash mismatch".to_string(),
+                    );
+                }
+            }
+            Err(err) => {
+                return fail(entries, entry.seq, err.to_string());
+            }
+        }
+        expected_prev = entry.entry_hash.clone();
+    }
+
+    VerifyReport {
+        ok: true,
+        entries: entries.len() as u64,
+        head_hash: entries
+            .last()
+            .map(|e| e.entry_hash.clone())
+            .unwrap_or_else(genesis_hash),
+        failure: None,
+    }
+}
+
+pub fn verify_notes(entries: &[AuditEntry], notes: &[(String, Note)]) -> VerifyReport {
+    let journal = verify_journal(entries);
+    if !journal.ok {
+        return journal;
+    }
+
+    for (id, note) in notes {
+        let Some(entry) = entries.iter().rev().find(|e| e.id == *id) else {
+            continue;
+        };
+        match note.content_hash() {
+            Ok(actual) => {
+                if actual != entry.content_hash {
+                    return fail(
+                        entries,
+                        entry.seq,
+                        format!("note {id} content hash mismatch: file was modified"),
+                    );
+                }
+                if let Some(stored) = note.get_str("hash") {
+                    if stored != actual {
+                        return fail(
+                            entries,
+                            entry.seq,
+                            format!("note {id} frontmatter hash mismatch: file was modified"),
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                return fail(entries, entry.seq, err.to_string());
+            }
+        }
+    }
+
+    journal
+}
+
+fn fail(entries: &[AuditEntry], seq: u64, reason: String) -> VerifyReport {
+    VerifyReport {
+        ok: false,
+        entries: entries.len() as u64,
+        head_hash: entries
+            .last()
+            .map(|e| e.entry_hash.clone())
+            .unwrap_or_else(genesis_hash),
+        failure: Some(VerifyFailure { seq, reason }),
+    }
+}
