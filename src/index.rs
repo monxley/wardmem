@@ -452,15 +452,111 @@ fn fts_query(query: &str) -> String {
 }
 
 fn snippet(body: &str, query: &str) -> String {
-    let lower = body.to_lowercase();
     let needle = query.split_whitespace().next().unwrap_or("").to_lowercase();
-    if let Some(idx) = lower.find(&needle) {
-        let start = idx.saturating_sub(40);
-        let end = (idx + needle.len() + 80).min(body.len());
+    if needle.is_empty() {
+        return take_chars_prefix(body, 120);
+    }
+    if let Some((match_start, match_end)) = find_ci_range(body, &needle) {
+        let start = byte_index_before_chars(body, match_start, 40);
+        let end = byte_index_after_chars(body, match_end, 80);
         body[start..end].replace('\n', " ")
     } else {
-        body.chars().take(120).collect()
+        take_chars_prefix(body, 120)
     }
+}
+
+fn take_chars_prefix(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
+}
+
+/// Case-insensitive match that returns a byte range in `haystack`.
+///
+/// `str::to_lowercase` can change both byte length and char count (`İ` → `i̇`),
+/// so offsets from the lowercased copy are mapped back onto original char
+/// boundaries before slicing.
+fn find_ci_range(haystack: &str, needle_lower: &str) -> Option<(usize, usize)> {
+    let lower = haystack.to_lowercase();
+    let idx = lower.find(needle_lower)?;
+    let start = map_lower_offset_to_original(haystack, &lower, idx, false);
+    let end = map_lower_offset_to_original(haystack, &lower, idx + needle_lower.len(), true);
+    Some((start, end.max(start)))
+}
+
+fn map_lower_offset_to_original(
+    original: &str,
+    lowered: &str,
+    lower_offset: usize,
+    ceil: bool,
+) -> usize {
+    if original.len() == lowered.len() {
+        let clamped = lower_offset.min(original.len());
+        return if ceil {
+            ceil_char_boundary(original, clamped)
+        } else {
+            floor_char_boundary(original, clamped)
+        };
+    }
+
+    let mut produced = 0usize;
+    for (byte_idx, ch) in original.char_indices() {
+        if produced == lower_offset {
+            return byte_idx;
+        }
+        let added: usize = ch.to_lowercase().map(char::len_utf8).sum();
+        if produced + added > lower_offset {
+            return if ceil {
+                byte_idx + ch.len_utf8()
+            } else {
+                byte_idx
+            };
+        }
+        produced += added;
+    }
+    original.len()
+}
+
+fn floor_char_boundary(s: &str, index: usize) -> usize {
+    if index >= s.len() {
+        return s.len();
+    }
+    let mut i = index;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char_boundary(s: &str, index: usize) -> usize {
+    if index >= s.len() {
+        return s.len();
+    }
+    let mut i = index;
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+fn byte_index_before_chars(s: &str, byte_idx: usize, n_chars: usize) -> usize {
+    let boundary = floor_char_boundary(s, byte_idx);
+    if n_chars == 0 {
+        return boundary;
+    }
+    s[..boundary]
+        .char_indices()
+        .rev()
+        .nth(n_chars - 1)
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn byte_index_after_chars(s: &str, byte_idx: usize, n_chars: usize) -> usize {
+    let boundary = ceil_char_boundary(s, byte_idx);
+    s[boundary..]
+        .char_indices()
+        .nth(n_chars)
+        .map(|(i, _)| boundary + i)
+        .unwrap_or(s.len())
 }
 
 pub fn remove_db_files(path: &Path) -> Result<()> {
@@ -475,4 +571,66 @@ pub fn remove_db_files(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::snippet;
+
+    fn assert_snippet_from_body(body: &str, query: &str) -> String {
+        let snippet = snippet(body, query);
+        let flat_body = body.replace('\n', " ");
+        assert!(
+            flat_body.contains(&snippet),
+            "snippet {snippet:?} is not a contiguous slice of the body"
+        );
+        snippet
+    }
+
+    #[test]
+    fn snippet_truncation_is_utf8_safe_on_cyrillic() {
+        let body = "Контекст до совпадения. Единая точка общения запрет переключения. Хвост после совпадения чтобы сниппет обрезался по байтам и раньше паниковал.";
+        let query = "Единая точка общения запрет переключения";
+        let snippet = assert_snippet_from_body(body, query);
+        assert!(snippet.contains("Единая"));
+    }
+
+    #[test]
+    fn snippet_handles_long_russian_and_mixed_scripts() {
+        let samples = [
+            (
+                "Единая точка общения запрет переключения каналов и повторных уведомлений в одном месте.",
+                "Единая точка общения запрет переключения",
+            ),
+            (
+                "Язык общения и часовой пояс владельца: русский, Europe/Moscow, без автопереключения.",
+                "Язык общения и часовой пояс владельца",
+            ),
+            (
+                "Mixed 🚀 заметка with emoji, CJK 日本語, and punctuation «ёлочки» — плюс хвост после совпадения чтобы окно сниппета пересекло многобайтовые символы.",
+                "заметка",
+            ),
+        ];
+        for (body, query) in samples {
+            let snippet = assert_snippet_from_body(body, query);
+            assert!(!snippet.is_empty());
+        }
+    }
+
+    #[test]
+    fn snippet_fallback_prefix_is_char_safe() {
+        let body = "Язык общения и часовой пояс владельца. ".repeat(8);
+        let snippet = snippet(&body, "отсутствующийтокен");
+        assert_eq!(snippet.chars().count(), 120);
+        assert!(body.starts_with(&snippet));
+    }
+
+    #[test]
+    fn snippet_maps_case_folding_that_changes_utf8_length() {
+        let body = "prefix İstanbul and more trailing context after the match so truncation still happens around a length-changing lowercase.";
+        let snippet = snippet(body, "İstanbul");
+        assert!(snippet.contains("İstanbul") || snippet.to_lowercase().contains("i"));
+        let flat = body.replace('\n', " ");
+        assert!(flat.contains(&snippet));
+    }
 }

@@ -254,8 +254,12 @@ pub fn extract_wikilinks(body: &str) -> Vec<(String, Option<String>)> {
     let mut i = 0;
     while i + 1 < bytes.len() {
         if bytes[i] == b'[' && bytes[i + 1] == b'[' {
-            if let Some(end) = body[i + 2..].find("]]") {
-                let inner = &body[i + 2..i + 2 + end];
+            let Some(after_open) = body.get(i + 2..) else {
+                i += 1;
+                continue;
+            };
+            if let Some(end) = after_open.find("]]") {
+                let inner = &after_open[..end];
                 if let Some((target, alias)) = inner.split_once('|') {
                     links.push((target.to_string(), Some(alias.to_string())));
                 } else {
