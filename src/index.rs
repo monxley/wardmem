@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -218,16 +219,33 @@ impl Index {
         Ok(notes)
     }
 
-    pub fn apply_supersede_windows(&mut self) -> Result<()> {
+    pub fn apply_supersede_windows(&mut self) -> Result<Vec<String>> {
         let notes = self.all_notes()?;
+        let by_id: HashMap<&str, &IndexedNote> =
+            notes.iter().map(|note| (note.id.as_str(), note)).collect();
+        let mut warnings = Vec::new();
         for note in &notes {
-            if let Some(prev) = &note.supersedes {
-                if let Some(valid_from) = &note.valid_from {
-                    self.set_valid_to(prev, valid_from)?;
-                }
+            let Some(prev_id) = &note.supersedes else {
+                continue;
+            };
+            let Some(valid_from) = &note.valid_from else {
+                continue;
+            };
+            let Some(prev) = by_id.get(prev_id.as_str()) else {
+                continue;
+            };
+            if prev.namespace != note.namespace {
+                warnings.push(cross_namespace_supersede_warning(
+                    &note.id,
+                    &note.namespace,
+                    prev_id,
+                    Some(&prev.namespace),
+                ));
+                continue;
             }
+            self.set_valid_to(prev_id, valid_from)?;
         }
-        Ok(())
+        Ok(warnings)
     }
 
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>> {
@@ -336,6 +354,22 @@ impl Index {
             });
         }
         Ok(hits)
+    }
+}
+
+pub fn cross_namespace_supersede_warning(
+    note_id: &str,
+    note_namespace: &str,
+    prev_id: &str,
+    prev_namespace: Option<&str>,
+) -> String {
+    match prev_namespace {
+        Some(prev_namespace) => format!(
+            "warning: cross-namespace supersedes ignored: note {note_id} in namespace {note_namespace} cannot supersede {prev_id} in namespace {prev_namespace}; valid_to was not updated"
+        ),
+        None => format!(
+            "warning: cross-namespace supersedes ignored: note {note_id} in namespace {note_namespace} references {prev_id} outside its namespace; valid_to was not updated"
+        ),
     }
 }
 
