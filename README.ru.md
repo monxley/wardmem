@@ -700,30 +700,30 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 
 | Пункт | Объём | Статус |
 |---|---|---|
-| PR1 · [#1](https://github.com/monxley/wardmem/pull/1) | Ядро хранилища, индекс FTS5, журнал аудита BLAKE3 | Выпущено |
-| PR2 · [#2](https://github.com/monxley/wardmem/pull/2) | Проверки записи, политика доверия, ACL пространств имён | Выпущено |
-| PR3 · [#3](https://github.com/monxley/wardmem/pull/3) | MCP-сервер `rmcp` (stdio + loopback HTTP), полный CLI | Выпущено |
-| PR4 · [#5](https://github.com/monxley/wardmem/pull/5) | Импорт из Obsidian, allowlist для удалённого HTTPS, удаление chrono | Выпущено |
-| Усиление безопасности · [#6](https://github.com/monxley/wardmem/pull/6) | Проверка одного namespace в `apply_supersede_windows` | Выпущено |
-| Документация · [#9](https://github.com/monxley/wardmem/pull/9) | Русский README и переключатели языка | Выпущено |
+| PR1 | Ядро хранилища, индекс FTS5, журнал аудита BLAKE3 | Выпущено |
+| PR2 | Проверки записи, политика доверия, ACL пространств имён | Выпущено |
+| PR3 | MCP-сервер `rmcp` (stdio + loopback HTTP), полный CLI | Выпущено |
+| PR4 | Импорт из Obsidian, allowlist для удалённого HTTPS, удаление chrono | Выпущено |
+| Усиление безопасности | Проверка одного namespace в `apply_supersede_windows` | Выпущено |
+| Документация | Русский README и переключатели языка | Выпущено |
 
 ### v0.2 (завершён на `main`)
 
 | Пункт | Объём | Статус |
 |---|---|---|
-| AMCP/1 · [#12](https://github.com/monxley/wardmem/pull/12) | Анонимный несвязываемый MCP, ячейки 4096 байт, VOPRF, Noise_NK | Выпущено |
+| AMCP/1 | Анонимный несвязываемый MCP, ячейки 4096 байт, VOPRF, Noise_NK | Выпущено |
 
 ### v0.3 (завершён на `main`)
 
 | Пункт | Объём | Статус |
 |---|---|---|
-| Memory Engine · [#13](https://github.com/monxley/wardmem/pull/13) | Би-темпоральный Merkle-DAG, MV-CRDT/AGM, taint/retract, гибридный RRF + `memory_pack`, ACT-R/MDL | Выпущено |
+| Memory Engine | Би-темпоральный Merkle-DAG, MV-CRDT/AGM, taint/retract, гибридный RRF + `memory_pack`, ACT-R/MDL | Выпущено |
 
 ### v0.4 (завершён на `main`)
 
 | Пункт | Объём | Статус |
 |---|---|---|
-| Sync, PQNoise, OHTTP/Tor, ops | E2EE DAG delta-sync, `epoch_lag = 1`, гибридный PQ handshake, реле, migrate/fleet/`/metrics` | Смержен в [#14](https://github.com/monxley/wardmem/pull/14) |
+| Sync, PQNoise, OHTTP/Tor, ops | E2EE DAG delta-sync, `epoch_lag = 1`, гибридный PQ handshake, реле, migrate/fleet/`/metrics` | Выпущено в v0.4.0 |
 
 ### v0.5.0
 
