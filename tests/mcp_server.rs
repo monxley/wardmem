@@ -122,12 +122,13 @@ fn stdio_tools_cover_search_promote_history_verify_export_and_secrets() {
     let mut client = StdioClient::spawn(&vault, &data, &export_root);
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 12);
     let readonly = [
         "memory_search",
         "memory_get",
         "memory_history",
         "memory_verify",
+        "memory_pack",
     ];
     for tool in tools {
         let name = tool["name"].as_str().unwrap();

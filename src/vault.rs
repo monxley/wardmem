@@ -25,6 +25,18 @@ pub const KNOWN_KEYS: &[&str] = &[
     "revision",
     "hash",
     "prev_hash",
+    "recorded_at",
+    "parent_hashes",
+    "dag_hash",
+    "entity",
+    "attribute",
+    "authority",
+    "belief_state",
+    "source_kind",
+    "taint",
+    "derived_from",
+    "phase",
+    "pinned",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -116,13 +128,42 @@ impl Note {
     }
 
     pub fn set_tags(&mut self, tags: &[String]) {
+        self.set_list("tags", tags);
+    }
+
+    pub fn set_list(&mut self, key: &str, values: &[String]) {
         self.has_frontmatter = true;
-        let seq = tags
+        let seq = values
             .iter()
             .map(|t| Value::String(t.clone()))
             .collect::<Vec<_>>();
         self.raw
-            .insert(Value::String("tags".to_string()), Value::Sequence(seq));
+            .insert(Value::String(key.to_string()), Value::Sequence(seq));
+    }
+
+    pub fn get_list(&self, key: &str) -> Vec<String> {
+        match self.raw.get(Value::String(key.to_string())) {
+            Some(Value::Sequence(items)) => items
+                .iter()
+                .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                .collect(),
+            Some(Value::String(s)) if !s.is_empty() => vec![s.clone()],
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn set_bool(&mut self, key: &str, value: bool) {
+        self.has_frontmatter = true;
+        self.raw
+            .insert(Value::String(key.to_string()), Value::Bool(value));
+    }
+
+    pub fn get_bool(&self, key: &str) -> bool {
+        match self.raw.get(Value::String(key.to_string())) {
+            Some(Value::Bool(v)) => *v,
+            Some(Value::String(s)) => matches!(s.as_str(), "true" | "1" | "yes"),
+            _ => false,
+        }
     }
 
     pub fn tags(&self) -> Vec<String> {
