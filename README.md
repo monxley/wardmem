@@ -700,24 +700,24 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 
 | Item | Scope | Status |
 |---|---|---|
-| PR1 · [#1](https://github.com/monxley/wardmem/pull/1) | Vault core, FTS5 index, BLAKE3 audit chain | Merged |
-| PR2 · [#2](https://github.com/monxley/wardmem/pull/2) | Write guards, trust policy, namespace ACL | Merged |
-| PR3 · [#3](https://github.com/monxley/wardmem/pull/3) | `rmcp` MCP server (stdio + loopback HTTP), full CLI | Merged |
-| PR4 · [#5](https://github.com/monxley/wardmem/pull/5) | Obsidian import, remote HTTPS allowlists, chrono removal | Merged |
-| Security hardening · [#6](https://github.com/monxley/wardmem/pull/6) | Same-namespace check in `apply_supersede_windows` | Merged |
-| Docs · [#9](https://github.com/monxley/wardmem/pull/9) | Russian README and language switchers | Merged |
+| PR1 · [#1](https://github.com/monxley/wardmem/pull/1) | Vault core, FTS5 index, BLAKE3 audit chain | Released |
+| PR2 · [#2](https://github.com/monxley/wardmem/pull/2) | Write guards, trust policy, namespace ACL | Released |
+| PR3 · [#3](https://github.com/monxley/wardmem/pull/3) | `rmcp` MCP server (stdio + loopback HTTP), full CLI | Released |
+| PR4 · [#5](https://github.com/monxley/wardmem/pull/5) | Obsidian import, remote HTTPS allowlists, chrono removal | Released |
+| Security hardening · [#6](https://github.com/monxley/wardmem/pull/6) | Same-namespace check in `apply_supersede_windows` | Released |
+| Docs · [#9](https://github.com/monxley/wardmem/pull/9) | Russian README and language switchers | Released |
 
 ### v0.2 (complete on `main`)
 
 | Item | Scope | Status |
 |---|---|---|
-| AMCP/1 · [#12](https://github.com/monxley/wardmem/pull/12) | Anonymous unlinkable MCP, 4096-byte cells, VOPRF, Noise_NK | Merged |
+| AMCP/1 · [#12](https://github.com/monxley/wardmem/pull/12) | Anonymous unlinkable MCP, 4096-byte cells, VOPRF, Noise_NK | Released |
 
 ### v0.3 (complete on `main`)
 
 | Item | Scope | Status |
 |---|---|---|
-| Memory Engine · [#13](https://github.com/monxley/wardmem/pull/13) | Bi-temporal Merkle-DAG, MV-CRDT/AGM, taint/retract, hybrid RRF + `memory_pack`, ACT-R/MDL | Merged |
+| Memory Engine · [#13](https://github.com/monxley/wardmem/pull/13) | Bi-temporal Merkle-DAG, MV-CRDT/AGM, taint/retract, hybrid RRF + `memory_pack`, ACT-R/MDL | Released |
 
 ### v0.4 (complete on `main`)
 
@@ -725,11 +725,11 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 |---|---|---|
 | Sync, PQNoise, OHTTP/Tor, ops | E2EE DAG delta-sync, `epoch_lag = 1`, hybrid PQ handshake, relays, migrate/fleet/`/metrics` | Merged in [#14](https://github.com/monxley/wardmem/pull/14) |
 
-### v0.5 (this change)
+### v0.5.0
 
 | Item | Scope | Status |
 |---|---|---|
-| Information metrics, trust channels, isolation, ops | Bhattacharyya/L1 dedup, stochastic trust, anomaly quarantine, scoped verify, backup/leakage audit | In review |
+| Information metrics, trust channels, isolation, ops | Bhattacharyya/L1 dedup, stochastic trust, anomaly quarantine, scoped verify, backup/leakage audit | Released |
 
 Architecture details: [`docs/RFC-v0.1.md`](docs/RFC-v0.1.md), [`docs/AMCP-1.md`](docs/AMCP-1.md), [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md).
 
