@@ -1241,6 +1241,62 @@ impl MemoryStore {
         self.index.conflicts()
     }
 
+    pub fn indexed_notes(&self) -> Result<Vec<crate::index::IndexedNote>> {
+        self.index.all_notes()
+    }
+
+    pub fn note_markdown(&self, id: &str) -> Result<String> {
+        let note = self.load_note_by_id(id)?;
+        if let Some(path) = &note.path {
+            return Ok(fs::read_to_string(path)?);
+        }
+        note.render()
+    }
+
+    pub fn apply_synced_markdown(
+        &mut self,
+        namespace: &str,
+        relative: &Path,
+        markdown: &str,
+    ) -> Result<()> {
+        validate_namespace(namespace)?;
+        let relative = if relative.as_os_str().is_empty() {
+            return Err(Error::Message("synced note path is empty".to_string()));
+        } else {
+            relative
+        };
+        let _ = resolve_in_vault(&self.config.vault_root, relative)?;
+        let parsed = crate::vault::Note::parse(markdown)?;
+        if parsed.namespace().as_deref() != Some(namespace) {
+            return Err(Error::Message("synced note namespace mismatch".to_string()));
+        }
+        let dest = resolve_in_vault(&self.config.vault_root, relative)?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, markdown)?;
+        let fallback = relative
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("note")
+            .to_string();
+        let indexed = indexed_from_note(&parsed, &relative.to_string_lossy(), &fallback)?;
+        self.index.upsert_note(&indexed)?;
+        if !indexed.namespace.is_empty() {
+            let ns = self.ns_indexes.ensure(&indexed.namespace)?;
+            ns.upsert_note(&indexed)?;
+        }
+        Ok(())
+    }
+
+    pub fn drift_flagged(&self) -> Result<bool> {
+        let now = record_now_unix();
+        let split = now - 86_400.0;
+        let recent = self.index.write_label_counts(Some(split), None)?;
+        let baseline = self.index.write_label_counts(None, Some(split))?;
+        Ok(crate::engine::detect_kl_drift("*", &recent, &baseline, 0.35).flagged)
+    }
+
     pub fn consolidate(
         &mut self,
         namespace: Option<&str>,

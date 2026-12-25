@@ -40,8 +40,8 @@ Malformed Noise handshakes and frames are dropped with no error oracle.
 ## Epochs and retries
 
 - Default `EPOCH_SECS = 600`.
-- Previous-epoch tokens remain valid for `15 s` after rotation.
-- Expired epoch nullifiers are deleted after `epoch_end + grace`.
+- Previous-epoch tokens remain valid for `15 s` after rotation on AMCP/1 grace, and v0.4 also accepts `epoch_lag = 1` so in-flight VOPRF/sync envelopes survive a full epoch rotation.
+- Expired epoch nullifiers are deleted after the lagged epoch window.
 - `wardmem bridge` pops and zeroizes a token **before** writing it to the socket. A network retry spends a fresh token. `propose_diode` carries a separate `idempotency_key` so a retry does not reuse the spent token and does not trip `QUARANTINE`.
 - The local token pool is CSPRNG-shuffled before each spend.
 

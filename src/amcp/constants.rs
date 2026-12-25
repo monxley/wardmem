@@ -3,6 +3,16 @@
 pub const AMCP_VER: u8 = 1;
 /// Suite 1: Ristretto255 VOPRF (RFC 9497) + Noise_25519_ChaChaPoly + ChaCha20-Poly1305 cells.
 pub const SUITE_ID: u16 = 1;
+/// AMCP/2 protocol version used by PQNoise handshakes. AMCP/1 cells stay `ver = 1`.
+pub const AMCP_VER_PQ: u8 = 2;
+/// Suite 2: hybrid X25519 + ML-KEM-768 (`PQNoise`) with ChaCha20-Poly1305.
+pub const SUITE_PQNOISE: u16 = 2;
+/// Accept the current epoch and `EPOCH_LAG` previous epochs so in-flight envelopes survive rotation.
+pub const EPOCH_LAG: u64 = 1;
+pub const MLKEM768_EK_LEN: usize = 1184;
+pub const MLKEM768_CT_LEN: usize = 1088;
+pub const MLKEM768_DK_SEED_LEN: usize = 64;
+pub const PQNOISE_MAGIC: &[u8; 4] = b"PQN2";
 
 pub const CELL_SIZE: usize = 4096;
 pub const BATCH_CELL_SIZE: usize = 16384;

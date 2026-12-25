@@ -10,9 +10,13 @@ pub mod engine;
 pub mod envelope;
 pub mod messages;
 pub mod noise;
+pub mod ohttp;
+pub mod poisson;
+pub mod pqnoise;
 pub mod rng;
 pub mod server;
 pub mod state;
+pub mod tor;
 pub mod transport;
 pub mod voprf;
 

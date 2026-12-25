@@ -11,9 +11,12 @@ pub mod hash;
 pub mod import;
 pub mod index;
 pub mod mcp;
+pub mod metrics;
+pub mod ops;
 pub mod path;
 pub mod policy;
 pub mod store;
+pub mod sync;
 pub mod types;
 pub mod vault;
 

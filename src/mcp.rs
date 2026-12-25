@@ -615,8 +615,28 @@ pub async fn serve_http(
         allowed_hosts: allowlist.hosts,
         allowed_origins: allowlist.origins,
     };
+    let metrics_store = state.store.clone();
     let app = Router::new()
         .route_service("/mcp", service)
+        .route(
+            "/metrics",
+            axum::routing::get({
+                let metrics_store = metrics_store.clone();
+                move || {
+                    let metrics_store = metrics_store.clone();
+                    async move {
+                        let store = metrics_store.lock().await;
+                        crate::metrics::render(Some(&store))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/health",
+            axum::routing::get(|| async {
+                "{\"ok\":true,\"status\":\"ok\",\"version\":\"0.4.0\"}"
+            }),
+        )
         .layer(middleware::from_fn_with_state(state, guard_http));
     let listener = tokio::net::TcpListener::bind(bind)
         .await
@@ -638,6 +658,10 @@ async fn guard_http(
         &state.allowed_origins,
     ) {
         return response;
+    }
+    let path = request.uri().path();
+    if path == "/metrics" || path == "/health" {
+        return next.run(request).await;
     }
     let token = bearer_from_headers(request.headers());
     let Some(token) = token else {
