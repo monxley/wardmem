@@ -10,7 +10,7 @@ Markdown notes stay the source of truth. SQLite FTS5 is a rebuildable index. Eve
 
 ## Status
 
-**v0.1 complete.** The crate includes the vault core, write guards, namespace ACL, an `rmcp` MCP server, the full CLI, Obsidian import, and loopback HTTP with optional reverse-proxy Host/Origin allowlists.
+**v0.1 is complete on `main`** at [`a1e839b`](https://github.com/monxley/wardmem/commit/a1e839bc56c35e619748534360916c4598240fe2). No tagged release yet. The crate includes the vault core, write guards, namespace ACL, an `rmcp` MCP server, the full CLI, Obsidian import, and loopback HTTP with optional reverse-proxy Host/Origin allowlists.
 
 - Markdown notes with YAML frontmatter and a rebuildable SQLite FTS5 index
 - Secret/PII, prompt-injection, and Unicode write guards
@@ -98,12 +98,35 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 
 ## Roadmap
 
-| PR | Scope |
-|---|---|
-| PR1 | Vault, frontmatter, FTS5, hash-chained audit |
-| PR2 | Secret/PII/injection guards, trust rules, namespace ACL |
-| PR3 | MCP server (`rmcp`), stdio + loopback HTTP, full CLI |
-| PR4 | Remote HTTPS Bearer, Obsidian import, smoke/benchmark |
+### v0.1 (complete on `main`)
+
+| Item | Scope | Status |
+|---|---|---|
+| PR1 · [#1](https://github.com/monxley/wardmem/pull/1) | Vault core, FTS5 index, BLAKE3 audit chain | ✅ Merged |
+| PR2 · [#2](https://github.com/monxley/wardmem/pull/2) | Write guards, trust policy, namespace ACL | ✅ Merged |
+| PR3 · [#3](https://github.com/monxley/wardmem/pull/3) | `rmcp` MCP server (stdio + loopback HTTP), full CLI | ✅ Merged |
+| PR4 · [#5](https://github.com/monxley/wardmem/pull/5) | Obsidian import, remote HTTPS allowlists, chrono removal | ✅ Merged |
+| Security hardening · [#4](https://github.com/monxley/wardmem/pull/4), [#6](https://github.com/monxley/wardmem/pull/6) | 16 vetted security audit skills under `.cursor/skills/`; same-namespace check in `apply_supersede_windows` | ✅ Merged |
+| Docs · [#9](https://github.com/monxley/wardmem/pull/9) | Russian README and language switchers | ✅ Merged |
+
+### Next: v0.1.0 release and v0.2
+
+These items are **planned** and not implemented yet.
+
+**v0.1.0 release**
+
+- Git tag for the completed v0.1 tree on `main`
+- Reproducible release binaries and checksums for Linux x86_64 and aarch64
+- VPS deployment guide: `systemd` bound to `127.0.0.1`, with optional Caddy HTTPS in front
+
+Loopback `systemd` and Caddy examples already live in [`examples/wardmem.service`](examples/wardmem.service), [`examples/Caddyfile`](examples/Caddyfile), and [`docs/REMOTE_HTTPS.md`](docs/REMOTE_HTTPS.md). The tagged release, published binaries, and a complete VPS guide are still planned.
+
+**v0.2 (planned)**
+
+- Local embeddings / vector search and hybrid FTS5 + vector ranking
+- Optional CLI/MCP seed import and export tooling with namespace isolation checks
+- Tighter `wardgate` policy presets and audit verification docs
+- Scheduled backup/restore verification
 
 Architecture details: [`docs/RFC-v0.1.md`](docs/RFC-v0.1.md).
 

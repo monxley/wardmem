@@ -10,7 +10,7 @@ Markdown-заметки остаются источником истины. SQLi
 
 ## Статус
 
-**v0.1 завершён.** В крейте есть ядро хранилища, проверки записи, ACL пространств имён, MCP-сервер на `rmcp`, полный CLI, импорт из Obsidian и loopback HTTP с необязательными allowlist Host/Origin для reverse-proxy.
+**v0.1 завершён на `main`** на коммите [`a1e839b`](https://github.com/monxley/wardmem/commit/a1e839bc56c35e619748534360916c4598240fe2). Тегированного релиза пока нет. В крейте есть ядро хранилища, проверки записи, ACL пространств имён, MCP-сервер на `rmcp`, полный CLI, импорт из Obsidian и loopback HTTP с необязательными allowlist Host/Origin для reverse-proxy.
 
 - Markdown-заметки с YAML frontmatter и пересобираемым индексом SQLite FTS5
 - Проверки записи на секреты/PII, prompt-injection и Unicode
@@ -98,12 +98,35 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 
 ## Дорожная карта
 
-| PR | Объём |
-|---|---|
-| PR1 | Хранилище, frontmatter, FTS5, журнал аудита с цепочкой хешей |
-| PR2 | Проверки секретов/PII/injection, правила доверия, ACL пространств имён |
-| PR3 | MCP-сервер (`rmcp`), stdio + loopback HTTP, полный CLI |
-| PR4 | Удалённый HTTPS Bearer, импорт из Obsidian, smoke/бенчмарк |
+### v0.1 (завершён на `main`)
+
+| Пункт | Объём | Статус |
+|---|---|---|
+| PR1 · [#1](https://github.com/monxley/wardmem/pull/1) | Ядро хранилища, индекс FTS5, журнал аудита BLAKE3 | ✅ Смержен |
+| PR2 · [#2](https://github.com/monxley/wardmem/pull/2) | Проверки записи, политика доверия, ACL пространств имён | ✅ Смержен |
+| PR3 · [#3](https://github.com/monxley/wardmem/pull/3) | MCP-сервер `rmcp` (stdio + loopback HTTP), полный CLI | ✅ Смержен |
+| PR4 · [#5](https://github.com/monxley/wardmem/pull/5) | Импорт из Obsidian, allowlist для удалённого HTTPS, удаление chrono | ✅ Смержен |
+| Усиление безопасности · [#4](https://github.com/monxley/wardmem/pull/4), [#6](https://github.com/monxley/wardmem/pull/6) | 16 проверенных skills аудита безопасности в `.cursor/skills/`; проверка одного namespace в `apply_supersede_windows` | ✅ Смержен |
+| Документация · [#9](https://github.com/monxley/wardmem/pull/9) | Русский README и переключатели языка | ✅ Смержен |
+
+### Далее: релиз v0.1.0 и v0.2
+
+Эти пункты **запланированы** и ещё не реализованы.
+
+**Релиз v0.1.0**
+
+- Git-тег для завершённого дерева v0.1 на `main`
+- Воспроизводимые релизные бинарники и контрольные суммы для Linux x86_64 и aarch64
+- Руководство по развёртыванию на VPS: `systemd` с bind на `127.0.0.1` и необязательный Caddy HTTPS спереди
+
+Примеры loopback `systemd` и Caddy уже есть в [`examples/wardmem.service`](examples/wardmem.service), [`examples/Caddyfile`](examples/Caddyfile) и [`docs/REMOTE_HTTPS.md`](docs/REMOTE_HTTPS.md). Тегированный релиз, опубликованные бинарники и полное руководство по VPS ещё запланированы.
+
+**v0.2 (запланировано)**
+
+- Локальные эмбеддинги / векторный поиск и гибридное ранжирование FTS5 + векторы
+- Необязательные инструменты CLI/MCP для seed-импорта и экспорта с проверками изоляции пространств имён
+- Более строгие пресеты политик `wardgate` и документация по проверке аудита
+- Плановая проверка резервного копирования и восстановления
 
 Подробности архитектуры: [`docs/RFC-v0.1.md`](docs/RFC-v0.1.md).
 
