@@ -1,0 +1,716 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::Router;
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig};
+use rmcp::service::RequestContext;
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::{
+    tool, tool_handler, tool_router, ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
+};
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+
+use crate::acl::{Capability, Principal};
+use crate::error::Error;
+use crate::index::SearchQuery;
+use crate::store::{MemoryStore, WriteRequest};
+use crate::types::{OriginKind, TrustLevel};
+use crate::vault::Note;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportKind {
+    Stdio,
+    Http,
+}
+
+#[derive(Clone)]
+pub struct WardmemServer {
+    store: Arc<Mutex<MemoryStore>>,
+    principal: Option<Principal>,
+    transport: TransportKind,
+    export_root: Option<PathBuf>,
+    #[allow(dead_code)]
+    tool_router: ToolRouter<Self>,
+}
+
+impl WardmemServer {
+    pub fn stdio(
+        store: Arc<Mutex<MemoryStore>>,
+        principal: Principal,
+        export_root: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            store,
+            principal: Some(principal),
+            transport: TransportKind::Stdio,
+            export_root,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    pub fn http(store: Arc<Mutex<MemoryStore>>, export_root: Option<PathBuf>) -> Self {
+        Self {
+            store,
+            principal: None,
+            transport: TransportKind::Http,
+            export_root,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    async fn principal_for(&self, ctx: &RequestContext<RoleServer>) -> Result<Principal, McpError> {
+        if let Some(principal) = &self.principal {
+            return Ok(principal.clone());
+        }
+        let token = bearer_from_context(ctx).ok_or_else(mcp_unauthorized)?;
+        let store = self.store.lock().await;
+        store.authenticate(&token).map_err(|_| mcp_unauthorized())
+    }
+
+    fn require_stdio_owner(&self, principal: &Principal) -> Result<(), McpError> {
+        if self.transport != TransportKind::Stdio {
+            return Err(mcp_unauthorized());
+        }
+        if principal.namespaces.iter().any(|ns| ns == "*") && principal.has(Capability::Promote) {
+            Ok(())
+        } else {
+            Err(mcp_unauthorized())
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SearchArgs {
+    query: String,
+    namespace: Option<String>,
+    min_trust: Option<String>,
+    as_of: Option<String>,
+    limit: Option<usize>,
+    include_quarantined: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct GetArgs {
+    id: String,
+    include_history: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct WriteArgs {
+    namespace: String,
+    title: String,
+    body: String,
+    tags: Option<Vec<String>>,
+    origin_kind: String,
+    source_ref: Option<String>,
+    supersedes: Option<String>,
+    expected_hash: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PromoteArgs {
+    id: String,
+    to: String,
+    reason: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RevokeArgs {
+    id: String,
+    reason: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct HistoryArgs {
+    id: Option<String>,
+    namespace: Option<String>,
+    since_seq: Option<u64>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct VerifyArgs {
+    namespace: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ExportArgs {
+    namespace: String,
+    out_dir: String,
+}
+
+#[tool_router]
+impl WardmemServer {
+    #[tool(
+        description = "Search memory notes with FTS5 BM25 ranking",
+        annotations(read_only_hint = true)
+    )]
+    async fn memory_search(
+        &self,
+        Parameters(args): Parameters<SearchArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let principal = self.principal_for(&ctx).await?;
+        let min_trust = match args.min_trust.as_deref() {
+            Some(value) => TrustLevel::parse(value).map_err(mcp_store_error)?,
+            None => TrustLevel::AgentDraft,
+        };
+        let limit = args.limit.unwrap_or(10).clamp(1, 50);
+        let store = self.store.lock().await;
+        match store.search_as(
+            &principal,
+            SearchQuery {
+                query: args.query,
+                namespace: args.namespace,
+                min_trust,
+                include_quarantined: args.include_quarantined.unwrap_or(false),
+                as_of: args.as_of,
+                limit,
+            },
+        ) {
+            Ok(hits) => ok_json(json!({ "hits": hits_json(&hits) })),
+            Err(err) => tool_store_error(err),
+        }
+    }
+
+    #[tool(
+        description = "Get a memory note, frontmatter, provenance, and optional supersedes chain",
+        annotations(read_only_hint = true)
+    )]
+    async fn memory_get(
+        &self,
+        Parameters(args): Parameters<GetArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let principal = self.principal_for(&ctx).await?;
+        let store = self.store.lock().await;
+        let note = match store.get_as(&principal, &args.id) {
+            Ok(note) => note,
+            Err(err) => return tool_store_error(err),
+        };
+        let mut payload = note_json(&note);
+        if args.include_history.unwrap_or(false) {
+            let mut chain = Vec::new();
+            let mut current = note.get_str("supersedes");
+            while let Some(prev_id) = current {
+                match store.get_as(&principal, &prev_id) {
+                    Ok(prev) => {
+                        chain.push(json!({
+                            "id": prev.id(),
+                            "namespace": prev.namespace(),
+                            "trust_level": prev.trust_level().as_str(),
+                            "hash": prev.get_str("hash"),
+                        }));
+                        current = prev.get_str("supersedes");
+                    }
+                    Err(_) => break,
+                }
+            }
+            payload["supersedes_chain"] = json!(chain);
+        }
+        ok_json(payload)
+    }
+
+    #[tool(
+        description = "Propose a memory note; untrusted origins are quarantined",
+        annotations(read_only_hint = false)
+    )]
+    async fn memory_propose(
+        &self,
+        Parameters(args): Parameters<WriteArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.write_tool(args, ctx, false).await
+    }
+
+    #[tool(
+        description = "Write a verified memory note",
+        annotations(read_only_hint = false)
+    )]
+    async fn memory_write(
+        &self,
+        Parameters(args): Parameters<WriteArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        self.write_tool(args, ctx, true).await
+    }
+
+    #[tool(
+        description = "Promote a note to agent_draft or verified",
+        annotations(read_only_hint = false)
+    )]
+    async fn memory_promote(
+        &self,
+        Parameters(args): Parameters<PromoteArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let principal = self.principal_for(&ctx).await?;
+        let to = TrustLevel::parse(&args.to).map_err(mcp_store_error)?;
+        let mut store = self.store.lock().await;
+        match store.promote(&principal, &args.id, to, &args.reason) {
+            Ok(result) => ok_json(json!({
+                "id": result.id,
+                "trust_level": result.trust_level.as_str(),
+                "hash": result.hash,
+            })),
+            Err(err) => tool_store_error(err),
+        }
+    }
+
+    #[tool(
+        description = "Revoke a note by setting valid_to without deleting the file",
+        annotations(read_only_hint = false)
+    )]
+    async fn memory_revoke(
+        &self,
+        Parameters(args): Parameters<RevokeArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let principal = self.principal_for(&ctx).await?;
+        let mut store = self.store.lock().await;
+        match store.revoke(&principal, &args.id, &args.reason) {
+            Ok(()) => {
+                let valid_to = store
+                    .indexed_as(&principal, &args.id)
+                    .ok()
+                    .and_then(|note| note.valid_to);
+                ok_json(json!({ "id": args.id, "valid_to": valid_to }))
+            }
+            Err(err) => tool_store_error(err),
+        }
+    }
+
+    #[tool(
+        description = "Return audit journal metadata without note bodies",
+        annotations(read_only_hint = true)
+    )]
+    async fn memory_history(
+        &self,
+        Parameters(args): Parameters<HistoryArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let principal = self.principal_for(&ctx).await?;
+        let limit = args.limit.unwrap_or(50).clamp(1, 200);
+        let store = self.store.lock().await;
+        match store.history_as_filtered(
+            &principal,
+            args.id.as_deref(),
+            args.namespace.as_deref(),
+            args.since_seq,
+            limit,
+        ) {
+            Ok(entries) => ok_json(json!({
+                "entries": entries.iter().map(|entry| json!({
+                    "seq": entry.seq,
+                    "ts": entry.ts,
+                    "op": entry.op,
+                    "id": entry.id,
+                    "namespace": entry.namespace,
+                    "client_id": entry.client_id,
+                    "trust_level": entry.trust_level,
+                    "content_hash": entry.content_hash,
+                    "rule_ids": entry.rule_ids,
+                })).collect::<Vec<_>>()
+            })),
+            Err(err) => tool_store_error(err),
+        }
+    }
+
+    #[tool(
+        description = "Verify the audit hash chain and note hashes",
+        annotations(read_only_hint = true)
+    )]
+    async fn memory_verify(
+        &self,
+        Parameters(args): Parameters<VerifyArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let principal = self.principal_for(&ctx).await?;
+        let store = self.store.lock().await;
+        match store.verify_as(&principal, args.namespace.as_deref()) {
+            Ok(report) => ok_json(json!({
+                "ok": report.ok,
+                "entries": report.entries,
+                "head_hash": report.head_hash,
+                "failure": report.failure.map(|failure| json!({
+                    "seq": failure.seq,
+                    "reason": failure.reason,
+                })),
+            })),
+            Err(err) => tool_store_error(err),
+        }
+    }
+
+    #[tool(
+        description = "Export a namespace as Markdown; owner stdio only",
+        annotations(read_only_hint = false)
+    )]
+    async fn memory_export_md(
+        &self,
+        Parameters(args): Parameters<ExportArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let principal = self.principal_for(&ctx).await?;
+        self.require_stdio_owner(&principal)?;
+        let Some(export_root) = &self.export_root else {
+            return tool_store_error(Error::Message("export root is not configured".to_string()));
+        };
+        let store = self.store.lock().await;
+        match store.export_namespace(
+            &principal,
+            &args.namespace,
+            PathBuf::from(&args.out_dir).as_path(),
+            export_root,
+        ) {
+            Ok(count) => ok_json(json!({ "files": count })),
+            Err(err) => tool_store_error(err),
+        }
+    }
+
+    #[tool(
+        description = "Rebuild the SQLite FTS5 index from the Markdown vault; owner stdio only",
+        annotations(read_only_hint = false)
+    )]
+    async fn memory_reindex(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let principal = self.principal_for(&ctx).await?;
+        self.require_stdio_owner(&principal)?;
+        let mut store = self.store.lock().await;
+        match store.reindex() {
+            Ok(count) => ok_json(json!({ "notes": count })),
+            Err(err) => tool_store_error(err),
+        }
+    }
+}
+
+impl WardmemServer {
+    async fn write_tool(
+        &self,
+        args: WriteArgs,
+        ctx: RequestContext<RoleServer>,
+        verified: bool,
+    ) -> Result<CallToolResult, McpError> {
+        let principal = self.principal_for(&ctx).await?;
+        let origin = OriginKind::parse(&args.origin_kind).map_err(mcp_store_error)?;
+        let mut req = WriteRequest::new(args.namespace, args.title, args.body);
+        req.tags = args.tags.unwrap_or_default();
+        req.origin_kind = origin;
+        req.source_ref = args.source_ref;
+        req.supersedes = args.supersedes;
+        req.expected_hash = args.expected_hash;
+        let mut store = self.store.lock().await;
+        let result = if verified {
+            store.write_verified(&principal, req)
+        } else {
+            store.propose(&principal, req)
+        };
+        match result {
+            Ok(written) => ok_json(json!({
+                "id": written.id,
+                "trust_level": written.trust_level.as_str(),
+                "hash": written.hash,
+                "warnings": written.warnings,
+            })),
+            Err(err) => tool_store_error(err),
+        }
+    }
+}
+
+#[tool_handler]
+impl ServerHandler for WardmemServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_instructions("wardmem security-first local-first memory".to_string())
+    }
+}
+
+pub async fn serve_stdio(
+    store: MemoryStore,
+    principal: Principal,
+    export_root: Option<PathBuf>,
+) -> crate::Result<()> {
+    let server = WardmemServer::stdio(Arc::new(Mutex::new(store)), principal, export_root);
+    let service = server
+        .serve(rmcp::transport::stdio())
+        .await
+        .map_err(|err| Error::Message(err.to_string()))?;
+    service
+        .waiting()
+        .await
+        .map_err(|err| Error::Message(err.to_string()))?;
+    Ok(())
+}
+
+pub fn parse_bind(bind: &str) -> crate::Result<SocketAddr> {
+    let addr: SocketAddr = bind
+        .parse()
+        .map_err(|_| Error::Message(format!("invalid bind address {bind}")))?;
+    if !addr.ip().is_loopback() {
+        return Err(Error::Message(
+            "refusing non-loopback bind address".to_string(),
+        ));
+    }
+    Ok(addr)
+}
+
+pub async fn serve_http(
+    store: MemoryStore,
+    bind: SocketAddr,
+    export_root: Option<PathBuf>,
+) -> crate::Result<()> {
+    if !bind.ip().is_loopback() {
+        return Err(Error::Message(
+            "refusing non-loopback bind address".to_string(),
+        ));
+    }
+    let store = Arc::new(Mutex::new(store));
+    let factory_store = store.clone();
+    let factory_root = export_root.clone();
+    let service = StreamableHttpService::new(
+        move || {
+            Ok(WardmemServer::http(
+                factory_store.clone(),
+                factory_root.clone(),
+            ))
+        },
+        LocalSessionManager::default().into(),
+        StreamableHttpServerConfig::default(),
+    );
+    let app = Router::new()
+        .route_service("/mcp", service)
+        .layer(middleware::from_fn_with_state(store, guard_http));
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .map_err(|err| Error::Message(err.to_string()))?;
+    axum::serve(listener, app)
+        .await
+        .map_err(|err| Error::Message(err.to_string()))?;
+    Ok(())
+}
+
+async fn guard_http(
+    State(store): State<Arc<Mutex<MemoryStore>>>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if let Err(response) = validate_host_origin(request.headers()) {
+        return response;
+    }
+    let token = bearer_from_headers(request.headers());
+    let Some(token) = token else {
+        return unauthorized_response();
+    };
+    let auth = {
+        let store = store.lock().await;
+        store.authenticate(&token)
+    };
+    if auth.is_err() {
+        return unauthorized_response();
+    }
+    next.run(request).await
+}
+
+fn validate_host_origin(headers: &HeaderMap) -> Result<(), Response> {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !is_loopback_host(host) {
+        return Err(forbidden_response());
+    }
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+    {
+        if !is_loopback_origin(origin) {
+            return Err(forbidden_response());
+        }
+    }
+    Ok(())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    matches!(name, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    let origin = origin.trim();
+    let without_scheme = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .unwrap_or(origin);
+    is_loopback_host(without_scheme.split('/').next().unwrap_or(""))
+}
+
+fn bearer_from_headers(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    value
+        .strip_prefix("Bearer ")
+        .or_else(|| value.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn bearer_from_context(ctx: &RequestContext<RoleServer>) -> Option<String> {
+    ctx.extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|parts| bearer_from_headers(&parts.headers))
+}
+
+fn unauthorized_response() -> Response {
+    (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
+}
+
+fn forbidden_response() -> Response {
+    (StatusCode::FORBIDDEN, "forbidden").into_response()
+}
+
+fn mcp_unauthorized() -> McpError {
+    McpError::invalid_params("unauthorized", None)
+}
+
+fn mcp_store_error(err: Error) -> McpError {
+    McpError::invalid_params(public_error(&err), None)
+}
+
+fn tool_store_error(err: Error) -> Result<CallToolResult, McpError> {
+    Ok(CallToolResult::error(vec![ContentBlock::text(
+        public_error(&err),
+    )]))
+}
+
+fn public_error(err: &Error) -> String {
+    match err {
+        Error::Unauthorized | Error::NotFound(_) => "unauthorized".to_string(),
+        Error::GuardRejected { rule_ids } => {
+            format!("write rejected by guard: {}", rule_ids.join(","))
+        }
+        Error::PathEscape(_) => "path rejected".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn ok_json(value: Value) -> Result<CallToolResult, McpError> {
+    Ok(CallToolResult::success(vec![ContentBlock::text(
+        value.to_string(),
+    )]))
+}
+
+fn hits_json(hits: &[crate::index::SearchHit]) -> Vec<Value> {
+    hits.iter()
+        .map(|hit| {
+            json!({
+                "id": hit.id,
+                "namespace": hit.namespace,
+                "title": hit.title,
+                "snippet": hit.snippet,
+                "trust_level": hit.trust_level.as_str(),
+                "score": hit.score,
+                "valid_from": hit.valid_from,
+                "valid_to": hit.valid_to,
+            })
+        })
+        .collect()
+}
+
+fn note_json(note: &Note) -> Value {
+    json!({
+        "id": note.id(),
+        "namespace": note.namespace(),
+        "title": note.title(),
+        "body": note.body,
+        "tags": note.tags(),
+        "trust_level": note.trust_level().as_str(),
+        "origin_kind": note.origin_kind().as_str(),
+        "source_agent": note.get_str("source_agent").or_else(|| note.get_str("agent")),
+        "source_ref": note.get_str("source_ref"),
+        "supersedes": note.get_str("supersedes"),
+        "hash": note.get_str("hash"),
+        "frontmatter": frontmatter_json(note),
+    })
+}
+
+fn frontmatter_json(note: &Note) -> Value {
+    let mut map = serde_json::Map::new();
+    for (key, value) in note.raw.iter() {
+        if let Some(key) = key.as_str() {
+            map.insert(key.to_string(), yaml_to_json(value));
+        }
+    }
+    Value::Object(map)
+}
+
+fn yaml_to_json(value: &yaml_serde::Value) -> Value {
+    match value {
+        yaml_serde::Value::Null => Value::Null,
+        yaml_serde::Value::Bool(v) => Value::Bool(*v),
+        yaml_serde::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                json!(i)
+            } else if let Some(f) = n.as_f64() {
+                json!(f)
+            } else {
+                json!(n.to_string())
+            }
+        }
+        yaml_serde::Value::String(s) => Value::String(s.clone()),
+        yaml_serde::Value::Sequence(items) => {
+            Value::Array(items.iter().map(yaml_to_json).collect())
+        }
+        yaml_serde::Value::Mapping(map) => {
+            let mut obj = serde_json::Map::new();
+            for (k, v) in map.iter() {
+                if let Some(key) = k.as_str() {
+                    obj.insert(key.to_string(), yaml_to_json(v));
+                }
+            }
+            Value::Object(obj)
+        }
+        yaml_serde::Value::Tagged(tagged) => yaml_to_json(&tagged.value),
+    }
+}
+
+pub fn generate_token() -> crate::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|err| Error::Message(err.to_string()))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub fn parse_capability(value: &str) -> crate::Result<Capability> {
+    match value {
+        "read" => Ok(Capability::Read),
+        "propose" => Ok(Capability::Propose),
+        "write_verified" => Ok(Capability::WriteVerified),
+        "promote" => Ok(Capability::Promote),
+        other => Err(Error::Message(format!("unknown capability {other}"))),
+    }
+}
+
+pub fn parse_guard_mode(value: &str) -> crate::Result<crate::guard::GuardMode> {
+    match value {
+        "reject" => Ok(crate::guard::GuardMode::Reject),
+        "redact" => Ok(crate::guard::GuardMode::Redact),
+        other => Err(Error::Message(format!("unknown guard mode {other}"))),
+    }
+}

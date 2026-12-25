@@ -1,8 +1,13 @@
+use std::io::{self, IsTerminal, Read};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use wardmem::index::SearchQuery;
+use wardmem::acl::Principal;
+use wardmem::mcp::{
+    generate_token, parse_bind, parse_capability, parse_guard_mode, serve_http, serve_stdio,
+};
 use wardmem::store::{MemoryStore, StoreConfig};
 use wardmem::TrustLevel;
 
@@ -18,6 +23,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    Serve {
+        #[arg(long)]
+        vault: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "stdio")]
+        transport: String,
+        #[arg(long, default_value = "127.0.0.1:8765")]
+        bind: String,
+        #[arg(long, default_value = "reject")]
+        guard_mode: String,
+        #[arg(long)]
+        export_root: Option<PathBuf>,
+        #[arg(long)]
+        token_env: Option<String>,
+    },
     Reindex {
         #[arg(long)]
         vault: PathBuf,
@@ -30,17 +51,49 @@ enum Command {
         #[arg(long)]
         data_dir: PathBuf,
     },
-    Search {
+    Token {
+        #[command(subcommand)]
+        command: TokenCommand,
+    },
+    Promote {
         #[arg(long)]
         vault: PathBuf,
         #[arg(long)]
         data_dir: PathBuf,
         #[arg(long)]
-        query: String,
+        id: String,
         #[arg(long)]
-        namespace: Option<String>,
+        to: String,
         #[arg(long)]
-        include_quarantined: bool,
+        reason: String,
+    },
+    Revoke {
+        #[arg(long)]
+        vault: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenCommand {
+    Add {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        client_id: String,
+        #[arg(long = "namespace", required = true)]
+        namespaces: Vec<String>,
+        #[arg(long = "capability", required = true)]
+        capabilities: Vec<String>,
+        #[arg(long)]
+        expires_at: Option<String>,
+        #[arg(long)]
+        token_env: Option<String>,
     },
 }
 
@@ -57,20 +110,41 @@ fn main() -> ExitCode {
 fn run() -> wardmem::Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
+        Command::Serve {
+            vault,
+            data_dir,
+            transport,
+            bind,
+            guard_mode,
+            export_root,
+            token_env,
+        } => {
+            let mut store = open_store(vault, data_dir)?;
+            store.set_guard_mode(parse_guard_mode(&guard_mode)?);
+            match transport.as_str() {
+                "stdio" => {
+                    let principal = stdio_principal(&store, token_env.as_deref())?;
+                    tokio_block(serve_stdio(store, principal, export_root))?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                "http" => {
+                    let addr: SocketAddr = parse_bind(&bind)?;
+                    tokio_block(serve_http(store, addr, export_root))?;
+                    Ok(ExitCode::SUCCESS)
+                }
+                other => Err(wardmem::Error::Message(format!(
+                    "unknown transport {other}"
+                ))),
+            }
+        }
         Command::Reindex { vault, data_dir } => {
-            let mut store = MemoryStore::open(StoreConfig {
-                vault_root: vault,
-                data_dir,
-            })?;
+            let mut store = open_store(vault, data_dir)?;
             let count = store.reindex()?;
             println!("reindexed {count} notes");
             Ok(ExitCode::SUCCESS)
         }
         Command::Verify { vault, data_dir } => {
-            let store = MemoryStore::open(StoreConfig {
-                vault_root: vault,
-                data_dir,
-            })?;
+            let store = open_store(vault, data_dir)?;
             let report = store.verify()?;
             if report.ok {
                 println!(
@@ -86,35 +160,102 @@ fn run() -> wardmem::Result<ExitCode> {
                 Ok(ExitCode::from(2))
             }
         }
-        Command::Search {
-            vault,
-            data_dir,
-            query,
-            namespace,
-            include_quarantined,
+        Command::Token {
+            command:
+                TokenCommand::Add {
+                    data_dir,
+                    client_id,
+                    namespaces,
+                    capabilities,
+                    expires_at,
+                    token_env,
+                },
         } => {
-            let store = MemoryStore::open(StoreConfig {
-                vault_root: vault,
-                data_dir,
+            std::fs::create_dir_all(&data_dir)?;
+            let mut store = MemoryStore::open(StoreConfig {
+                vault_root: data_dir.join("vault-unused"),
+                data_dir: data_dir.clone(),
             })?;
-            let hits = store.search(&SearchQuery {
-                query,
-                namespace,
-                min_trust: TrustLevel::AgentDraft,
-                include_quarantined,
-                as_of: None,
-                limit: 10,
-            })?;
-            for hit in hits {
-                println!(
-                    "{}\t{}\t{}\t{}",
-                    hit.id,
-                    hit.namespace,
-                    hit.trust_level.as_str(),
-                    hit.title
-                );
+            let (token, generated) = read_or_generate_token(token_env.as_deref())?;
+            let caps = capabilities
+                .iter()
+                .map(|cap| parse_capability(cap))
+                .collect::<wardmem::Result<Vec<_>>>()?;
+            store
+                .tokens_mut()
+                .add_token(&token, &client_id, namespaces, caps, expires_at)?;
+            if generated {
+                println!("{token}");
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Promote {
+            vault,
+            data_dir,
+            id,
+            to,
+            reason,
+        } => {
+            let mut store = open_store(vault, data_dir)?;
+            let to = TrustLevel::parse(&to)?;
+            let result = store.promote(&Principal::local_owner(), &id, to, &reason)?;
+            println!("{} {}", result.id, result.trust_level.as_str());
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Revoke {
+            vault,
+            data_dir,
+            id,
+            reason,
+        } => {
+            let mut store = open_store(vault, data_dir)?;
+            store.revoke(&Principal::local_owner(), &id, &reason)?;
+            println!("revoked {id}");
+            Ok(ExitCode::SUCCESS)
+        }
     }
+}
+
+fn open_store(vault: PathBuf, data_dir: PathBuf) -> wardmem::Result<MemoryStore> {
+    MemoryStore::open(StoreConfig {
+        vault_root: vault,
+        data_dir,
+    })
+}
+
+fn stdio_principal(store: &MemoryStore, token_env: Option<&str>) -> wardmem::Result<Principal> {
+    let Some(var) = token_env else {
+        return Ok(Principal::local_owner());
+    };
+    let token = std::env::var(var).map_err(|_| wardmem::Error::Unauthorized)?;
+    store.authenticate(&token)
+}
+
+fn read_or_generate_token(token_env: Option<&str>) -> wardmem::Result<(String, bool)> {
+    if let Some(var) = token_env {
+        let token = std::env::var(var).map_err(|_| {
+            wardmem::Error::Message(format!("environment variable {var} is not set"))
+        })?;
+        if token.trim().is_empty() {
+            return Err(wardmem::Error::Message("token is empty".to_string()));
+        }
+        return Ok((token, false));
+    }
+    if !io::stdin().is_terminal() {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        let token = buf.trim().to_string();
+        if !token.is_empty() {
+            return Ok((token, false));
+        }
+    }
+    Ok((generate_token()?, true))
+}
+
+fn tokio_block<F>(future: F) -> wardmem::Result<()>
+where
+    F: std::future::Future<Output = wardmem::Result<()>>,
+{
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(future)
 }

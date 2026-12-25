@@ -380,6 +380,89 @@ impl MemoryStore {
         Ok(entries)
     }
 
+    pub fn history_as_filtered(
+        &self,
+        principal: &Principal,
+        id: Option<&str>,
+        namespace: Option<&str>,
+        since_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>> {
+        let mut entries = self.history_as(principal, namespace, since_seq, limit.max(1))?;
+        if let Some(id) = id {
+            entries.retain(|entry| entry.id == id);
+        }
+        Ok(entries)
+    }
+
+    pub fn indexed_as(&self, principal: &Principal, id: &str) -> Result<crate::index::IndexedNote> {
+        require(principal, Capability::Read)?;
+        let indexed = self.index.get(id)?.ok_or(Error::Unauthorized)?;
+        if !principal.allows_namespace(&indexed.namespace) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(indexed)
+    }
+
+    pub fn export_namespace(
+        &self,
+        principal: &Principal,
+        namespace: &str,
+        out_dir: &Path,
+        export_root: &Path,
+    ) -> Result<usize> {
+        require(principal, Capability::Promote)?;
+        if !principal_is_wildcard(principal) {
+            return Err(Error::Unauthorized);
+        }
+        authorize_namespace(principal, Some(namespace))?;
+        validate_namespace(namespace)?;
+        fs::create_dir_all(export_root)?;
+        let root = fs::canonicalize(export_root)?;
+        let dest = if out_dir.is_absolute() {
+            out_dir.to_path_buf()
+        } else {
+            root.join(out_dir)
+        };
+        if dest
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(Error::PathEscape(out_dir.to_path_buf()));
+        }
+        fs::create_dir_all(&dest)?;
+        let dest_canon = fs::canonicalize(&dest)?;
+        if !dest_canon.starts_with(&root) {
+            return Err(Error::PathEscape(out_dir.to_path_buf()));
+        }
+
+        let mut count = 0usize;
+        let ns_dir = self.config.vault_root.join(namespace);
+        if !ns_dir.exists() {
+            return Ok(0);
+        }
+        for entry in WalkDir::new(&ns_dir).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(&ns_dir)
+                .map_err(|_| Error::PathEscape(path.to_path_buf()))?;
+            let target = dest_canon.join(relative);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let _ = resolve_in_vault(export_root, target.strip_prefix(&root).unwrap_or(relative))?;
+            fs::copy(path, &target)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
     pub fn verify_as(
         &self,
         principal: &Principal,

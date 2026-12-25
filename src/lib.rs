@@ -6,6 +6,7 @@ pub mod error;
 pub mod guard;
 pub mod hash;
 pub mod index;
+pub mod mcp;
 pub mod path;
 pub mod policy;
 pub mod store;

@@ -8,22 +8,20 @@ Markdown notes stay the source of truth. SQLite FTS5 is a rebuildable index. Eve
 
 ## Status
 
-**PR2 in progress.** The crate now includes the PR1 vault core plus write guards and namespace ACL:
+**PR3 in progress.** The crate now includes the vault core, write guards, namespace ACL, an `rmcp` MCP server, and the full CLI.
 
-- Markdown notes with YAML frontmatter, unknown-key preservation, and plain Markdown without frontmatter
-- Path safety against `..` traversal and symlinks that escape the vault root
-- Canonical BLAKE3 note hashes and `audit.jsonl` with sequence numbers and a hash chain
-- SQLite WAL + FTS5 BM25 search, `reindex`, versioning, and `as_of` queries
-- Secret/PII write guard (`reject` by default, optional `redact`) that never echoes matched values
-- Prompt-injection and Unicode heuristics ported from skill-gate (`SG-INJ-001..004`, `SG-UNI-001..003`)
-- Trust/`origin_kind` policy: `web`, `email`, and `external_agent` always quarantine
-- Hashed token ACL: `client_id`, namespaces, capabilities, optional expiry, constant-time lookup
+- Markdown notes with YAML frontmatter and a rebuildable SQLite FTS5 index
+- Secret/PII, prompt-injection, and Unicode write guards
+- Hashed token ACL with namespace isolation
+- MCP tools over `stdio` and loopback Streamable HTTP
+- CLI: `serve`, `verify`, `reindex`, `token add`, `promote`, `revoke`
 
-Not in PR2: MCP `stdio`/HTTP server (PR3), remote HTTPS and Obsidian import (PR4). Local vectors are deferred to v0.2; the default build is FTS5-only and does not pull ONNX Runtime.
+Not in PR3: remote HTTPS Bearer behind a TLS reverse proxy, and Obsidian import (PR4). Local vectors are deferred to v0.2. Default build is FTS5-only.
 
 ## Requirements
 
-- Rust **1.89** or newer (MSRV matches `rusqlite` 0.44)
+- Rust **1.89** or newer
+- MCP SDK: `rmcp` **3.17.0** (`rust-version` 1.88)
 - No system SQLite install: `rusqlite` is built with the `bundled` feature, including FTS5
 
 ## Build and test
@@ -36,32 +34,47 @@ cargo clippy --locked -- -D warnings
 cargo clippy --all-targets --locked -- -D warnings
 ```
 
-CLI for the current core:
+## CLI
 
 ```bash
-cargo run --locked -- reindex --vault ./vault --data-dir ./data
-cargo run --locked -- verify --vault ./vault --data-dir ./data
-cargo run --locked -- search --vault ./vault --data-dir ./data --query "memory"
+wardmem serve --vault ./vault --data-dir ./data --transport stdio --export-root ./export
+wardmem serve --vault ./vault --data-dir ./data --transport http --bind 127.0.0.1:8765
+wardmem verify --vault ./vault --data-dir ./data
+wardmem reindex --vault ./vault --data-dir ./data
+wardmem token add --data-dir ./data --client-id local --namespace borisoff --capability read --capability propose
+wardmem promote --vault ./vault --data-dir ./data --id <id> --to verified --reason reviewed
+wardmem revoke --vault ./vault --data-dir ./data --id <id> --reason obsolete
 ```
+
+`token add` reads a token from `--token-env`, stdin, or generates one and prints it once. Plaintext tokens are never stored.
+
+`stdio` authenticates as the local owner unless `--token-env` is set. Loopback HTTP requires a Bearer token and rejects non-loopback binds, hosts, and origins.
+
+## MCP tools
+
+| Tool | Capability | `readOnlyHint` |
+|---|---|---|
+| `memory_search` | `read` | true |
+| `memory_get` | `read` | true |
+| `memory_propose` | `propose` | false |
+| `memory_write` | `write_verified` | false |
+| `memory_promote` | `promote` | false |
+| `memory_revoke` | `promote` | false |
+| `memory_history` | `read` | true |
+| `memory_verify` | `read` | true |
+| `memory_export_md` | owner, `stdio` only | false |
+| `memory_reindex` | owner, `stdio` only | false |
 
 ## Layout
 
 ```text
-src/lib.rs          library crate used by later MCP/CLI work
-src/main.rs         CLI: reindex, verify, search
-src/vault.rs        Markdown + YAML frontmatter
-src/path.rs         vault path safety
-src/hash.rs         canonical BLAKE3 note hashes
-src/audit.rs        append-only audit.jsonl + verify
-src/index.rs        SQLite WAL + FTS5
-src/store.rs        write, search, reindex, versioning, ACL entry points
-src/guard/          secret/PII, injection, and Unicode heuristics
+src/mcp.rs          rmcp server, stdio + loopback HTTP
+src/main.rs         full CLI
+src/store.rs        authenticated vault operations
+src/guard/          secret/PII, injection, Unicode heuristics
 src/acl.rs          hashed tokens and capabilities
-src/policy.rs       trust and origin_kind assignment
 docs/RFC-v0.1.md    approved architecture RFC
 ```
-
-Vault files live under `<vault>/<namespace>/`. The audit journal, SQLite index, and hashed token file live in a separate data directory so Obsidian sync does not touch them.
 
 ## Roadmap
 
