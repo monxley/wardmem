@@ -106,6 +106,7 @@ struct SearchArgs {
 struct GetArgs {
     id: String,
     include_history: Option<bool>,
+    as_of: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -139,6 +140,20 @@ struct HistoryArgs {
     namespace: Option<String>,
     since_seq: Option<u64>,
     limit: Option<usize>,
+    as_of: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RetractArgs {
+    id: String,
+    reason: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct PackArgs {
+    query: String,
+    budget_tokens: usize,
+    namespace: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -181,7 +196,17 @@ impl WardmemServer {
                 limit,
             },
         ) {
-            Ok(hits) => ok_json(json!({ "hits": hits_json(&hits) })),
+            Ok(hits) => {
+                let mut payload = hits_json(&hits);
+                for (idx, hit) in hits.iter().enumerate() {
+                    if let Ok(indexed) = store.indexed_as(&principal, &hit.id) {
+                        payload[idx]["belief_state"] = json!(indexed.belief_state);
+                        payload[idx]["recorded_at"] = json!(indexed.recorded_at);
+                        payload[idx]["authority"] = json!(indexed.authority);
+                    }
+                }
+                ok_json(json!({ "hits": payload }))
+            }
             Err(err) => tool_store_error(err),
         }
     }
@@ -197,7 +222,7 @@ impl WardmemServer {
     ) -> Result<CallToolResult, McpError> {
         let principal = self.principal_for(&ctx).await?;
         let store = self.store.lock().await;
-        let note = match store.get_as(&principal, &args.id) {
+        let note = match store.get_as_of(&principal, &args.id, args.as_of.as_deref()) {
             Ok(note) => note,
             Err(err) => return tool_store_error(err),
         };
@@ -314,12 +339,13 @@ impl WardmemServer {
         let principal = self.principal_for(&ctx).await?;
         let limit = args.limit.unwrap_or(50).clamp(1, 200);
         let store = self.store.lock().await;
-        match store.history_as_filtered(
+        match store.history_as_of(
             &principal,
             args.id.as_deref(),
             args.namespace.as_deref(),
             args.since_seq,
             limit,
+            args.as_of.as_deref(),
         ) {
             Ok(entries) => ok_json(json!({
                 "entries": entries.iter().map(|entry| json!({
@@ -350,15 +376,22 @@ impl WardmemServer {
         let principal = self.principal_for(&ctx).await?;
         let store = self.store.lock().await;
         match store.verify_as(&principal, args.namespace.as_deref()) {
-            Ok(report) => ok_json(json!({
-                "ok": report.ok,
-                "entries": report.entries,
-                "head_hash": report.head_hash,
-                "failure": report.failure.map(|failure| json!({
-                    "seq": failure.seq,
-                    "reason": failure.reason,
-                })),
-            })),
+            Ok(report) => {
+                let conflicts = store.conflicts().unwrap_or_default();
+                ok_json(json!({
+                    "ok": report.ok && conflicts.is_empty(),
+                    "entries": report.entries,
+                    "head_hash": report.head_hash,
+                    "conflicts": conflicts.iter().map(|(key, state)| json!({
+                        "key": key,
+                        "state": state,
+                    })).collect::<Vec<_>>(),
+                    "failure": report.failure.map(|failure| json!({
+                        "seq": failure.seq,
+                        "reason": failure.reason,
+                    })),
+                }))
+            }
             Err(err) => tool_store_error(err),
         }
     }
@@ -385,6 +418,45 @@ impl WardmemServer {
             export_root,
         ) {
             Ok(count) => ok_json(json!({ "files": count })),
+            Err(err) => tool_store_error(err),
+        }
+    }
+
+    #[tool(
+        description = "Pack highest-utility non-redundant facts into a token budget",
+        annotations(read_only_hint = true)
+    )]
+    async fn memory_pack(
+        &self,
+        Parameters(args): Parameters<PackArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let principal = self.principal_for(&ctx).await?;
+        let store = self.store.lock().await;
+        match store.pack_as(
+            &principal,
+            &args.query,
+            args.namespace.as_deref(),
+            args.budget_tokens,
+        ) {
+            Ok(packed) => ok_json(json!(packed)),
+            Err(err) => tool_store_error(err),
+        }
+    }
+
+    #[tool(
+        description = "Retract a fact and transitively quarantine derived descendants",
+        annotations(read_only_hint = false)
+    )]
+    async fn memory_retract(
+        &self,
+        Parameters(args): Parameters<RetractArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let principal = self.principal_for(&ctx).await?;
+        let mut store = self.store.lock().await;
+        match store.retract(&principal, &args.id, &args.reason) {
+            Ok(report) => ok_json(json!(report)),
             Err(err) => tool_store_error(err),
         }
     }
@@ -867,6 +939,14 @@ fn note_json(note: &Note) -> Value {
         "source_ref": note.get_str("source_ref"),
         "supersedes": note.get_str("supersedes"),
         "hash": note.get_str("hash"),
+        "recorded_at": note.get_str("recorded_at"),
+        "parent_hashes": note.get_list("parent_hashes"),
+        "dag_hash": note.get_str("dag_hash"),
+        "authority": note.get_str("authority"),
+        "belief_state": note.get_str("belief_state"),
+        "taint": note.get_bool("taint"),
+        "derived_from": note.get_list("derived_from"),
+        "phase": note.get_str("phase"),
         "frontmatter": frontmatter_json(note),
     })
 }

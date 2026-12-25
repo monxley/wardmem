@@ -21,7 +21,7 @@ pub fn canonical_note_bytes(frontmatter: &Mapping, body: &str) -> Result<Vec<u8>
     let mut keys: Vec<String> = frontmatter
         .keys()
         .filter_map(|k| k.as_str().map(ToOwned::to_owned))
-        .filter(|k| k != "hash" && k != "prev_hash")
+        .filter(|k| k != "hash" && k != "prev_hash" && k != "dag_hash")
         .collect();
 
     keys.sort_by(|a, b| {

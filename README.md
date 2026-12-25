@@ -10,17 +10,16 @@ Markdown notes stay the source of truth. SQLite FTS5 is a rebuildable index. Eve
 
 ## Status
 
-**v0.1 is complete on `main`**. v0.2 adds **AMCP/1** (Anonymous Unlinkable MCP): local `stdio` MCP stays the client interface, and every network request uses a fixed 4096-byte unlinkable cell. See [`docs/AMCP-1.md`](docs/AMCP-1.md).
+**v0.3 Memory Engine** is implemented on top of v0.2 AMCP/1. v0.1 Markdown / `stdio` / loopback HTTP and v0.2 AMCP/1 (`4096`-byte cells, VOPRF, Noise_NK) stay backward compatible.
 
 - Markdown notes with YAML frontmatter and a rebuildable SQLite FTS5 index
 - Secret/PII, prompt-injection, and Unicode write guards
 - Hashed token ACL with namespace isolation
 - MCP tools over `stdio` and loopback Streamable HTTP
-- CLI: `serve`, `verify`, `reindex`, `import-obsidian`, `token add`, `promote`, `revoke`
+- CLI: `serve`, `verify`, `reindex`, `import-obsidian`, `token add`, `promote`, `revoke`, `retract`, `consolidate`
 - Remote HTTPS only behind a TLS reverse proxy; see [`docs/REMOTE_HTTPS.md`](docs/REMOTE_HTTPS.md)
-- AMCP/1: `serve --transport amcp`, `invite`, `connect`, `bridge`, `delegate`
-
-Local vectors are deferred to v0.2. Default build is FTS5-only.
+- **v0.2 AMCP/1:** anonymous unlinkable MCP — `serve --transport amcp`, `invite`, `connect`, `bridge`, `delegate`. See [`docs/AMCP-1.md`](docs/AMCP-1.md)
+- **v0.3 Memory Engine:** bi-temporal BLAKE3 Merkle-DAG, MV-CRDT/AGM, taint/`retract`, 3-layer hybrid retrieval + `memory_pack`, ACT-R/`PINNED`/MDL. See [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md)
 
 Timestamps use [`jiff`](https://crates.io/crates/jiff). Direct and optional `chrono` dependencies were removed so [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543) no longer matches this lockfile. The advisory lists no patched `chrono` release.
 
@@ -29,6 +28,7 @@ Timestamps use [`jiff`](https://crates.io/crates/jiff). Direct and optional `chr
 - Rust **1.89** or newer
 - MCP SDK: `rmcp` **3.17.0** (`rust-version` 1.88)
 - No system SQLite install: `rusqlite` is built with the `bundled` feature, including FTS5
+- Pure-Rust crypto only (no OpenSSL)
 
 ## Build and test
 
@@ -51,6 +51,8 @@ wardmem import-obsidian --src ./obsidian --vault ./vault --data-dir ./data --nam
 wardmem token add --data-dir ./data --client-id local --namespace borisoff --capability read --capability propose
 wardmem promote --vault ./vault --data-dir ./data --id <id> --to verified --reason reviewed
 wardmem revoke --vault ./vault --data-dir ./data --id <id> --reason obsolete
+wardmem retract --vault ./vault --data-dir ./data --id <id> --reason poisoned
+wardmem consolidate --vault ./vault --data-dir ./data --namespace notes --check-drift
 wardmem serve --vault ./vault --data-dir ./data --transport amcp --bind 127.0.0.1:8765
 wardmem invite --data-dir ./data --namespace notes --cap read --ttl 10m
 wardmem connect 'wardmem://pair?...' --for cursor --store "$HOME/.wardmem/amcp"
@@ -70,14 +72,44 @@ wardmem delegate --store "$HOME/.wardmem/amcp" --profile cursor --count 3 --cap 
 |---|---|---|
 | `memory_search` | `read` | true |
 | `memory_get` | `read` | true |
+| `memory_pack` | `read` | true |
 | `memory_propose` | `propose` | false |
 | `memory_write` | `write_verified` | false |
 | `memory_promote` | `promote` | false |
 | `memory_revoke` | `promote` | false |
+| `memory_retract` | `promote` | false |
 | `memory_history` | `read` | true |
 | `memory_verify` | `read` | true |
 | `memory_export_md` | owner, `stdio` only | false |
 | `memory_reindex` | owner, `stdio` only | false |
+
+`memory_search`, `memory_get`, and `memory_history` accept `as_of` for point-in-time reads.
+
+## v0.2 — AMCP/1 anonymous unlinkable MCP
+
+Local clients keep talking ordinary `stdio` MCP to `wardmem bridge`. Every network hop is a fixed **4096-byte** cell. Spend uses a Ristretto255 VOPRF, Privacy Pass style single-use tokens, and Noise_NK with no client static key. See [`docs/AMCP-1.md`](docs/AMCP-1.md).
+
+## v0.3 — Memory Engine
+
+### Bi-temporal BLAKE3 Merkle-DAG
+
+Each fact carries valid time (`valid_from`, optional `valid_to`) and transaction time (`recorded_at`), plus causal `parent_hashes`. `dag_hash` is a BLAKE3 digest over content, parents, and both clocks. Point-in-time `as_of` queries never rewrite historical Markdown.
+
+### MV-CRDT and AGM belief revision
+
+Facts that share an entity/attribute key form a multi-value register. Authority is a lattice: `user_verified > signed_external > multi_agent_quorum > single_agent`. Equal-authority disagreements are stored as `CONFLICT` and surfaced by search, get, and `memory_verify`.
+
+### Taint tracking and transitive retraction
+
+Untrusted web/email/prompt inputs set `taint`. `memory_retract` walks `derived_from`, then tombstones and quarantines the root and every descendant. Audit history stays append-only.
+
+### 3-layer hybrid retrieval and `memory_pack`
+
+Each namespace owns `data/ns/<namespace>/index.sqlite` in WAL mode. Search fuses FTS5/BM25, 1–2 hop Personalized PageRank, and optional 48-byte 1-bit sketches (Hamming/`popcnt`, local BLAKE3 projection, no embedding server) with weighted Reciprocal Rank Fusion. `memory_pack(query, budget_tokens)` uses MMR to fit a non-redundant pack into the token budget and, when compact, into one 4 KiB AMCP/1 cell.
+
+### ACT-R decay, PINNED, consolidate, KL-drift
+
+Activation is \(B_i = \ln \sum_j t_j^{-d}\) with \(d = 0.5\) for ordinary facts and \(d = 0\) for `PINNED` durable facts. `wardmem consolidate` writes MDL summaries of redundant low-activation episodic facts without deleting audit history. `--check-drift` flags a sudden per-namespace write-distribution shift via KL divergence.
 
 ## Benchmarks
 
@@ -93,11 +125,15 @@ cargo run --locked --example bench -- 10000
 ```text
 src/mcp.rs          rmcp server, stdio + loopback HTTP
 src/main.rs         full CLI
+src/engine/         v0.3 Memory Engine
+src/amcp/           v0.2 AMCP/1
 src/import.rs       Obsidian import
 src/store.rs        authenticated vault operations
 src/guard/          secret/PII, injection, Unicode heuristics
 src/acl.rs          hashed tokens and capabilities
 docs/RFC-v0.1.md    approved architecture RFC
+docs/AMCP-1.md      AMCP/1 anonymous unlinkable MCP
+docs/MEMORY-ENGINE.md  v0.3 bi-temporal engine
 docs/REMOTE_HTTPS.md reverse-proxy deployment
 examples/           Caddyfile, systemd unit, wardgate policy, bench
 ```
@@ -115,27 +151,19 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 | Security hardening · [#4](https://github.com/monxley/wardmem/pull/4), [#6](https://github.com/monxley/wardmem/pull/6) | 16 vetted security audit skills under `.cursor/skills/`; same-namespace check in `apply_supersede_windows` | ✅ Merged |
 | Docs · [#9](https://github.com/monxley/wardmem/pull/9) | Russian README and language switchers | ✅ Merged |
 
-### Next: v0.1.0 release and v0.2
+### v0.2 (complete on `main`)
 
-These items are **planned** and not implemented yet.
+| Item | Scope | Status |
+|---|---|---|
+| AMCP/1 · [#12](https://github.com/monxley/wardmem/pull/12) | Anonymous unlinkable MCP, 4096-byte cells, VOPRF, Noise_NK | ✅ Merged |
 
-**v0.1.0 release**
+### v0.3 (this change)
 
-- Git tag for the completed v0.1 tree on `main`
-- Reproducible release binaries and checksums for Linux x86_64 and aarch64
-- VPS deployment guide: `systemd` bound to `127.0.0.1`, with optional Caddy HTTPS in front
+| Item | Scope | Status |
+|---|---|---|
+| Memory Engine | Bi-temporal Merkle-DAG, MV-CRDT/AGM, taint/retract, hybrid RRF + `memory_pack`, ACT-R/MDL | In review |
 
-Loopback `systemd` and Caddy examples already live in [`examples/wardmem.service`](examples/wardmem.service), [`examples/Caddyfile`](examples/Caddyfile), and [`docs/REMOTE_HTTPS.md`](docs/REMOTE_HTTPS.md). The tagged release, published binaries, and a complete VPS guide are still planned.
-
-**v0.2**
-
-- AMCP/1 anonymous unlinkable MCP (`docs/AMCP-1.md`)
-- Local embeddings / vector search and hybrid FTS5 + vector ranking remain planned
-- Optional CLI/MCP seed import and export tooling with namespace isolation checks
-- Tighter `wardgate` policy presets and audit verification docs
-- Scheduled backup/restore verification
-
-Architecture details: [`docs/RFC-v0.1.md`](docs/RFC-v0.1.md).
+Architecture details: [`docs/RFC-v0.1.md`](docs/RFC-v0.1.md), [`docs/AMCP-1.md`](docs/AMCP-1.md), [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md).
 
 ## License
 

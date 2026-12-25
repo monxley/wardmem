@@ -8,14 +8,23 @@ use walkdir::WalkDir;
 use crate::acl::{authorize_namespace, require, Capability, Principal, TokenStore};
 use crate::audit::{verify_notes, AuditEntry, AuditLog, VerifyReport};
 use crate::clock::{now_rfc3339, today_utc};
+use crate::engine::{
+    activation, belief_key, dag_hash, derived_closure, fact_visible_as_of, hybrid_fuse, pack_facts,
+    parse_parent_hashes, record_now_unix, resolve_belief, unix_seconds, AuthorityWrite,
+    BeliefDecision, HybridCandidate,
+};
 use crate::error::{Error, Result};
 use crate::guard::{scan_text, GuardMode};
 use crate::hash::canonical_note_hash;
-use crate::index::{indexed_from_note, remove_db_files, Index, SearchHit, SearchQuery};
+use crate::index::{
+    indexed_from_note, namespace_index_path, remove_db_files, Index, NamespaceIndexes, SearchHit,
+    SearchQuery,
+};
 use crate::path::{
     note_relative_path, resolve_in_vault, revision_filename, slugify, validate_namespace,
 };
 use crate::policy::assign_trust;
+use crate::types::{taint_for_origin, Authority, BeliefState, MemoryPhase};
 use crate::types::{OriginKind, TrustLevel};
 use crate::vault::{read_note, write_note, Note};
 
@@ -32,6 +41,10 @@ impl StoreConfig {
 
     pub fn index_path(&self) -> PathBuf {
         self.data_dir.join("index.sqlite")
+    }
+
+    pub fn namespace_index_path(&self, namespace: &str) -> PathBuf {
+        namespace_index_path(&self.data_dir, namespace)
     }
 }
 
@@ -50,6 +63,17 @@ pub struct WriteRequest {
     pub supersedes: Option<String>,
     pub expected_hash: Option<String>,
     pub valid_from: Option<String>,
+    pub valid_to: Option<String>,
+    pub recorded_at: Option<String>,
+    pub parent_hashes: Vec<String>,
+    pub entity: Option<String>,
+    pub attribute: Option<String>,
+    pub authority: Option<Authority>,
+    pub source_kind: Option<String>,
+    pub taint: Option<bool>,
+    pub derived_from: Vec<String>,
+    pub phase: Option<MemoryPhase>,
+    pub pinned: bool,
     pub client_id: String,
     pub extra: yaml_serde::Mapping,
     pub write_verified: bool,
@@ -77,6 +101,17 @@ impl WriteRequest {
             supersedes: None,
             expected_hash: None,
             valid_from: None,
+            valid_to: None,
+            recorded_at: None,
+            parent_hashes: Vec::new(),
+            entity: None,
+            attribute: None,
+            authority: None,
+            source_kind: None,
+            taint: None,
+            derived_from: Vec::new(),
+            phase: None,
+            pinned: false,
             client_id: "local".to_string(),
             extra: yaml_serde::Mapping::new(),
             write_verified: false,
@@ -100,6 +135,7 @@ pub struct MemoryStore {
     config: StoreConfig,
     audit: AuditLog,
     index: Index,
+    ns_indexes: NamespaceIndexes,
     tokens: TokenStore,
     guard_mode: GuardMode,
 }
@@ -110,11 +146,13 @@ impl MemoryStore {
         fs::create_dir_all(&config.data_dir)?;
         let audit = AuditLog::open(config.audit_path())?;
         let index = Index::open(config.index_path())?;
+        let ns_indexes = NamespaceIndexes::open(&config.data_dir)?;
         let tokens = TokenStore::open(config.data_dir.join("tokens.json"))?;
         Ok(Self {
             config,
             audit,
             index,
+            ns_indexes,
             tokens,
             guard_mode: GuardMode::Reject,
         })
@@ -289,13 +327,117 @@ impl MemoryStore {
             None => note.set_null("supersedes"),
         }
         note.set_str("valid_from", valid_from.clone());
-        note.set_null("valid_to");
+        match &req.valid_to {
+            Some(value) => note.set_str("valid_to", value.clone()),
+            None => note.set_null("valid_to"),
+        }
         note.set_u32("revision", revision);
+
+        let recorded_at = req.recorded_at.clone().unwrap_or_else(|| now.clone());
+        note.set_str("recorded_at", recorded_at.clone());
+        let mut parent_hashes = parse_parent_hashes(&req.parent_hashes);
+        if let Some(prev_id) = &supersedes {
+            if let Ok(previous) = self.load_note_by_id(prev_id) {
+                if let Some(prev_hash) = previous.get_str("hash") {
+                    parent_hashes.push(prev_hash);
+                }
+                if let Some(prev_dag) = previous.get_str("dag_hash") {
+                    parent_hashes.push(prev_dag);
+                }
+            }
+        }
+        if let Ok(existing) = self.index.all_notes() {
+            if let Some(head) = existing
+                .iter()
+                .filter(|item| item.namespace == req.namespace)
+                .filter_map(|item| item.dag_hash.clone())
+                .next_back()
+            {
+                parent_hashes.push(head);
+            }
+        }
+        parent_hashes = parse_parent_hashes(&parent_hashes);
+        note.set_list("parent_hashes", &parent_hashes);
+
+        let owner = principal.has(Capability::WriteVerified) && principal.has(Capability::Promote);
+        let authority = req.authority.unwrap_or_else(|| {
+            Authority::from_write(trust, req.origin_kind, owner || req.write_verified)
+        });
+        note.set_str("authority", authority.as_str());
+        let source_kind = req
+            .source_kind
+            .clone()
+            .unwrap_or_else(|| req.origin_kind.as_str().to_string());
+        note.set_str("source_kind", source_kind);
+        let taint = req
+            .taint
+            .unwrap_or_else(|| taint_for_origin(req.origin_kind));
+        note.set_bool("taint", taint);
+        note.set_list("derived_from", &req.derived_from);
+        if let Some(entity) = &req.entity {
+            note.set_str("entity", entity.clone());
+        }
+        if let Some(attribute) = &req.attribute {
+            note.set_str("attribute", attribute.clone());
+        }
+        let pinned = req.pinned
+            || req.phase == Some(MemoryPhase::Pinned)
+            || req
+                .tags
+                .iter()
+                .any(|tag| tag.eq_ignore_ascii_case("pinned"));
+        let phase = if pinned {
+            MemoryPhase::Pinned
+        } else {
+            req.phase.unwrap_or(MemoryPhase::Episodic)
+        };
+        note.set_str("phase", phase.as_str());
+        note.set_bool("pinned", pinned);
+
+        let mut belief_state = if trust == TrustLevel::Quarantined {
+            BeliefState::Quarantined
+        } else {
+            BeliefState::Active
+        };
+        let mut conflict_peers = Vec::new();
+        if let (Some(entity), Some(attribute)) = (&req.entity, &req.attribute) {
+            let incoming = AuthorityWrite {
+                id: id.clone(),
+                value: req.body.clone(),
+                authority,
+            };
+            let existing = self.live_beliefs(&req.namespace, entity, attribute)?;
+            match resolve_belief(&existing, &incoming) {
+                BeliefDecision::Accept => {}
+                BeliefDecision::Revise { superseded } => {
+                    for prev in superseded {
+                        self.index.set_valid_to(&prev, &valid_from)?;
+                        if let Ok(ns) = self.ns_indexes.ensure(&req.namespace) {
+                            let _ = ns.set_valid_to(&prev, &valid_from);
+                        }
+                    }
+                }
+                BeliefDecision::KeepExisting => {}
+                BeliefDecision::Conflict { peers } => {
+                    belief_state = BeliefState::Conflict;
+                    conflict_peers = peers;
+                }
+            }
+        }
+        note.set_str("belief_state", belief_state.as_str());
 
         // Hash the on-disk representation so verify recomputes the same digest.
         let preview = Note::parse(&note.render()?)?;
         let hash = canonical_note_hash(&preview.raw, &preview.body)?;
         note.set_str("hash", hash.clone());
+        let dag = dag_hash(
+            &hash,
+            &parent_hashes,
+            &recorded_at,
+            &valid_from,
+            req.valid_to.as_deref(),
+        );
+        note.set_str("dag_hash", dag);
         let prev_hash = self
             .audit
             .read_all()?
@@ -334,8 +476,37 @@ impl MemoryStore {
 
         let indexed = indexed_from_note(&note, &relative.to_string_lossy(), &id)?;
         self.index.upsert_note(&indexed)?;
+        self.index
+            .record_write_label(unix_seconds(&recorded_at), req.origin_kind.as_str())?;
+        {
+            let ns = self.ns_indexes.ensure(&req.namespace)?;
+            ns.upsert_note(&indexed)?;
+            ns.record_write_label(unix_seconds(&recorded_at), req.origin_kind.as_str())?;
+        }
         if let Some(prev_id) = supersedes.take() {
+            // Index-only valid_to keeps historical Markdown immutable.
             self.index.set_valid_to(&prev_id, &valid_from)?;
+            if let Some(ns) = self.ns_indexes.get_mut(&req.namespace) {
+                ns.set_valid_to(&prev_id, &valid_from)?;
+            }
+        }
+        if !conflict_peers.is_empty() {
+            for peer in &conflict_peers {
+                self.index
+                    .set_belief_state(peer, BeliefState::Conflict.as_str())?;
+                if let Some(ns) = self.ns_indexes.get_mut(&req.namespace) {
+                    ns.set_belief_state(peer, BeliefState::Conflict.as_str())?;
+                }
+            }
+            if let (Some(entity), Some(attribute)) = (&req.entity, &req.attribute) {
+                let key = belief_key(&req.namespace, entity, attribute);
+                self.index
+                    .set_belief_winner(&key, None, BeliefState::Conflict.as_str())?;
+            }
+        } else if let (Some(entity), Some(attribute)) = (&req.entity, &req.attribute) {
+            let key = belief_key(&req.namespace, entity, attribute);
+            self.index
+                .set_belief_winner(&key, Some(&id), belief_state.as_str())?;
         }
 
         Ok(WriteResult {
@@ -366,7 +537,7 @@ impl MemoryStore {
     }
 
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>> {
-        self.index.search(query)
+        self.hybrid_search(query, None, None)
     }
 
     pub fn search_as(&self, principal: &Principal, query: SearchQuery) -> Result<Vec<SearchHit>> {
@@ -389,9 +560,7 @@ impl MemoryStore {
         } else {
             Some(principal.namespaces.as_slice())
         };
-        let hits = self
-            .index
-            .search_scoped_deadline(&query, allowed, deadline)?;
+        let hits = self.hybrid_search(&query, allowed, deadline)?;
         Ok(hits
             .into_iter()
             .filter(|hit| principal.allows_namespace(&hit.namespace))
@@ -566,6 +735,9 @@ impl MemoryStore {
         authorize_namespace(principal, Some(&namespace))?;
         let now = now_rfc3339();
         self.index.set_valid_to(id, &now)?;
+        if let Some(ns) = self.ns_indexes.get_mut(&namespace) {
+            ns.set_valid_to(id, &now)?;
+        }
         let hash = note.get_str("hash").unwrap_or_default();
         self.audit.append(crate::audit::AuditAppend {
             ts: &now,
@@ -593,6 +765,8 @@ impl MemoryStore {
         drop_index(&mut self.index, &self.config.index_path())?;
         self.index = Index::open(self.config.index_path())?;
         self.index.clear()?;
+        self.ns_indexes.drop_all()?;
+        self.ns_indexes = NamespaceIndexes::open(&self.config.data_dir)?;
 
         let mut count = 0usize;
         for entry in WalkDir::new(&self.config.vault_root)
@@ -615,11 +789,20 @@ impl MemoryStore {
             let fallback_id = fallback_id(relative);
             let indexed = indexed_from_note(&note, &relative.to_string_lossy(), &fallback_id)?;
             self.index.upsert_note(&indexed)?;
+            if !indexed.namespace.is_empty() {
+                let ns = self.ns_indexes.ensure(&indexed.namespace)?;
+                ns.upsert_note(&indexed)?;
+            }
             count += 1;
         }
         let warnings = self.index.apply_supersede_windows()?;
         for warning in &warnings {
             eprintln!("{warning}");
+        }
+        for name in self.ns_indexes.namespaces() {
+            if let Some(ns) = self.ns_indexes.get_mut(&name) {
+                let _ = ns.apply_supersede_windows()?;
+            }
         }
         Ok(count)
     }
@@ -778,6 +961,391 @@ impl MemoryStore {
         self.index.path()
     }
 
+    fn live_beliefs(
+        &self,
+        namespace: &str,
+        entity: &str,
+        attribute: &str,
+    ) -> Result<Vec<AuthorityWrite>> {
+        let mut out = Vec::new();
+        for note in self.index.all_notes()? {
+            if note.namespace != namespace {
+                continue;
+            }
+            if note.entity.as_deref() != Some(entity)
+                || note.attribute.as_deref() != Some(attribute)
+            {
+                continue;
+            }
+            if note.valid_to.is_some()
+                || note.belief_state == BeliefState::Retracted.as_str()
+                || note.trust_level == TrustLevel::Quarantined
+            {
+                continue;
+            }
+            out.push(AuthorityWrite {
+                id: note.id,
+                value: note.body,
+                authority: Authority::parse(&note.authority).unwrap_or(Authority::SingleAgent),
+            });
+        }
+        Ok(out)
+    }
+
+    fn hybrid_search(
+        &self,
+        query: &SearchQuery,
+        allowed_namespaces: Option<&[String]>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<SearchHit>> {
+        let mut fts_query = query.clone();
+        fts_query.limit = 50;
+        let fts_hits =
+            self.index
+                .search_scoped_deadline(&fts_query, allowed_namespaces, deadline)?;
+        if fts_hits.is_empty() && query.query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let as_of = query
+            .as_of
+            .clone()
+            .unwrap_or_else(crate::clock::now_rfc3339);
+        let notes = self.scoped_notes(query, allowed_namespaces)?;
+        let docs: Vec<(String, String)> = notes
+            .iter()
+            .map(|note| (note.id.clone(), format!("{} {}", note.title, note.body)))
+            .collect();
+        let vector_ids = crate::engine::retrieve::vector_recall(
+            &query.query,
+            &docs,
+            crate::engine::retrieve::default_vector_threshold(),
+        );
+        let vector_rank = crate::engine::retrieve::vector_ranks(&query.query, &docs);
+
+        let mut candidate_ids: Vec<String> = fts_hits.iter().map(|hit| hit.id.clone()).collect();
+        for id in vector_ids {
+            if !candidate_ids.contains(&id) {
+                candidate_ids.push(id);
+            }
+        }
+        if candidate_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let edges = self.index.graph_edges()?;
+        let ppr = crate::engine::retrieve::personalized_pagerank(&candidate_ids, &edges, 2);
+        let now = record_now_unix();
+        let fts_rank: HashMap<String, usize> = fts_hits
+            .iter()
+            .enumerate()
+            .map(|(idx, hit)| (hit.id.clone(), idx + 1))
+            .collect();
+
+        let mut candidates = Vec::new();
+        for id in &candidate_ids {
+            let Some(note) = notes.iter().find(|note| note.id == *id) else {
+                continue;
+            };
+            if !fact_visible_as_of(note.valid_from.as_deref(), note.valid_to.as_deref(), &as_of) {
+                continue;
+            }
+            if !query.include_quarantined && note.trust_level == TrustLevel::Quarantined {
+                continue;
+            }
+            if !note.trust_level.meets_min(query.min_trust) {
+                continue;
+            }
+            if note.belief_state == BeliefState::Retracted.as_str() {
+                continue;
+            }
+            let phase = if note.pinned {
+                MemoryPhase::Pinned
+            } else {
+                MemoryPhase::parse(&note.phase)
+            };
+            let accesses = self.index.accesses(&note.id).unwrap_or_default();
+            candidates.push(HybridCandidate {
+                id: note.id.clone(),
+                title: note.title.clone(),
+                body: note.body.clone(),
+                fts_rank: fts_rank.get(&note.id).copied(),
+                ppr_score: ppr.get(&note.id).copied().unwrap_or(0.0),
+                vector_rank: vector_rank.get(&note.id).copied(),
+                activation: activation(&accesses, now, phase),
+            });
+        }
+        let ranked = hybrid_fuse(&candidates);
+        let mut hits = Vec::new();
+        for item in ranked.into_iter().take(query.limit.clamp(1, 50)) {
+            if let Some(note) = notes.iter().find(|note| note.id == item.id) {
+                hits.push(SearchHit {
+                    id: note.id.clone(),
+                    namespace: note.namespace.clone(),
+                    title: note.title.clone(),
+                    snippet: snippet_from_note(&note.body, &query.query),
+                    trust_level: note.trust_level,
+                    score: item.score,
+                    valid_from: note.valid_from.clone(),
+                    valid_to: note.valid_to.clone(),
+                });
+            }
+        }
+        Ok(hits)
+    }
+
+    fn scoped_notes(
+        &self,
+        query: &SearchQuery,
+        allowed_namespaces: Option<&[String]>,
+    ) -> Result<Vec<crate::index::IndexedNote>> {
+        let mut notes = Vec::new();
+        if let Some(namespace) = &query.namespace {
+            if let Some(index) = self.ns_indexes.get(namespace) {
+                notes = index.all_notes()?;
+            }
+        }
+        if notes.is_empty() {
+            notes = self.index.all_notes()?;
+        }
+        notes.retain(|note| {
+            query
+                .namespace
+                .as_ref()
+                .map(|ns| note.namespace == *ns)
+                .unwrap_or(true)
+                && allowed_namespaces
+                    .map(|allowed| allowed.iter().any(|ns| ns == "*" || ns == &note.namespace))
+                    .unwrap_or(true)
+        });
+        Ok(notes)
+    }
+
+    pub fn get_as_of(&self, principal: &Principal, id: &str, as_of: Option<&str>) -> Result<Note> {
+        let note = self.get_as(principal, id)?;
+        let Some(as_of) = as_of else {
+            return Ok(note);
+        };
+        let indexed = self.index.get(id)?;
+        if let Some(indexed) = indexed {
+            if !fact_visible_as_of(
+                indexed.valid_from.as_deref(),
+                indexed.valid_to.as_deref(),
+                as_of,
+            ) {
+                return Err(Error::NotFound(id.to_string()));
+            }
+        }
+        Ok(note)
+    }
+
+    pub fn history_as_of(
+        &self,
+        principal: &Principal,
+        id: Option<&str>,
+        namespace: Option<&str>,
+        since_seq: Option<u64>,
+        limit: usize,
+        as_of: Option<&str>,
+    ) -> Result<Vec<AuditEntry>> {
+        let mut entries = self.history_as_filtered(principal, id, namespace, since_seq, limit)?;
+        if let Some(as_of) = as_of {
+            let as_of = crate::clock::normalize_timestamp(as_of);
+            entries.retain(|entry| crate::clock::normalize_timestamp(&entry.ts) <= as_of);
+        }
+        Ok(entries)
+    }
+
+    pub fn retract(
+        &mut self,
+        principal: &Principal,
+        id: &str,
+        _reason: &str,
+    ) -> Result<crate::engine::RetractReport> {
+        require(principal, Capability::Promote)?;
+        let note = self.get_as_for_promote(principal, id)?;
+        let namespace = note.namespace().unwrap_or_default();
+        authorize_namespace(principal, Some(&namespace))?;
+        let graph = self.index.derived_map()?;
+        let closed = derived_closure(id, &graph);
+        let now = now_rfc3339();
+        let mut retracted = Vec::new();
+        let mut quarantined = Vec::new();
+        for target in &closed {
+            if let Ok(target_note) = self.load_note_by_id(target) {
+                let target_ns = target_note.namespace().unwrap_or_default();
+                if target_ns != namespace {
+                    continue;
+                }
+                self.index.set_valid_to(target, &now)?;
+                self.index
+                    .set_belief_state(target, BeliefState::Retracted.as_str())?;
+                self.index
+                    .set_trust_level(target, TrustLevel::Quarantined)?;
+                if let Some(ns) = self.ns_indexes.get_mut(&namespace) {
+                    ns.set_valid_to(target, &now)?;
+                    ns.set_belief_state(target, BeliefState::Retracted.as_str())?;
+                    ns.set_trust_level(target, TrustLevel::Quarantined)?;
+                }
+                let hash = target_note.get_str("hash").unwrap_or_default();
+                self.audit.append(crate::audit::AuditAppend {
+                    ts: &now,
+                    op: "retract",
+                    id: target,
+                    namespace: &namespace,
+                    client_id: &principal.client_id,
+                    trust_level: TrustLevel::Quarantined,
+                    content_hash: &hash,
+                    rule_ids: &[],
+                })?;
+                retracted.push(target.clone());
+                quarantined.push(target.clone());
+            }
+        }
+        Ok(crate::engine::RetractReport {
+            root: id.to_string(),
+            retracted,
+            quarantined,
+        })
+    }
+
+    pub fn pack_as(
+        &self,
+        principal: &Principal,
+        query: &str,
+        namespace: Option<&str>,
+        budget_tokens: usize,
+    ) -> Result<crate::engine::PackResult> {
+        require(principal, Capability::Read)?;
+        authorize_namespace(principal, namespace)?;
+        let hits = self.search_as(
+            principal,
+            SearchQuery {
+                query: query.to_string(),
+                namespace: namespace.map(ToOwned::to_owned),
+                min_trust: TrustLevel::AgentDraft,
+                include_quarantined: false,
+                as_of: None,
+                limit: 50,
+            },
+        )?;
+        let mut candidates = Vec::new();
+        for hit in hits {
+            let note = self.load_note_by_id(&hit.id)?;
+            candidates.push((hit.id, hit.title, note.body, hit.score.max(0.01)));
+        }
+        Ok(pack_facts(query, budget_tokens, &candidates))
+    }
+
+    pub fn conflicts(&self) -> Result<Vec<(String, String)>> {
+        self.index.conflicts()
+    }
+
+    pub fn consolidate(
+        &mut self,
+        namespace: Option<&str>,
+        check_drift: bool,
+    ) -> Result<(
+        crate::engine::ConsolidateReport,
+        Option<crate::engine::DriftReport>,
+    )> {
+        let ns = namespace.unwrap_or("default");
+        if let Some(namespace) = namespace {
+            validate_namespace(namespace)?;
+        }
+        let now = record_now_unix();
+        let notes = self.index.all_notes()?;
+        let mut facts = Vec::new();
+        for note in notes.iter().filter(|note| {
+            namespace
+                .map(|wanted| note.namespace == wanted)
+                .unwrap_or(true)
+        }) {
+            let phase = if note.pinned {
+                MemoryPhase::Pinned
+            } else {
+                MemoryPhase::parse(&note.phase)
+            };
+            let accesses = self.index.accesses(&note.id)?;
+            facts.push(crate::engine::consolidate::ConsolidateFact {
+                id: note.id.clone(),
+                title: note.title.clone(),
+                body: note.body.clone(),
+                phase,
+                activation: activation(&accesses, now, phase),
+                pinned: note.pinned,
+            });
+        }
+        let groups = crate::engine::consolidate::low_activation_groups(&facts, 0.5);
+        let mut semantic_ids = Vec::new();
+        for group in &groups {
+            let members: Vec<&crate::engine::consolidate::ConsolidateFact> = facts
+                .iter()
+                .filter(|fact| group.contains(&fact.id))
+                .collect();
+            let (title, body) = crate::engine::consolidate::mdl_summary(&members);
+            let mut req = WriteRequest::new(
+                namespace.unwrap_or_else(|| {
+                    notes
+                        .iter()
+                        .find(|note| group.contains(&note.id))
+                        .map(|note| note.namespace.as_str())
+                        .unwrap_or(ns)
+                }),
+                title,
+                body,
+            );
+            req.origin_kind = OriginKind::Owner;
+            req.write_verified = true;
+            req.force_trust = Some(TrustLevel::Verified);
+            req.phase = Some(MemoryPhase::Semantic);
+            req.derived_from = group.clone();
+            req.audit_op = Some("consolidate".to_string());
+            let written = self.write(req)?;
+            semantic_ids.push(written.id);
+            for id in group {
+                self.index
+                    .set_belief_state(id, BeliefState::Consolidated.as_str())?;
+            }
+        }
+        let report = crate::engine::consolidate_namespace(
+            namespace.unwrap_or("*"),
+            groups.len(),
+            semantic_ids.len(),
+            semantic_ids,
+        );
+        let drift = if check_drift {
+            let labels = self.index.write_label_counts(None, None)?;
+            let split = now - 86_400.0;
+            let recent = self.index.write_label_counts(Some(split), None)?;
+            let baseline = self.index.write_label_counts(None, Some(split))?;
+            let _ = labels;
+            Some(crate::engine::detect_kl_drift(
+                namespace.unwrap_or("*"),
+                &recent,
+                &baseline,
+                0.35,
+            ))
+        } else {
+            None
+        };
+        Ok((report, drift))
+    }
+
+    pub fn note_activation(&self, id: &str) -> Result<f64> {
+        let note = self
+            .index
+            .get(id)?
+            .ok_or_else(|| Error::NotFound(id.to_string()))?;
+        let phase = if note.pinned {
+            MemoryPhase::Pinned
+        } else {
+            MemoryPhase::parse(&note.phase)
+        };
+        let accesses = self.index.accesses(id)?;
+        Ok(activation(&accesses, record_now_unix(), phase))
+    }
+
     fn load_note_by_id(&self, id: &str) -> Result<Note> {
         if let Some(indexed) = self.index.get(id)? {
             return read_note(&self.config.vault_root, Path::new(&indexed.path));
@@ -803,6 +1371,24 @@ impl MemoryStore {
         }
         Err(Error::NotFound(id.to_string()))
     }
+}
+
+fn snippet_from_note(body: &str, query: &str) -> String {
+    let needle = query.split_whitespace().next().unwrap_or("").to_lowercase();
+    if needle.is_empty() {
+        return body.chars().take(120).collect();
+    }
+    let flat = body.replace('\n', " ");
+    let lower = flat.to_lowercase();
+    if let Some(idx) = lower.find(&needle) {
+        let start = idx.saturating_sub(40);
+        return flat
+            .chars()
+            .skip(flat[..start.min(flat.len())].chars().count())
+            .take(120)
+            .collect();
+    }
+    flat.chars().take(120).collect()
 }
 
 fn principal_is_wildcard(principal: &Principal) -> bool {

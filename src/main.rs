@@ -156,6 +156,26 @@ enum Command {
         #[arg(long)]
         reason: String,
     },
+    Consolidate {
+        #[arg(long)]
+        vault: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        namespace: Option<String>,
+        #[arg(long)]
+        check_drift: bool,
+    },
+    Retract {
+        #[arg(long)]
+        vault: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        reason: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -403,6 +423,37 @@ fn run() -> wardmem::Result<ExitCode> {
             let mut store = open_store(vault, data_dir)?;
             store.revoke(&Principal::local_owner(), &id, &reason)?;
             println!("revoked {id}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Consolidate {
+            vault,
+            data_dir,
+            namespace,
+            check_drift,
+        } => {
+            let mut store = open_store(vault, data_dir)?;
+            let (report, drift) = store.consolidate(namespace.as_deref(), check_drift)?;
+            println!(
+                "consolidated groups={} summarized={} audit_retained={}",
+                report.groups, report.summarized, report.retained_audit
+            );
+            if let Some(drift) = drift {
+                println!(
+                    "kl_drift namespace={} kl={:.4} flagged={}",
+                    drift.namespace, drift.kl_divergence, drift.flagged
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Retract {
+            vault,
+            data_dir,
+            id,
+            reason,
+        } => {
+            let mut store = open_store(vault, data_dir)?;
+            let report = store.retract(&Principal::local_owner(), &id, &reason)?;
+            println!("retracted {}", report.retracted.join(","));
             Ok(ExitCode::SUCCESS)
         }
     }
