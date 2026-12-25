@@ -231,6 +231,14 @@ impl Index {
     }
 
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>> {
+        self.search_scoped(query, None)
+    }
+
+    pub fn search_scoped(
+        &self,
+        query: &SearchQuery,
+        allowed_namespaces: Option<&[String]>,
+    ) -> Result<Vec<SearchHit>> {
         let fts = fts_query(&query.query);
         if fts.is_empty() {
             return Ok(Vec::new());
@@ -244,6 +252,18 @@ impl Index {
         );
         let min_rank = trust_rank(query.min_trust);
         let include_quarantined = if query.include_quarantined { 1 } else { 0 };
+
+        let scoped: Vec<String> = allowed_namespaces
+            .unwrap_or(&[])
+            .iter()
+            .filter(|ns| ns.as_str() != "*")
+            .cloned()
+            .collect();
+        let restrict = allowed_namespaces.is_some()
+            && !allowed_namespaces.unwrap_or(&[]).iter().any(|ns| ns == "*");
+        if restrict && scoped.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let mut sql = String::from(
             r#"
@@ -264,21 +284,47 @@ impl Index {
                   ) >= ?4
             "#,
         );
+        let mut next_idx = 5;
         if query.namespace.is_some() {
-            sql.push_str(" AND n.namespace = ?5");
-            sql.push_str(" ORDER BY score ASC, n.id ASC LIMIT ?6");
-        } else {
-            sql.push_str(" ORDER BY score ASC, n.id ASC LIMIT ?5");
+            sql.push_str(&format!(" AND n.namespace = ?{next_idx}"));
+            next_idx += 1;
         }
+        if restrict {
+            let placeholders: Vec<String> = (0..scoped.len())
+                .map(|i| format!("?{}", next_idx + i))
+                .collect();
+            sql.push_str(&format!(
+                " AND n.namespace IN ({})",
+                placeholders.join(", ")
+            ));
+            next_idx += scoped.len();
+        }
+        sql.push_str(&format!(" ORDER BY score ASC, n.id ASC LIMIT ?{next_idx}"));
 
         let mut stmt = self.conn.prepare(&sql)?;
         let mut hits = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            fts.into(),
+            as_of.into(),
+            include_quarantined.into(),
+            min_rank.into(),
+        ];
+        if let Some(ns) = &query.namespace {
+            values.push(ns.clone().into());
+        }
+        if restrict {
+            for ns in &scoped {
+                values.push(ns.clone().into());
+            }
+        }
+        values.push(limit.into());
 
-        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<SearchHit> {
+        let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
+        while let Some(row) = rows.next()? {
             let body: String = row.get(3)?;
             let trust_raw: String = row.get(4)?;
             let trust_level = TrustLevel::parse(&trust_raw).unwrap_or(TrustLevel::Quarantined);
-            Ok(SearchHit {
+            hits.push(SearchHit {
                 id: row.get(0)?,
                 namespace: row.get(1)?,
                 title: row.get(2)?,
@@ -287,23 +333,7 @@ impl Index {
                 score: row.get(7)?,
                 valid_from: row.get(5)?,
                 valid_to: row.get(6)?,
-            })
-        };
-
-        let rows = if let Some(ns) = &query.namespace {
-            stmt.query_map(
-                params![fts, as_of, include_quarantined, min_rank, ns, limit],
-                map_row,
-            )?
-        } else {
-            stmt.query_map(
-                params![fts, as_of, include_quarantined, min_rank, limit],
-                map_row,
-            )?
-        };
-
-        for row in rows {
-            hits.push(row?);
+            });
         }
         Ok(hits)
     }

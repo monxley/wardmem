@@ -165,8 +165,7 @@ impl MemoryStore {
         }
         req.client_id = principal.client_id.clone();
 
-        let scan_input = format!("{}\n{}", req.title, req.body);
-        let report = scan_text(&scan_input, self.guard_mode);
+        let mut report = scan_text(&format!("{}\n{}", req.title, req.body), self.guard_mode);
         if report.has_secrets() {
             if self.guard_mode == GuardMode::Reject {
                 let rule_ids = report.secret_rule_ids();
@@ -183,18 +182,25 @@ impl MemoryStore {
                 });
                 return Err(Error::GuardRejected { rule_ids });
             }
-            if let Some(redacted) = report.redacted_text {
-                // scan_input is title + body; redact the body independently to keep the title usable.
-                req.body = crate::guard::secrets::redact_secrets(&req.body);
-                req.title = crate::guard::secrets::redact_secrets(&req.title);
-                let _ = redacted;
-            }
+            req.body = crate::guard::secrets::redact_secrets(&req.body);
+            req.title = crate::guard::secrets::redact_secrets(&req.title);
+            report = scan_text(&format!("{}\n{}", req.title, req.body), self.guard_mode);
         }
 
         let mut revision = 1u32;
         let mut supersedes = req.supersedes.clone();
         if let Some(prev_id) = &req.supersedes {
-            let previous = self.load_note_by_id(prev_id)?;
+            let previous = match self.load_note_by_id(prev_id) {
+                Ok(note) => note,
+                Err(Error::NotFound(_)) if !principal_is_wildcard(principal) => {
+                    return Err(Error::Unauthorized);
+                }
+                Err(err) => return Err(err),
+            };
+            let previous_namespace = previous.namespace().unwrap_or_default();
+            if !principal.allows_namespace(&previous_namespace) {
+                return Err(Error::Unauthorized);
+            }
             let actual = previous.get_str("hash").unwrap_or(previous.content_hash()?);
             if let Some(expected) = &req.expected_hash {
                 if expected != &actual {
@@ -214,15 +220,13 @@ impl MemoryStore {
             });
         }
 
-        let injection =
-            scan_text(&format!("{}\n{}", req.title, req.body), self.guard_mode).has_heuristics();
+        let injection = report.has_heuristics();
         let trust = if let Some(forced) = req.force_trust {
             forced
         } else {
             assign_trust(req.origin_kind, principal, req.write_verified, injection)
         };
-        let warnings = scan_text(&format!("{}\n{}", req.title, req.body), self.guard_mode)
-            .heuristic_rule_ids();
+        let warnings = report.heuristic_rule_ids();
         let id = Ulid::generate().to_string();
         let now = Utc::now().to_rfc3339();
         let date = req
@@ -343,7 +347,12 @@ impl MemoryStore {
         if query.include_quarantined && !principal.has(Capability::Promote) {
             return Err(Error::Unauthorized);
         }
-        let hits = self.index.search(&query)?;
+        let allowed = if principal_is_wildcard(principal) {
+            None
+        } else {
+            Some(principal.namespaces.as_slice())
+        };
+        let hits = self.index.search_scoped(&query, allowed)?;
         Ok(hits
             .into_iter()
             .filter(|hit| principal.allows_namespace(&hit.namespace))
@@ -378,7 +387,7 @@ impl MemoryStore {
     ) -> Result<VerifyReport> {
         require(principal, Capability::Read)?;
         authorize_namespace(principal, namespace)?;
-        self.verify()
+        self.verify_scoped(principal, namespace)
     }
 
     pub fn promote(
@@ -497,6 +506,102 @@ impl MemoryStore {
         Ok(verify_notes(&entries, &notes))
     }
 
+    fn verify_scoped(
+        &self,
+        principal: &Principal,
+        namespace: Option<&str>,
+    ) -> Result<VerifyReport> {
+        let entries = self.audit.read_all()?;
+        let journal = crate::audit::verify_journal(&entries);
+        let visible_entries = entries
+            .iter()
+            .filter(|entry| entry_visible(principal, namespace, &entry.namespace))
+            .count() as u64;
+
+        if !journal.ok {
+            let visible = journal
+                .failure
+                .as_ref()
+                .and_then(|failure| entries.iter().find(|entry| entry.seq == failure.seq))
+                .map(|entry| entry_visible(principal, namespace, &entry.namespace))
+                .unwrap_or(false);
+            if !visible {
+                return Ok(generic_verify_failure(visible_entries, &journal.head_hash));
+            }
+            return Ok(VerifyReport {
+                entries: visible_entries,
+                ..journal
+            });
+        }
+
+        let notes = self.load_all_notes()?;
+        for (id, note) in &notes {
+            let note_ns = note.namespace().unwrap_or_default();
+            let Some(entry) = entries.iter().rev().find(|e| e.id == *id) else {
+                continue;
+            };
+            let mismatch = match note.content_hash() {
+                Ok(actual) => {
+                    actual != entry.content_hash
+                        || note
+                            .get_str("hash")
+                            .map(|stored| stored != actual)
+                            .unwrap_or(false)
+                }
+                Err(_) => true,
+            };
+            if !mismatch {
+                continue;
+            }
+            if entry_visible(principal, namespace, &note_ns) {
+                return Ok(VerifyReport {
+                    ok: false,
+                    entries: visible_entries,
+                    head_hash: journal.head_hash,
+                    failure: Some(crate::audit::VerifyFailure {
+                        seq: entry.seq,
+                        reason: format!("note {id} content hash mismatch: file was modified"),
+                    }),
+                });
+            }
+            return Ok(generic_verify_failure(visible_entries, &journal.head_hash));
+        }
+
+        Ok(VerifyReport {
+            ok: true,
+            entries: visible_entries,
+            head_hash: journal.head_hash,
+            failure: None,
+        })
+    }
+
+    fn load_all_notes(&self) -> Result<Vec<(String, Note)>> {
+        let mut notes = Vec::new();
+        for entry in WalkDir::new(&self.config.vault_root)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(&self.config.vault_root)
+                .or_else(|_| {
+                    path.strip_prefix(fs::canonicalize(&self.config.vault_root).unwrap_or_default())
+                })
+                .map_err(|_| Error::PathEscape(path.to_path_buf()))?;
+            let note = read_note(&self.config.vault_root, relative)?;
+            if let Some(id) = note.id() {
+                notes.push((id, note));
+            }
+        }
+        Ok(notes)
+    }
+
     pub fn audit_path(&self) -> &Path {
         self.audit.path()
     }
@@ -529,6 +634,26 @@ impl MemoryStore {
             }
         }
         Err(Error::NotFound(id.to_string()))
+    }
+}
+
+fn principal_is_wildcard(principal: &Principal) -> bool {
+    principal.namespaces.iter().any(|ns| ns == "*")
+}
+
+fn entry_visible(principal: &Principal, requested: Option<&str>, namespace: &str) -> bool {
+    principal.allows_namespace(namespace) && requested.map(|ns| ns == namespace).unwrap_or(true)
+}
+
+fn generic_verify_failure(entries: u64, head_hash: &str) -> VerifyReport {
+    VerifyReport {
+        ok: false,
+        entries,
+        head_hash: head_hash.to_string(),
+        failure: Some(crate::audit::VerifyFailure {
+            seq: 0,
+            reason: "audit chain integrity failed".to_string(),
+        }),
     }
 }
 

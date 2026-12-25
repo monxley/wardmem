@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -150,7 +151,32 @@ impl TokenStore {
         let file = TokenFile {
             tokens: self.records.clone(),
         };
-        fs::write(&self.path, serde_json::to_vec_pretty(&file)?)?;
+        let bytes = serde_json::to_vec_pretty(&file)?;
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let tmp = parent.join(format!(
+            ".tokens.json.{}.{}.tmp",
+            std::process::id(),
+            self.records.len()
+        ));
+        {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut handle = opts.open(&tmp)?;
+            handle.write_all(&bytes)?;
+            handle.sync_all()?;
+        }
+        fs::rename(&tmp, &self.path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))?;
+        }
         Ok(())
     }
 }
