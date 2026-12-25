@@ -700,30 +700,30 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 
 | Item | Scope | Status |
 |---|---|---|
-| PR1 · [#1](https://github.com/monxley/wardmem/pull/1) | Vault core, FTS5 index, BLAKE3 audit chain | Released |
-| PR2 · [#2](https://github.com/monxley/wardmem/pull/2) | Write guards, trust policy, namespace ACL | Released |
-| PR3 · [#3](https://github.com/monxley/wardmem/pull/3) | `rmcp` MCP server (stdio + loopback HTTP), full CLI | Released |
-| PR4 · [#5](https://github.com/monxley/wardmem/pull/5) | Obsidian import, remote HTTPS allowlists, chrono removal | Released |
-| Security hardening · [#6](https://github.com/monxley/wardmem/pull/6) | Same-namespace check in `apply_supersede_windows` | Released |
-| Docs · [#9](https://github.com/monxley/wardmem/pull/9) | Russian README and language switchers | Released |
+| PR1 | Vault core, FTS5 index, BLAKE3 audit chain | Released |
+| PR2 | Write guards, trust policy, namespace ACL | Released |
+| PR3 | `rmcp` MCP server (stdio + loopback HTTP), full CLI | Released |
+| PR4 | Obsidian import, remote HTTPS allowlists, chrono removal | Released |
+| Security hardening | Same-namespace check in `apply_supersede_windows` | Released |
+| Docs | Russian README and language switchers | Released |
 
 ### v0.2 (complete on `main`)
 
 | Item | Scope | Status |
 |---|---|---|
-| AMCP/1 · [#12](https://github.com/monxley/wardmem/pull/12) | Anonymous unlinkable MCP, 4096-byte cells, VOPRF, Noise_NK | Released |
+| AMCP/1 | Anonymous unlinkable MCP, 4096-byte cells, VOPRF, Noise_NK | Released |
 
 ### v0.3 (complete on `main`)
 
 | Item | Scope | Status |
 |---|---|---|
-| Memory Engine · [#13](https://github.com/monxley/wardmem/pull/13) | Bi-temporal Merkle-DAG, MV-CRDT/AGM, taint/retract, hybrid RRF + `memory_pack`, ACT-R/MDL | Released |
+| Memory Engine | Bi-temporal Merkle-DAG, MV-CRDT/AGM, taint/retract, hybrid RRF + `memory_pack`, ACT-R/MDL | Released |
 
 ### v0.4 (complete on `main`)
 
 | Item | Scope | Status |
 |---|---|---|
-| Sync, PQNoise, OHTTP/Tor, ops | E2EE DAG delta-sync, `epoch_lag = 1`, hybrid PQ handshake, relays, migrate/fleet/`/metrics` | Merged in [#14](https://github.com/monxley/wardmem/pull/14) |
+| Sync, PQNoise, OHTTP/Tor, ops | E2EE DAG delta-sync, `epoch_lag = 1`, hybrid PQ handshake, relays, migrate/fleet/`/metrics` | Released in v0.4.0 |
 
 ### v0.5.0
 
