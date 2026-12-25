@@ -25,6 +25,18 @@ pub struct IndexedNote {
     pub valid_from: Option<String>,
     pub valid_to: Option<String>,
     pub revision: u32,
+    pub recorded_at: Option<String>,
+    pub parent_hashes: Vec<String>,
+    pub dag_hash: Option<String>,
+    pub entity: Option<String>,
+    pub attribute: Option<String>,
+    pub authority: String,
+    pub belief_state: String,
+    pub source_kind: String,
+    pub taint: bool,
+    pub derived_from: Vec<String>,
+    pub phase: String,
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -109,7 +121,19 @@ impl Index {
                 supersedes TEXT,
                 valid_from TEXT,
                 valid_to TEXT,
-                revision INTEGER NOT NULL
+                revision INTEGER NOT NULL,
+                recorded_at TEXT,
+                parent_hashes TEXT,
+                dag_hash TEXT,
+                entity TEXT,
+                attribute TEXT,
+                authority TEXT,
+                belief_state TEXT,
+                source_kind TEXT,
+                taint INTEGER NOT NULL DEFAULT 0,
+                derived_from TEXT,
+                phase TEXT,
+                pinned INTEGER NOT NULL DEFAULT 0
             );
             CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
                 id UNINDEXED,
@@ -124,14 +148,68 @@ impl Index {
                 target TEXT NOT NULL,
                 alias TEXT
             );
+            CREATE TABLE IF NOT EXISTS vectors (
+                id TEXT PRIMARY KEY,
+                sketch BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS accesses (
+                id TEXT NOT NULL,
+                ts_unix REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS derived (
+                child_id TEXT NOT NULL,
+                parent_id TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS beliefs (
+                belief_key TEXT PRIMARY KEY,
+                winner_id TEXT,
+                state TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS write_labels (
+                ts_unix REAL NOT NULL,
+                label TEXT NOT NULL
+            );
             "#,
         )?;
+        self.migrate_note_columns()?;
+        Ok(())
+    }
+
+    fn migrate_note_columns(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(notes)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|c| c.ok())
+            .collect();
+        let extras = [
+            ("recorded_at", "TEXT"),
+            ("parent_hashes", "TEXT"),
+            ("dag_hash", "TEXT"),
+            ("entity", "TEXT"),
+            ("attribute", "TEXT"),
+            ("authority", "TEXT"),
+            ("belief_state", "TEXT"),
+            ("source_kind", "TEXT"),
+            ("taint", "INTEGER NOT NULL DEFAULT 0"),
+            ("derived_from", "TEXT"),
+            ("phase", "TEXT"),
+            ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+        ];
+        for (name, ty) in extras {
+            if !cols.iter().any(|c| c == name) {
+                self.conn
+                    .execute(&format!("ALTER TABLE notes ADD COLUMN {name} {ty}"), [])?;
+            }
+        }
         Ok(())
     }
 
     pub fn clear(&mut self) -> Result<()> {
-        self.conn
-            .execute_batch("DELETE FROM notes; DELETE FROM notes_fts; DELETE FROM links;")?;
+        self.conn.execute_batch(
+            "DELETE FROM notes; DELETE FROM notes_fts; DELETE FROM links;
+             DELETE FROM vectors; DELETE FROM accesses; DELETE FROM derived;
+             DELETE FROM beliefs; DELETE FROM write_labels;",
+        )?;
         Ok(())
     }
 
@@ -142,13 +220,20 @@ impl Index {
             .execute("DELETE FROM notes_fts WHERE id = ?1", params![note.id])?;
         self.conn
             .execute("DELETE FROM links WHERE from_id = ?1", params![note.id])?;
+        self.conn
+            .execute("DELETE FROM vectors WHERE id = ?1", params![note.id])?;
+        self.conn
+            .execute("DELETE FROM derived WHERE child_id = ?1", params![note.id])?;
 
         self.conn.execute(
             r#"
             INSERT INTO notes (
                 id, namespace, path, title, body, tags, trust_level, origin_kind,
-                source_agent, source_ref, hash, supersedes, valid_from, valid_to, revision
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                source_agent, source_ref, hash, supersedes, valid_from, valid_to, revision,
+                recorded_at, parent_hashes, dag_hash, entity, attribute, authority,
+                belief_state, source_kind, taint, derived_from, phase, pinned
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                      ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
             "#,
             params![
                 note.id,
@@ -166,8 +251,38 @@ impl Index {
                 note.valid_from,
                 note.valid_to,
                 note.revision,
+                note.recorded_at,
+                encode_list(&note.parent_hashes),
+                note.dag_hash,
+                note.entity,
+                note.attribute,
+                note.authority,
+                note.belief_state,
+                note.source_kind,
+                if note.taint { 1 } else { 0 },
+                encode_list(&note.derived_from),
+                note.phase,
+                if note.pinned { 1 } else { 0 },
             ],
         )?;
+        let sketch = crate::engine::binary_quantize(&format!("{} {}", note.title, note.body));
+        self.conn.execute(
+            "INSERT INTO vectors (id, sketch) VALUES (?1, ?2)",
+            params![note.id, sketch.as_slice()],
+        )?;
+        for parent in &note.derived_from {
+            self.conn.execute(
+                "INSERT INTO derived (child_id, parent_id) VALUES (?1, ?2)",
+                params![note.id, parent],
+            )?;
+        }
+        if let Some(recorded) = &note.recorded_at {
+            let ts = crate::engine::unix_seconds(recorded);
+            self.conn.execute(
+                "INSERT INTO accesses (id, ts_unix) VALUES (?1, ?2)",
+                params![note.id, ts],
+            )?;
+        }
         self.conn.execute(
             "INSERT INTO notes_fts (id, namespace, title, body, tags) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![note.id, note.namespace, note.title, note.body, note.tags],
@@ -194,7 +309,9 @@ impl Index {
             .query_row(
                 r#"
                 SELECT id, namespace, path, title, body, tags, trust_level, origin_kind,
-                       source_agent, source_ref, hash, supersedes, valid_from, valid_to, revision
+                       source_agent, source_ref, hash, supersedes, valid_from, valid_to, revision,
+                       recorded_at, parent_hashes, dag_hash, entity, attribute, authority,
+                       belief_state, source_kind, taint, derived_from, phase, pinned
                 FROM notes WHERE id = ?1
                 "#,
                 params![id],
@@ -208,7 +325,9 @@ impl Index {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT id, namespace, path, title, body, tags, trust_level, origin_kind,
-                   source_agent, source_ref, hash, supersedes, valid_from, valid_to, revision
+                   source_agent, source_ref, hash, supersedes, valid_from, valid_to, revision,
+                   recorded_at, parent_hashes, dag_hash, entity, attribute, authority,
+                   belief_state, source_kind, taint, derived_from, phase, pinned
             FROM notes
             "#,
         )?;
@@ -390,6 +509,225 @@ impl Index {
         }
         search_result
     }
+
+    pub fn set_belief_state(&mut self, id: &str, state: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE notes SET belief_state = ?1 WHERE id = ?2",
+            params![state, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_trust_level(&mut self, id: &str, trust: TrustLevel) -> Result<()> {
+        self.conn.execute(
+            "UPDATE notes SET trust_level = ?1 WHERE id = ?2",
+            params![trust.as_str(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_access(&mut self, id: &str, ts_unix: f64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO accesses (id, ts_unix) VALUES (?1, ?2)",
+            params![id, ts_unix],
+        )?;
+        Ok(())
+    }
+
+    pub fn accesses(&self, id: &str) -> Result<Vec<f64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT ts_unix FROM accesses WHERE id = ?1 ORDER BY ts_unix ASC")?;
+        let rows = stmt.query_map(params![id], |row| row.get::<_, f64>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_write_label(&mut self, ts_unix: f64, label: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO write_labels (ts_unix, label) VALUES (?1, ?2)",
+            params![ts_unix, label],
+        )?;
+        Ok(())
+    }
+
+    pub fn write_label_counts(
+        &self,
+        since_unix: Option<f64>,
+        until_unix: Option<f64>,
+    ) -> Result<std::collections::HashMap<String, usize>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT label, ts_unix FROM write_labels")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+        })?;
+        let mut counts = std::collections::HashMap::new();
+        for row in rows {
+            let (label, ts) = row?;
+            if since_unix.map(|s| ts >= s).unwrap_or(true)
+                && until_unix.map(|u| ts < u).unwrap_or(true)
+            {
+                *counts.entry(label).or_insert(0) += 1;
+            }
+        }
+        Ok(counts)
+    }
+
+    pub fn graph_edges(&self) -> Result<Vec<(String, String)>> {
+        let notes = self.all_notes()?;
+        let by_title: HashMap<String, String> = notes
+            .iter()
+            .map(|note| (note.title.to_lowercase(), note.id.clone()))
+            .collect();
+        let mut edges = Vec::new();
+        let mut stmt = self.conn.prepare("SELECT from_id, target FROM links")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (from, target) = row?;
+            if let Some(to) = by_title.get(&target.to_lowercase()) {
+                edges.push((from, to.clone()));
+            } else if notes.iter().any(|note| note.id == target) {
+                edges.push((from, target));
+            }
+        }
+        for note in &notes {
+            if let Some(prev) = &note.supersedes {
+                edges.push((note.id.clone(), prev.clone()));
+            }
+            for parent in &note.derived_from {
+                edges.push((note.id.clone(), parent.clone()));
+            }
+            if let (Some(entity), Some(_)) = (&note.entity, &note.attribute) {
+                for other in &notes {
+                    if other.id != note.id && other.entity.as_ref() == Some(entity) {
+                        edges.push((note.id.clone(), other.id.clone()));
+                    }
+                }
+            }
+        }
+        Ok(edges)
+    }
+
+    pub fn derived_map(&self) -> Result<HashMap<String, Vec<String>>> {
+        let mut map = HashMap::new();
+        for note in self.all_notes()? {
+            map.insert(note.id, note.derived_from);
+        }
+        Ok(map)
+    }
+
+    pub fn set_belief_winner(
+        &mut self,
+        key: &str,
+        winner: Option<&str>,
+        state: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO beliefs (belief_key, winner_id, state) VALUES (?1, ?2, ?3)",
+            params![key, winner, state],
+        )?;
+        Ok(())
+    }
+
+    pub fn conflicts(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT belief_key, state FROM beliefs WHERE state = 'CONFLICT'")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, belief_state FROM notes WHERE belief_state = 'CONFLICT'")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+}
+
+/// Per-namespace SQLite files under `data_dir/ns/<namespace>/index.sqlite`.
+pub fn namespace_index_path(data_dir: &Path, namespace: &str) -> PathBuf {
+    data_dir.join("ns").join(namespace).join("index.sqlite")
+}
+
+pub struct NamespaceIndexes {
+    data_dir: PathBuf,
+    indexes: HashMap<String, Index>,
+}
+
+impl NamespaceIndexes {
+    pub fn open(data_dir: impl Into<PathBuf>) -> Result<Self> {
+        let data_dir = data_dir.into();
+        let mut indexes = HashMap::new();
+        let ns_root = data_dir.join("ns");
+        if ns_root.exists() {
+            for entry in std::fs::read_dir(&ns_root)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                let path = namespace_index_path(&data_dir, &name);
+                if path.exists() {
+                    indexes.insert(name, Index::open(path)?);
+                }
+            }
+        }
+        Ok(Self { data_dir, indexes })
+    }
+
+    pub fn ensure(&mut self, namespace: &str) -> Result<&mut Index> {
+        if !self.indexes.contains_key(namespace) {
+            let path = namespace_index_path(&self.data_dir, namespace);
+            self.indexes
+                .insert(namespace.to_string(), Index::open(path)?);
+        }
+        Ok(self.indexes.get_mut(namespace).expect("namespace index"))
+    }
+
+    pub fn get(&self, namespace: &str) -> Option<&Index> {
+        self.indexes.get(namespace)
+    }
+
+    pub fn get_mut(&mut self, namespace: &str) -> Option<&mut Index> {
+        self.indexes.get_mut(namespace)
+    }
+
+    pub fn namespaces(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.indexes.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    pub fn clear_all(&mut self) -> Result<()> {
+        for index in self.indexes.values_mut() {
+            index.clear()?;
+        }
+        Ok(())
+    }
+
+    pub fn drop_all(&mut self) -> Result<()> {
+        let names = self.namespaces();
+        self.indexes.clear();
+        for name in names {
+            remove_db_files(&namespace_index_path(&self.data_dir, &name))?;
+        }
+        Ok(())
+    }
 }
 
 fn is_sqlite_interrupt(err: &rusqlite::Error) -> bool {
@@ -454,6 +792,35 @@ pub fn indexed_from_note(
             .map(|ts| normalize_timestamp(&ts)),
         valid_to: note.get_str("valid_to").map(|ts| normalize_timestamp(&ts)),
         revision: note.revision(),
+        recorded_at: note
+            .get_str("recorded_at")
+            .or_else(|| note.get_str("valid_from"))
+            .or_else(|| note.get_str("date"))
+            .map(|ts| normalize_timestamp(&ts)),
+        parent_hashes: note.get_list("parent_hashes"),
+        dag_hash: note.get_str("dag_hash"),
+        entity: note.get_str("entity"),
+        attribute: note.get_str("attribute"),
+        authority: note
+            .get_str("authority")
+            .unwrap_or_else(|| "single_agent".to_string()),
+        belief_state: note
+            .get_str("belief_state")
+            .unwrap_or_else(|| "ACTIVE".to_string()),
+        source_kind: note
+            .get_str("source_kind")
+            .unwrap_or_else(|| note.origin_kind().as_str().to_string()),
+        taint: note.get_bool("taint") || note.origin_kind().forces_quarantine(),
+        derived_from: note.get_list("derived_from"),
+        phase: note
+            .get_str("phase")
+            .unwrap_or_else(|| "episodic".to_string()),
+        pinned: note.get_bool("pinned")
+            || note.get_str("phase").as_deref() == Some("pinned")
+            || note
+                .tags()
+                .iter()
+                .any(|tag| tag.eq_ignore_ascii_case("pinned")),
     })
 }
 
@@ -475,7 +842,40 @@ fn row_to_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedNote> {
         valid_from: row.get(12)?,
         valid_to: row.get(13)?,
         revision: row.get::<_, i64>(14)? as u32,
+        recorded_at: row.get::<_, Option<String>>(15).unwrap_or(None),
+        parent_hashes: decode_list(row.get::<_, Option<String>>(16).unwrap_or(None)),
+        dag_hash: row.get::<_, Option<String>>(17).unwrap_or(None),
+        entity: row.get::<_, Option<String>>(18).unwrap_or(None),
+        attribute: row.get::<_, Option<String>>(19).unwrap_or(None),
+        authority: row
+            .get::<_, Option<String>>(20)
+            .unwrap_or(None)
+            .unwrap_or_else(|| "single_agent".to_string()),
+        belief_state: row
+            .get::<_, Option<String>>(21)
+            .unwrap_or(None)
+            .unwrap_or_else(|| "ACTIVE".to_string()),
+        source_kind: row
+            .get::<_, Option<String>>(22)
+            .unwrap_or(None)
+            .unwrap_or_else(|| "agent".to_string()),
+        taint: row.get::<_, Option<i64>>(23).unwrap_or(None).unwrap_or(0) != 0,
+        derived_from: decode_list(row.get::<_, Option<String>>(24).unwrap_or(None)),
+        phase: row
+            .get::<_, Option<String>>(25)
+            .unwrap_or(None)
+            .unwrap_or_else(|| "episodic".to_string()),
+        pinned: row.get::<_, Option<i64>>(26).unwrap_or(None).unwrap_or(0) != 0,
     })
+}
+
+fn encode_list(values: &[String]) -> String {
+    serde_json::to_string(values).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn decode_list(raw: Option<String>) -> Vec<String> {
+    raw.and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or_default()
 }
 
 fn trust_rank(level: TrustLevel) -> i64 {
