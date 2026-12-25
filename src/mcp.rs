@@ -477,10 +477,41 @@ pub fn parse_bind(bind: &str) -> crate::Result<SocketAddr> {
     Ok(addr)
 }
 
+#[derive(Clone)]
+struct HttpGuardState {
+    store: Arc<Mutex<MemoryStore>>,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HttpAllowlist {
+    pub hosts: Vec<String>,
+    pub origins: Vec<String>,
+}
+
+impl HttpAllowlist {
+    pub fn parse(hosts: &[String], origins: &[String]) -> crate::Result<Self> {
+        let mut parsed_hosts = Vec::new();
+        for host in hosts {
+            parsed_hosts.push(parse_allowed_host(host)?);
+        }
+        let mut parsed_origins = Vec::new();
+        for origin in origins {
+            parsed_origins.push(parse_allowed_origin(origin)?);
+        }
+        Ok(Self {
+            hosts: parsed_hosts,
+            origins: parsed_origins,
+        })
+    }
+}
+
 pub async fn serve_http(
     store: MemoryStore,
     bind: SocketAddr,
     export_root: Option<PathBuf>,
+    allowlist: HttpAllowlist,
 ) -> crate::Result<()> {
     if !bind.ip().is_loopback() {
         return Err(Error::Message(
@@ -490,6 +521,13 @@ pub async fn serve_http(
     let store = Arc::new(Mutex::new(store));
     let factory_store = store.clone();
     let factory_root = export_root.clone();
+    let mut allowed_hosts = vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+    ];
+    allowed_hosts.extend(allowlist.hosts.iter().cloned());
+    let config = StreamableHttpServerConfig::default().with_allowed_hosts(allowed_hosts);
     let service = StreamableHttpService::new(
         move || {
             Ok(WardmemServer::http(
@@ -498,11 +536,16 @@ pub async fn serve_http(
             ))
         },
         LocalSessionManager::default().into(),
-        StreamableHttpServerConfig::default(),
+        config,
     );
+    let state = HttpGuardState {
+        store,
+        allowed_hosts: allowlist.hosts,
+        allowed_origins: allowlist.origins,
+    };
     let app = Router::new()
         .route_service("/mcp", service)
-        .layer(middleware::from_fn_with_state(store, guard_http));
+        .layer(middleware::from_fn_with_state(state, guard_http));
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|err| Error::Message(err.to_string()))?;
@@ -513,11 +556,15 @@ pub async fn serve_http(
 }
 
 async fn guard_http(
-    State(store): State<Arc<Mutex<MemoryStore>>>,
+    State(state): State<HttpGuardState>,
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    if let Err(response) = validate_host_origin(request.headers()) {
+    if let Err(response) = validate_host_origin(
+        request.headers(),
+        &state.allowed_hosts,
+        &state.allowed_origins,
+    ) {
         return response;
     }
     let token = bearer_from_headers(request.headers());
@@ -525,7 +572,7 @@ async fn guard_http(
         return unauthorized_response();
     };
     let auth = {
-        let store = store.lock().await;
+        let store = state.store.lock().await;
         store.authenticate(&token)
     };
     if auth.is_err() {
@@ -534,23 +581,136 @@ async fn guard_http(
     next.run(request).await
 }
 
-fn validate_host_origin(headers: &HeaderMap) -> Result<(), Response> {
+fn validate_host_origin(
+    headers: &HeaderMap,
+    allowed_hosts: &[String],
+    allowed_origins: &[String],
+) -> Result<(), Response> {
     let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
-    if !is_loopback_host(host) {
+    if !host_is_permitted(host, allowed_hosts) {
         return Err(forbidden_response());
     }
     if let Some(origin) = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
     {
-        if !is_loopback_origin(origin) {
+        if !origin_is_permitted(origin, allowed_origins) {
             return Err(forbidden_response());
         }
     }
     Ok(())
+}
+
+fn host_is_permitted(host: &str, allowed_hosts: &[String]) -> bool {
+    if is_loopback_host(host) {
+        return true;
+    }
+    allowed_hosts
+        .iter()
+        .any(|allowed| host_matches_allowed(host, allowed))
+}
+
+fn origin_is_permitted(origin: &str, allowed_origins: &[String]) -> bool {
+    if is_loopback_origin(origin) {
+        return true;
+    }
+    allowed_origins
+        .iter()
+        .any(|allowed| origin.eq_ignore_ascii_case(allowed))
+}
+
+fn host_matches_allowed(request_host: &str, allowed: &str) -> bool {
+    if request_host.eq_ignore_ascii_case(allowed) {
+        return true;
+    }
+    if allowed.contains(':') {
+        return false;
+    }
+    request_host
+        .rsplit_once(':')
+        .map(|(name, port)| name.eq_ignore_ascii_case(allowed) && valid_port(port))
+        .unwrap_or(false)
+}
+
+pub fn parse_allowed_host(host: &str) -> crate::Result<String> {
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '@' | '\\' | '/' | '?' | '#' | '*' | ','))
+    {
+        return Err(Error::Message(format!("invalid allowed host {host}")));
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((name, after)) = rest.split_once(']') else {
+            return Err(Error::Message(format!("invalid allowed host {host}")));
+        };
+        if name.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(Error::Message(format!("invalid allowed host {host}")));
+        }
+        if after.is_empty() {
+            return Ok(host.to_ascii_lowercase());
+        }
+        if after.strip_prefix(':').is_some_and(valid_port) {
+            return Ok(host.to_ascii_lowercase());
+        }
+        return Err(Error::Message(format!("invalid allowed host {host}")));
+    }
+    if host.matches(':').count() > 1 {
+        return Err(Error::Message(format!("invalid allowed host {host}")));
+    }
+    let (name, port) = match host.rsplit_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.contains("..")
+    {
+        return Err(Error::Message(format!("invalid allowed host {host}")));
+    }
+    if let Some(port) = port {
+        if !valid_port(port) {
+            return Err(Error::Message(format!("invalid allowed host {host}")));
+        }
+    }
+    Ok(host.to_ascii_lowercase())
+}
+
+pub fn parse_allowed_origin(origin: &str) -> crate::Result<String> {
+    if origin.eq_ignore_ascii_case("null")
+        || origin
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '*' | ','))
+    {
+        return Err(Error::Message(format!("invalid allowed origin {origin}")));
+    }
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return Err(Error::Message(format!("invalid allowed origin {origin}")));
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(Error::Message(format!("invalid allowed origin {origin}")));
+    }
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return Err(Error::Message(format!("invalid allowed origin {origin}")));
+    }
+    parse_allowed_host(authority)?;
+    Ok(format!(
+        "{}://{}",
+        scheme.to_ascii_lowercase(),
+        authority.to_ascii_lowercase()
+    ))
 }
 
 pub fn is_loopback_host(host: &str) -> bool {

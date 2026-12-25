@@ -8,15 +8,18 @@ Markdown notes stay the source of truth. SQLite FTS5 is a rebuildable index. Eve
 
 ## Status
 
-**PR3 in progress.** The crate now includes the vault core, write guards, namespace ACL, an `rmcp` MCP server, and the full CLI.
+**v0.1 complete.** The crate includes the vault core, write guards, namespace ACL, an `rmcp` MCP server, the full CLI, Obsidian import, and loopback HTTP with optional reverse-proxy Host/Origin allowlists.
 
 - Markdown notes with YAML frontmatter and a rebuildable SQLite FTS5 index
 - Secret/PII, prompt-injection, and Unicode write guards
 - Hashed token ACL with namespace isolation
 - MCP tools over `stdio` and loopback Streamable HTTP
-- CLI: `serve`, `verify`, `reindex`, `token add`, `promote`, `revoke`
+- CLI: `serve`, `verify`, `reindex`, `import-obsidian`, `token add`, `promote`, `revoke`
+- Remote HTTPS only behind a TLS reverse proxy; see [`docs/REMOTE_HTTPS.md`](docs/REMOTE_HTTPS.md)
 
-Not in PR3: remote HTTPS Bearer behind a TLS reverse proxy, and Obsidian import (PR4). Local vectors are deferred to v0.2. Default build is FTS5-only.
+Local vectors are deferred to v0.2. Default build is FTS5-only.
+
+Timestamps use [`jiff`](https://crates.io/crates/jiff). Direct and optional `chrono` dependencies were removed so [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543) no longer matches this lockfile. The advisory lists no patched `chrono` release.
 
 ## Requirements
 
@@ -41,6 +44,7 @@ wardmem serve --vault ./vault --data-dir ./data --transport stdio --export-root 
 wardmem serve --vault ./vault --data-dir ./data --transport http --bind 127.0.0.1:8765
 wardmem verify --vault ./vault --data-dir ./data
 wardmem reindex --vault ./vault --data-dir ./data
+wardmem import-obsidian --src ./obsidian --vault ./vault --data-dir ./data --namespace notes
 wardmem token add --data-dir ./data --client-id local --namespace borisoff --capability read --capability propose
 wardmem promote --vault ./vault --data-dir ./data --id <id> --to verified --reason reviewed
 wardmem revoke --vault ./vault --data-dir ./data --id <id> --reason obsolete
@@ -48,7 +52,9 @@ wardmem revoke --vault ./vault --data-dir ./data --id <id> --reason obsolete
 
 `token add` reads a token from `--token-env`, stdin, or generates one and prints it once. Plaintext tokens are never stored.
 
-`stdio` authenticates as the local owner unless `--token-env` is set. Loopback HTTP requires a Bearer token and rejects non-loopback binds, hosts, and origins.
+`stdio` authenticates as the local owner unless `--token-env` is set. Loopback HTTP requires a Bearer token and rejects non-loopback binds. Public Host/Origin values are accepted only when listed with `--allowed-host` / `--allowed-origin`.
+
+`import-obsidian` walks the source vault with `follow_links(false)`, skips hidden directories, rejects escaping symlinks, runs the write guard, and leaves source files unchanged. Default trust is `agent_draft`. `--trust verified` is owner-only. `--dry-run` reports counts and skipped rule IDs without writing.
 
 ## MCP tools
 
@@ -65,15 +71,27 @@ wardmem revoke --vault ./vault --data-dir ./data --id <id> --reason obsolete
 | `memory_export_md` | owner, `stdio` only | false |
 | `memory_reindex` | owner, `stdio` only | false |
 
+## Benchmarks
+
+Reproducible smoke numbers live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+
+```bash
+cargo run --locked --example bench -- 1000
+cargo run --locked --example bench -- 10000
+```
+
 ## Layout
 
 ```text
 src/mcp.rs          rmcp server, stdio + loopback HTTP
 src/main.rs         full CLI
+src/import.rs       Obsidian import
 src/store.rs        authenticated vault operations
 src/guard/          secret/PII, injection, Unicode heuristics
 src/acl.rs          hashed tokens and capabilities
 docs/RFC-v0.1.md    approved architecture RFC
+docs/REMOTE_HTTPS.md reverse-proxy deployment
+examples/           Caddyfile, systemd unit, wardgate policy, bench
 ```
 
 ## Roadmap

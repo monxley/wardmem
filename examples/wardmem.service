@@ -1,0 +1,28 @@
+[Unit]
+Description=wardmem MCP memory server (loopback HTTP behind TLS proxy)
+After=network.target
+
+[Service]
+Type=simple
+User=wardmem
+Group=wardmem
+WorkingDirectory=/var/lib/wardmem
+ExecStart=/usr/local/bin/wardmem serve \
+  --vault /var/lib/wardmem/vault \
+  --data-dir /var/lib/wardmem/data \
+  --transport http \
+  --bind 127.0.0.1:8765 \
+  --allowed-host wardmem.example.com \
+  --allowed-origin https://wardmem.example.com
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/wardmem
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
