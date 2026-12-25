@@ -106,20 +106,7 @@ pub fn pack_facts(
 }
 
 fn snippet_for(body: &str, query: &str) -> String {
-    let needle = query.split_whitespace().next().unwrap_or("");
-    if needle.is_empty() {
-        return body.chars().take(160).collect();
-    }
-    let lower = body.to_lowercase();
-    if let Some(idx) = lower.find(&needle.to_lowercase()) {
-        let start = idx.saturating_sub(24);
-        return body
-            .chars()
-            .skip(body[..start.min(body.len())].chars().count())
-            .take(160)
-            .collect();
-    }
-    body.chars().take(160).collect()
+    crate::index::snippet_with_context(body, query, 24, 160)
 }
 
 /// True when a compact pack can be sealed into one AMCP/1 4096-byte cell.

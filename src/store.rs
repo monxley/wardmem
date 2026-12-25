@@ -25,7 +25,8 @@ use crate::index::{
 use crate::ops::config::PolicyConfig;
 use crate::ops::limits::{check_payload, CircuitBreaker, RateLimiter};
 use crate::path::{
-    note_relative_path, resolve_in_vault, revision_filename, slugify, validate_namespace,
+    note_relative_path, resolve_in_namespace, resolve_in_vault, revision_filename, slugify,
+    validate_namespace,
 };
 use crate::policy::assign_trust;
 use crate::types::{taint_for_origin, Authority, BeliefState, MemoryPhase};
@@ -156,6 +157,7 @@ pub struct MemoryStore {
     limiter: RateLimiter,
     breaker: CircuitBreaker,
     baselines: HashMap<String, NamespaceBaseline>,
+    sync_trust: HashMap<String, TrustLevel>,
 }
 
 impl MemoryStore {
@@ -167,6 +169,7 @@ impl MemoryStore {
         let ns_indexes = NamespaceIndexes::open(&config.data_dir)?;
         let tokens = TokenStore::open(config.data_dir.join("tokens.json"))?;
         let policy = PolicyConfig::load(&config.data_dir)?;
+        let sync_trust = load_sync_trust(&config.data_dir)?;
         Ok(Self {
             config,
             audit,
@@ -178,6 +181,7 @@ impl MemoryStore {
             limiter: RateLimiter::default(),
             breaker: CircuitBreaker::default(),
             baselines: HashMap::new(),
+            sync_trust,
         })
     }
 
@@ -944,7 +948,8 @@ impl MemoryStore {
             let _ = resolve_in_vault(&self.config.vault_root, relative)?;
             let note = read_note(&self.config.vault_root, relative)?;
             let fallback_id = fallback_id(relative);
-            let indexed = indexed_from_note(&note, &relative.to_string_lossy(), &fallback_id)?;
+            let mut indexed = indexed_from_note(&note, &relative.to_string_lossy(), &fallback_id)?;
+            self.apply_sync_trust_overlay(&mut indexed);
             self.index.upsert_note(&indexed)?;
             if !indexed.namespace.is_empty() {
                 let ns = self.ns_indexes.ensure(&indexed.namespace)?;
@@ -1530,33 +1535,99 @@ impl MemoryStore {
         relative: &Path,
         markdown: &str,
     ) -> Result<()> {
+        self.apply_synced_markdown_checked(namespace, relative, markdown, None)
+    }
+
+    pub(crate) fn apply_synced_markdown_checked(
+        &mut self,
+        namespace: &str,
+        relative: &Path,
+        markdown: &str,
+        expected_dag: Option<&str>,
+    ) -> Result<()> {
         validate_namespace(namespace)?;
-        let relative = if relative.as_os_str().is_empty() {
-            return Err(Error::Message("synced note path is empty".to_string()));
-        } else {
-            relative
-        };
-        let _ = resolve_in_vault(&self.config.vault_root, relative)?;
+        let dest = resolve_in_namespace(&self.config.vault_root, namespace, relative)?;
         let parsed = crate::vault::Note::parse(markdown)?;
         if parsed.namespace().as_deref() != Some(namespace) {
             return Err(Error::Message("synced note namespace mismatch".to_string()));
         }
-        let dest = resolve_in_vault(&self.config.vault_root, relative)?;
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
+        verify_synced_hashes(&parsed, expected_dag)?;
+        let title = parsed.title();
+        let report = scan_text(&format!("{}\n{}", title, parsed.body), self.guard_mode);
+        if report.has_secrets() {
+            let rule_ids = report.secret_rule_ids();
+            let now = now_rfc3339();
+            let _ = self.audit.append(crate::audit::AuditAppend {
+                ts: &now,
+                op: "reject_secret",
+                id: parsed.id().as_deref().unwrap_or(""),
+                namespace,
+                client_id: "sync",
+                trust_level: TrustLevel::Quarantined,
+                content_hash: "",
+                rule_ids: &rule_ids,
+            });
+            return Err(Error::GuardRejected { rule_ids });
         }
-        fs::write(&dest, markdown)?;
-        let fallback = relative
+        let local_trust = if report.has_heuristics() || self.policy.quarantine_first(namespace) {
+            TrustLevel::Quarantined
+        } else {
+            TrustLevel::AgentDraft
+        };
+
+        let mut write_relative = relative.to_path_buf();
+        if dest.exists() {
+            let existing = fs::read_to_string(&dest)?;
+            if existing != markdown {
+                let date = parsed.get_str("date").unwrap_or_else(today_utc);
+                let revision = parsed.revision().saturating_add(1);
+                let filename = unique_filename(
+                    &self.config.vault_root,
+                    namespace,
+                    &date,
+                    &slugify(&title),
+                    revision,
+                )?;
+                write_relative = note_relative_path(namespace, &filename)?;
+            }
+        }
+        let write_dest = resolve_in_namespace(&self.config.vault_root, namespace, &write_relative)?;
+        if !write_dest.exists() {
+            if let Some(parent) = write_dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&write_dest, markdown)?;
+        }
+
+        let fallback = write_relative
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("note")
             .to_string();
-        let indexed = indexed_from_note(&parsed, &relative.to_string_lossy(), &fallback)?;
+        let mut indexed = indexed_from_note(&parsed, &write_relative.to_string_lossy(), &fallback)?;
+        indexed.trust_level = local_trust;
+        if let Some(id) = parsed.id() {
+            self.sync_trust.insert(id, local_trust);
+            save_sync_trust(&self.config.data_dir, &self.sync_trust)?;
+        }
         self.index.upsert_note(&indexed)?;
         if !indexed.namespace.is_empty() {
             let ns = self.ns_indexes.ensure(&indexed.namespace)?;
             ns.upsert_note(&indexed)?;
         }
+        let now = now_rfc3339();
+        let hash = indexed.hash.clone();
+        let id = indexed.id.clone();
+        self.audit.append(crate::audit::AuditAppend {
+            ts: &now,
+            op: "sync",
+            id: &id,
+            namespace,
+            client_id: "sync",
+            trust_level: local_trust,
+            content_hash: &hash,
+            rule_ids: &report.heuristic_rule_ids(),
+        })?;
         Ok(())
     }
 
@@ -1706,7 +1777,9 @@ impl MemoryStore {
 
     fn load_note_by_id(&self, id: &str) -> Result<Note> {
         if let Some(indexed) = self.index.get(id)? {
-            return read_note(&self.config.vault_root, Path::new(&indexed.path));
+            let mut note = read_note(&self.config.vault_root, Path::new(&indexed.path))?;
+            self.overlay_note_trust(id, &mut note);
+            return Ok(note);
         }
         for entry in WalkDir::new(&self.config.vault_root)
             .into_iter()
@@ -1720,14 +1793,27 @@ impl MemoryStore {
                 continue;
             }
             if let Ok(relative) = path.strip_prefix(&self.config.vault_root) {
-                if let Ok(note) = read_note(&self.config.vault_root, relative) {
+                if let Ok(mut note) = read_note(&self.config.vault_root, relative) {
                     if note.id().as_deref() == Some(id) {
+                        self.overlay_note_trust(id, &mut note);
                         return Ok(note);
                     }
                 }
             }
         }
         Err(Error::NotFound(id.to_string()))
+    }
+
+    fn apply_sync_trust_overlay(&self, indexed: &mut crate::index::IndexedNote) {
+        if let Some(trust) = self.sync_trust.get(&indexed.id) {
+            indexed.trust_level = *trust;
+        }
+    }
+
+    fn overlay_note_trust(&self, id: &str, note: &mut Note) {
+        if let Some(trust) = self.sync_trust.get(id) {
+            note.set_str("trust_level", trust.as_str());
+        }
     }
 
     fn find_idempotent(
@@ -1879,21 +1965,87 @@ fn conflict_visible(
 }
 
 fn snippet_from_note(body: &str, query: &str) -> String {
-    let needle = query.split_whitespace().next().unwrap_or("").to_lowercase();
-    if needle.is_empty() {
-        return body.chars().take(120).collect();
-    }
     let flat = body.replace('\n', " ");
-    let lower = flat.to_lowercase();
-    if let Some(idx) = lower.find(&needle) {
-        let start = idx.saturating_sub(40);
-        return flat
-            .chars()
-            .skip(flat[..start.min(flat.len())].chars().count())
-            .take(120)
-            .collect();
+    crate::index::snippet_with_context(&flat, query, 40, 120)
+}
+
+fn verify_synced_hashes(note: &Note, expected_dag: Option<&str>) -> Result<()> {
+    let actual = note.content_hash()?;
+    if let Some(claimed) = note.get_str("hash") {
+        if claimed != actual {
+            return Err(Error::Message("synced content_hash mismatch".to_string()));
+        }
+    } else {
+        return Err(Error::Message(
+            "synced note is missing content hash".to_string(),
+        ));
     }
-    flat.chars().take(120).collect()
+    let parents = parse_parent_hashes(&note.get_list("parent_hashes"));
+    let recorded_at = note
+        .get_str("recorded_at")
+        .or_else(|| note.get_str("valid_from"))
+        .or_else(|| note.get_str("date"))
+        .unwrap_or_default();
+    let valid_from = note
+        .get_str("valid_from")
+        .or_else(|| note.get_str("date"))
+        .unwrap_or_else(|| recorded_at.clone());
+    let valid_to = note.get_str("valid_to");
+    let computed = dag_hash(
+        &actual,
+        &parents,
+        &recorded_at,
+        &valid_from,
+        valid_to.as_deref(),
+    );
+    if let Some(claimed) = note.get_str("dag_hash") {
+        if claimed != computed {
+            return Err(Error::Message("synced dag_hash mismatch".to_string()));
+        }
+    } else {
+        return Err(Error::Message(
+            "synced note is missing dag_hash".to_string(),
+        ));
+    }
+    if let Some(expected) = expected_dag {
+        if expected != computed {
+            return Err(Error::Message("synced dag_hash mismatch".to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn sync_trust_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("sync-trust.json")
+}
+
+fn load_sync_trust(data_dir: &Path) -> Result<HashMap<String, TrustLevel>> {
+    let path = sync_trust_path(data_dir);
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+    let raw = fs::read_to_string(path)?;
+    if raw.trim().is_empty() {
+        return Ok(HashMap::new());
+    }
+    let parsed: HashMap<String, String> = serde_json::from_str(&raw)?;
+    let mut out = HashMap::new();
+    for (id, trust) in parsed {
+        out.insert(id, TrustLevel::parse(&trust)?);
+    }
+    Ok(out)
+}
+
+fn save_sync_trust(data_dir: &Path, overlay: &HashMap<String, TrustLevel>) -> Result<()> {
+    let mut serializable = HashMap::new();
+    for (id, trust) in overlay {
+        serializable.insert(id.clone(), trust.as_str().to_string());
+    }
+    fs::write(
+        sync_trust_path(data_dir),
+        serde_json::to_vec_pretty(&serializable)?,
+    )?;
+    Ok(())
 }
 
 fn principal_is_wildcard(principal: &Principal) -> bool {
