@@ -22,10 +22,12 @@ pub fn tokenize(text: &str) -> Vec<String> {
 pub fn binary_quantize(text: &str) -> [u8; VECTOR_BYTES] {
     let mut acc = [0i16; VECTOR_BITS];
     for token in tokenize(text) {
-        let digest = blake3::hash(token.as_bytes());
-        let bytes = digest.as_bytes();
+        let mut bytes = [0u8; VECTOR_BYTES];
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(token.as_bytes());
+        hasher.finalize_xof().fill(&mut bytes);
         for i in 0..VECTOR_BITS {
-            let bit = (bytes[i % 32] >> (i % 8)) & 1;
+            let bit = (bytes[i / 8] >> (i % 8)) & 1;
             if bit == 1 {
                 acc[i] = acc[i].saturating_add(1);
             } else {
@@ -33,10 +35,12 @@ pub fn binary_quantize(text: &str) -> [u8; VECTOR_BYTES] {
             }
         }
         // Mix a second independent projection so short texts still spread.
-        let digest2 = blake3::keyed_hash(&[7u8; 32], token.as_bytes());
-        let bytes2 = digest2.as_bytes();
+        let mut bytes2 = [0u8; VECTOR_BYTES];
+        let mut hasher2 = blake3::Hasher::new_keyed(&[7u8; 32]);
+        hasher2.update(token.as_bytes());
+        hasher2.finalize_xof().fill(&mut bytes2);
         for i in 0..VECTOR_BITS {
-            let bit = (bytes2[(i + 3) % 32] >> ((i + 1) % 8)) & 1;
+            let bit = (bytes2[i / 8] >> (i % 8)) & 1;
             if bit == 1 {
                 acc[i] = acc[i].saturating_add(1);
             } else {
@@ -93,5 +97,30 @@ mod tests {
         let b = binary_quantize("alpha beta gamma unique-token-aaa");
         let c = binary_quantize("совершенно другой текст про оплату");
         assert!(hamming_distance(&a, &c) > hamming_distance(&a, &b));
+    }
+
+    #[test]
+    fn binary_quantize_bits_are_independent_and_not_32_periodic() {
+        let sketch = binary_quantize("independent-bit-token-wardmem-v051");
+        let mut bits = [0u8; VECTOR_BITS];
+        for i in 0..VECTOR_BITS {
+            bits[i] = (sketch[i / 8] >> (i % 8)) & 1;
+        }
+        let mut periodic = true;
+        for i in 32..VECTOR_BITS {
+            if bits[i] != bits[i % 32] {
+                periodic = false;
+                break;
+            }
+        }
+        assert!(
+            !periodic,
+            "384-bit sketch must not repeat the same 32 bits twelve times"
+        );
+        let ones = bits.iter().filter(|bit| **bit == 1).count();
+        assert!(
+            ones > 40 && ones < 344,
+            "sketch bits look degenerate: {ones} ones"
+        );
     }
 }

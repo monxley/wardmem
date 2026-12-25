@@ -87,6 +87,8 @@ impl Index {
         }
         let conn = Connection::open(&path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let mut index = Self { path, conn };
         index.init_schema()?;
@@ -899,16 +901,33 @@ fn fts_query(query: &str) -> String {
 }
 
 fn snippet(body: &str, query: &str) -> String {
+    snippet_with_context(body, query, 40, 120)
+}
+
+/// Char-boundary-safe snippet around the first case-insensitive query token.
+pub(crate) fn snippet_with_context(
+    body: &str,
+    query: &str,
+    before_chars: usize,
+    max_chars: usize,
+) -> String {
     let needle = query.split_whitespace().next().unwrap_or("").to_lowercase();
     if needle.is_empty() {
-        return take_chars_prefix(body, 120);
+        return take_chars_prefix(body, max_chars);
     }
     if let Some((match_start, match_end)) = find_ci_range(body, &needle) {
-        let start = byte_index_before_chars(body, match_start, 40);
-        let end = byte_index_after_chars(body, match_end, 80);
-        body[start..end].replace('\n', " ")
+        let start = byte_index_before_chars(body, match_start, before_chars);
+        let matched = body[match_start..match_end].chars().count();
+        let after = max_chars.saturating_sub(before_chars.saturating_add(matched));
+        let end = byte_index_after_chars(body, match_end, after.max(1));
+        let slice = body[start..end].replace('\n', " ");
+        if slice.chars().count() > max_chars {
+            take_chars_prefix(&slice, max_chars)
+        } else {
+            slice
+        }
     } else {
-        take_chars_prefix(body, 120)
+        take_chars_prefix(body, max_chars)
     }
 }
 

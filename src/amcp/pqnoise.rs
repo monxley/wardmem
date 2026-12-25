@@ -52,6 +52,8 @@ impl PqKeypair {
 pub struct SessionKeys {
     pub send: [u8; 32],
     pub recv: [u8; 32],
+    #[zeroize(skip)]
+    pub transcript: [u8; 32],
 }
 
 pub fn negotiate(ver: u8, suite_id: u16) -> Result<()> {
@@ -95,16 +97,29 @@ pub async fn initiator_handshake(
     let ct = ciphertext_from_slice(&resp[3..])?;
     let dk = DecapsulationKey768::from_seed(client_kem.seed.into());
     let ss_k = dk.decapsulate(&ct);
-    let ss_x = eph.diffie_hellman(&PublicKey::from(*server_x25519));
+    let ss_x = dh_checked(&eph, &PublicKey::from(*server_x25519))?;
     let ek = EncapsulationKey768::new_from_slice(server_mlkem_ek)
         .map_err(|_| Error::Message("invalid server ML-KEM key".to_string()))?;
     let (server_ct, ss_server) = ek.encapsulate();
     write_frame(stream, server_ct.as_slice()).await?;
+    let transcript = transcript_hash(&[
+        PQNOISE_MAGIC,
+        &[AMCP_VER_PQ],
+        &SUITE_PQNOISE.to_be_bytes(),
+        eph_pk.as_bytes(),
+        &client_kem.ek_bytes,
+        server_x25519,
+        server_mlkem_ek,
+        &resp[..3],
+        ct.as_slice(),
+        server_ct.as_slice(),
+    ]);
     eph_bytes.zeroize();
     Ok(derive_session(
         ss_x.as_bytes(),
         ss_k.as_slice(),
         ss_server.as_slice(),
+        &transcript,
         true,
     ))
 }
@@ -135,11 +150,26 @@ pub async fn responder_handshake(
     let server_dk = DecapsulationKey768::from_seed((*server_mlkem_seed).into());
     let ss_server = server_dk.decapsulate(&server_ct);
     let secret = StaticSecret::from(*server_x25519_sk);
-    let ss_x = secret.diffie_hellman(&PublicKey::from(eph_pk));
+    let ss_x = dh_checked(&secret, &PublicKey::from(eph_pk))?;
+    let server_pk = PublicKey::from(&secret).to_bytes();
+    let server_kem = PqKeypair::from_seed(*server_mlkem_seed);
+    let transcript = transcript_hash(&[
+        PQNOISE_MAGIC,
+        &[AMCP_VER_PQ],
+        &SUITE_PQNOISE.to_be_bytes(),
+        &eph_pk,
+        &first[39..],
+        &server_pk,
+        &server_kem.ek_bytes,
+        &resp[..3],
+        ct.as_slice(),
+        server_ct.as_slice(),
+    ]);
     Ok(derive_session(
         ss_x.as_bytes(),
         ss_k.as_slice(),
         ss_server.as_slice(),
+        &transcript,
         false,
     ))
 }
@@ -189,8 +219,23 @@ pub fn pq_http_seal(
     let ek = EncapsulationKey768::new_from_slice(server_mlkem_ek)
         .map_err(|_| Error::Message("invalid server ML-KEM key".to_string()))?;
     let (ct, ss_k) = ek.encapsulate();
-    let ss_x = eph.diffie_hellman(&PublicKey::from(*server_x25519));
-    let keys = derive_session(ss_x.as_bytes(), ss_k.as_slice(), ss_k.as_slice(), true);
+    let ss_x = dh_checked(&eph, &PublicKey::from(*server_x25519))?;
+    let transcript = transcript_hash(&[
+        PQNOISE_MAGIC,
+        &[AMCP_VER_PQ],
+        &SUITE_PQNOISE.to_be_bytes(),
+        eph_pk.as_bytes(),
+        ct.as_slice(),
+        server_x25519,
+        server_mlkem_ek,
+    ]);
+    let keys = derive_session(
+        ss_x.as_bytes(),
+        ss_k.as_slice(),
+        ss_k.as_slice(),
+        &transcript,
+        true,
+    );
     let sealed = seal(&keys.send, cell)?;
     let mut out = Vec::new();
     out.extend_from_slice(PQNOISE_MAGIC);
@@ -221,18 +266,42 @@ pub fn pq_http_open(
     let dk = DecapsulationKey768::from_seed((*server_mlkem_seed).into());
     let ss_k = dk.decapsulate(&ct);
     let secret = StaticSecret::from(*server_x25519_sk);
-    let ss_x = secret.diffie_hellman(&PublicKey::from(eph_pk));
-    let keys = derive_session(ss_x.as_bytes(), ss_k.as_slice(), ss_k.as_slice(), false);
+    let ss_x = dh_checked(&secret, &PublicKey::from(eph_pk))?;
+    let server_pk = PublicKey::from(&secret).to_bytes();
+    let server_kem = PqKeypair::from_seed(*server_mlkem_seed);
+    let transcript = transcript_hash(&[
+        PQNOISE_MAGIC,
+        &[AMCP_VER_PQ],
+        &SUITE_PQNOISE.to_be_bytes(),
+        &eph_pk,
+        ct.as_slice(),
+        &server_pk,
+        &server_kem.ek_bytes,
+    ]);
+    let keys = derive_session(
+        ss_x.as_bytes(),
+        ss_k.as_slice(),
+        ss_k.as_slice(),
+        &transcript,
+        false,
+    );
     let cell = open(&keys.recv, &envelope[39 + MLKEM768_CT_LEN..])?;
     Ok((cell, keys))
 }
 
-fn derive_session(ss_x: &[u8], ss_client: &[u8], ss_server: &[u8], initiator: bool) -> SessionKeys {
+fn derive_session(
+    ss_x: &[u8],
+    ss_client: &[u8],
+    ss_server: &[u8],
+    transcript: &[u8; 32],
+    initiator: bool,
+) -> SessionKeys {
     let mut hasher = blake3::Hasher::new();
     hasher.update(PQ_SESSION_DST);
     hasher.update(ss_x);
     hasher.update(ss_client);
     hasher.update(ss_server);
+    hasher.update(transcript);
     let mut okm = [0u8; 64];
     hasher.finalize_xof().fill(&mut okm);
     let mut k1 = [0u8; 32];
@@ -242,10 +311,44 @@ fn derive_session(ss_x: &[u8], ss_client: &[u8], ss_server: &[u8], initiator: bo
     okm.zeroize();
     let _ = (PQ_REQ_DST, PQ_RESP_DST);
     if initiator {
-        SessionKeys { send: k1, recv: k2 }
+        SessionKeys {
+            send: k1,
+            recv: k2,
+            transcript: *transcript,
+        }
     } else {
-        SessionKeys { send: k2, recv: k1 }
+        SessionKeys {
+            send: k2,
+            recv: k1,
+            transcript: *transcript,
+        }
     }
+}
+
+fn transcript_hash(parts: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"wardmem-pqnoise-transcript");
+    for part in parts {
+        hasher.update(&(part.len() as u32).to_be_bytes());
+        hasher.update(part);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn dh_checked(secret: &StaticSecret, public: &PublicKey) -> Result<x25519_dalek::SharedSecret> {
+    let shared = secret.diffie_hellman(public);
+    if !shared.was_contributory() {
+        return Err(Error::Message(
+            "non-contributory X25519 shared secret".to_string(),
+        ));
+    }
+    Ok(shared)
+}
+
+#[cfg(test)]
+pub(crate) fn reject_non_contributory(peer_pk: &[u8; 32], local_sk: &[u8; 32]) -> Result<()> {
+    let secret = StaticSecret::from(*local_sk);
+    dh_checked(&secret, &PublicKey::from(*peer_pk)).map(|_| ())
 }
 
 fn ciphertext_from_slice(bytes: &[u8]) -> Result<Ciphertext<MlKem768>> {
@@ -303,5 +406,28 @@ mod tests {
         drop(client_keys);
         drop(server_keys);
         drop(kem);
+    }
+
+    #[test]
+    fn session_keys_bind_handshake_transcript() {
+        let ss_x = [1u8; 32];
+        let ss_client = [2u8; 32];
+        let ss_server = [3u8; 32];
+        let transcript_a = [4u8; 32];
+        let transcript_b = [5u8; 32];
+        let keys_a = derive_session(&ss_x, &ss_client, &ss_server, &transcript_a, true);
+        let keys_b = derive_session(&ss_x, &ss_client, &ss_server, &transcript_b, true);
+        assert_ne!(keys_a.send, keys_b.send);
+        assert_ne!(keys_a.recv, keys_b.recv);
+        let keys_a2 = derive_session(&ss_x, &ss_client, &ss_server, &transcript_a, true);
+        assert_eq!(keys_a.send, keys_a2.send);
+        assert_eq!(keys_a.recv, keys_a2.recv);
+    }
+
+    #[test]
+    fn non_contributory_x25519_is_rejected() {
+        let zero_pk = [0u8; 32];
+        let err = reject_non_contributory(&zero_pk, &[9u8; 32]).unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("contribut"));
     }
 }
