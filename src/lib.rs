@@ -2,9 +2,11 @@
 
 pub mod acl;
 pub mod audit;
+pub mod clock;
 pub mod error;
 pub mod guard;
 pub mod hash;
+pub mod import;
 pub mod index;
 pub mod mcp;
 pub mod path;
@@ -17,8 +19,9 @@ pub use acl::{Capability, Principal, TokenStore};
 pub use audit::{AuditEntry, AuditLog, VerifyFailure, VerifyReport};
 pub use error::{Error, Result};
 pub use guard::{Finding, GuardMode};
+pub use import::{import_obsidian, ImportOptions, ImportReport, ImportSkip};
 pub use index::{SearchHit, SearchQuery};
-pub use mcp::{is_loopback_host, is_loopback_origin};
+pub use mcp::{is_loopback_host, is_loopback_origin, parse_allowed_host, parse_allowed_origin};
 pub use store::{MemoryStore, StoreConfig, WriteRequest, WriteResult};
 pub use types::{OriginKind, TrustLevel};
 pub use vault::Note;
