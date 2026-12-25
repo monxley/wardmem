@@ -258,6 +258,15 @@ impl Index {
         query: &SearchQuery,
         allowed_namespaces: Option<&[String]>,
     ) -> Result<Vec<SearchHit>> {
+        self.search_scoped_deadline(query, allowed_namespaces, None)
+    }
+
+    pub fn search_scoped_deadline(
+        &self,
+        query: &SearchQuery,
+        allowed_namespaces: Option<&[String]>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<SearchHit>> {
         let fts = fts_query(&query.query);
         if fts.is_empty() {
             return Ok(Vec::new());
@@ -315,42 +324,80 @@ impl Index {
         }
         sql.push_str(&format!(" ORDER BY score ASC, n.id ASC LIMIT ?{next_idx}"));
 
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut hits = Vec::new();
-        let mut values: Vec<rusqlite::types::Value> = vec![
-            fts.into(),
-            as_of.into(),
-            include_quarantined.into(),
-            min_rank.into(),
-        ];
-        if let Some(ns) = &query.namespace {
-            values.push(ns.clone().into());
-        }
-        if restrict {
-            for ns in &scoped {
+        let interrupt = deadline.map(|deadline| {
+            let handle = self.conn.get_interrupt_handle();
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done_flag = done.clone();
+            let waiter = std::thread::spawn(move || {
+                while !done_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    if std::time::Instant::now() >= deadline {
+                        handle.interrupt();
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+            (done, waiter)
+        });
+        let search_result = (|| {
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut hits = Vec::new();
+            let mut values: Vec<rusqlite::types::Value> = vec![
+                fts.into(),
+                as_of.into(),
+                include_quarantined.into(),
+                min_rank.into(),
+            ];
+            if let Some(ns) = &query.namespace {
                 values.push(ns.clone().into());
             }
-        }
-        values.push(limit.into());
+            if restrict {
+                for ns in &scoped {
+                    values.push(ns.clone().into());
+                }
+            }
+            values.push(limit.into());
 
-        let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
-        while let Some(row) = rows.next()? {
-            let body: String = row.get(3)?;
-            let trust_raw: String = row.get(4)?;
-            let trust_level = TrustLevel::parse(&trust_raw).unwrap_or(TrustLevel::Quarantined);
-            hits.push(SearchHit {
-                id: row.get(0)?,
-                namespace: row.get(1)?,
-                title: row.get(2)?,
-                snippet: snippet(&body, &query.query),
-                trust_level,
-                score: row.get(7)?,
-                valid_from: row.get(5)?,
-                valid_to: row.get(6)?,
-            });
+            let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
+            loop {
+                match rows.next() {
+                    Ok(Some(row)) => {
+                        let body: String = row.get(3)?;
+                        let trust_raw: String = row.get(4)?;
+                        let trust_level =
+                            TrustLevel::parse(&trust_raw).unwrap_or(TrustLevel::Quarantined);
+                        hits.push(SearchHit {
+                            id: row.get(0)?,
+                            namespace: row.get(1)?,
+                            title: row.get(2)?,
+                            snippet: snippet(&body, &query.query),
+                            trust_level,
+                            score: row.get(7)?,
+                            valid_from: row.get(5)?,
+                            valid_to: row.get(6)?,
+                        });
+                    }
+                    Ok(None) => break,
+                    Err(err) if is_sqlite_interrupt(&err) => break,
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Ok(hits)
+        })();
+        if let Some((done, waiter)) = interrupt {
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = waiter.join();
         }
-        Ok(hits)
+        search_result
     }
+}
+
+fn is_sqlite_interrupt(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.code == rusqlite::ErrorCode::OperationInterrupted
+    )
 }
 
 pub fn cross_namespace_supersede_warning(

@@ -1,6 +1,7 @@
 //! wardmem vault core: Markdown source of truth, FTS5 index, BLAKE3 audit chain.
 
 pub mod acl;
+pub mod amcp;
 pub mod audit;
 pub mod clock;
 pub mod error;

@@ -44,6 +44,63 @@ enum Command {
         allowed_hosts: Vec<String>,
         #[arg(long = "allowed-origin")]
         allowed_origins: Vec<String>,
+        #[arg(long, default_value = "127.0.0.1:8766")]
+        noise_bind: String,
+        #[arg(long, default_value_t = 600)]
+        amcp_epoch_secs: u64,
+        #[arg(long, default_value_t = 15)]
+        amcp_grace_secs: u64,
+        #[arg(long, default_value_t = 30)]
+        amcp_quota: usize,
+        #[arg(long, default_value_t = 50)]
+        amcp_slot_ms: u64,
+        #[arg(long, default_value_t = 10)]
+        amcp_jitter_ms: u64,
+        #[arg(long, default_value_t = 35)]
+        amcp_search_deadline_ms: u64,
+    },
+    Bridge {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        store: PathBuf,
+    },
+    Invite {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        namespace: String,
+        #[arg(long)]
+        cap: String,
+        #[arg(long, default_value = "10m")]
+        ttl: String,
+        #[arg(long, default_value = "http://127.0.0.1:8765/amcp")]
+        http_endpoint: String,
+        #[arg(long, default_value = "127.0.0.1:8766")]
+        noise_endpoint: String,
+    },
+    Connect {
+        uri: String,
+        #[arg(long = "for")]
+        profile: String,
+        #[arg(long)]
+        store: PathBuf,
+    },
+    Delegate {
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        count: usize,
+        #[arg(long, default_value = "read")]
+        cap: String,
+    },
+    QuarantineReset {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        namespace: String,
     },
     ImportObsidian {
         #[arg(long)]
@@ -142,8 +199,15 @@ fn run() -> wardmem::Result<ExitCode> {
             token_env,
             allowed_hosts,
             allowed_origins,
+            noise_bind,
+            amcp_epoch_secs,
+            amcp_grace_secs,
+            amcp_quota,
+            amcp_slot_ms,
+            amcp_jitter_ms,
+            amcp_search_deadline_ms,
         } => {
-            let mut store = open_store(vault, data_dir)?;
+            let mut store = open_store(vault, data_dir.clone())?;
             store.set_guard_mode(parse_guard_mode(&guard_mode)?);
             match transport.as_str() {
                 "stdio" => {
@@ -157,10 +221,81 @@ fn run() -> wardmem::Result<ExitCode> {
                     tokio_block(serve_http(store, addr, export_root, allowlist))?;
                     Ok(ExitCode::SUCCESS)
                 }
+                "amcp" => {
+                    let http_addr: SocketAddr = parse_bind(&bind)?;
+                    let noise_addr: SocketAddr = parse_bind(&noise_bind)?;
+                    let config = wardmem::amcp::AmcpConfig {
+                        epoch_secs: amcp_epoch_secs,
+                        grace_secs: amcp_grace_secs,
+                        quota: amcp_quota,
+                        slot_ms: amcp_slot_ms,
+                        jitter_ms: amcp_jitter_ms,
+                        search_deadline_ms: amcp_search_deadline_ms,
+                        http_endpoint: format!("http://{http_addr}/amcp"),
+                        noise_endpoint: noise_addr.to_string(),
+                    };
+                    let engine = wardmem::amcp::AmcpEngine::new(store, data_dir, config)?;
+                    tokio_block(wardmem::amcp::serve_amcp(
+                        std::sync::Arc::new(engine),
+                        http_addr,
+                        noise_addr,
+                    ))?;
+                    Ok(ExitCode::SUCCESS)
+                }
                 other => Err(wardmem::Error::Message(format!(
                     "unknown transport {other}"
                 ))),
             }
+        }
+        Command::Bridge { profile, store } => {
+            tokio_block(wardmem::amcp::serve_bridge(&profile, store))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Invite {
+            data_dir,
+            namespace,
+            cap,
+            ttl,
+            http_endpoint,
+            noise_endpoint,
+        } => {
+            let uri = wardmem::amcp::cli::invite(
+                &data_dir,
+                &namespace,
+                &cap,
+                &ttl,
+                &http_endpoint,
+                &noise_endpoint,
+            )?;
+            println!("{uri}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Connect {
+            uri,
+            profile,
+            store,
+        } => {
+            tokio_block(wardmem::amcp::cli::connect(&uri, &profile, &store))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Delegate {
+            store,
+            profile,
+            count,
+            cap,
+        } => {
+            let exported =
+                tokio_block_value(wardmem::amcp::cli::delegate(&store, &profile, count, &cap))?;
+            println!("{exported}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::QuarantineReset {
+            data_dir,
+            namespace,
+        } => {
+            wardmem::amcp::cli::quarantine_reset(&data_dir, &namespace)?;
+            println!("reset {namespace}");
+            Ok(ExitCode::SUCCESS)
         }
         Command::ImportObsidian {
             src,
@@ -312,6 +447,14 @@ fn read_or_generate_token(token_env: Option<&str>) -> wardmem::Result<(String, b
 fn tokio_block<F>(future: F) -> wardmem::Result<()>
 where
     F: std::future::Future<Output = wardmem::Result<()>>,
+{
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(future)
+}
+
+fn tokio_block_value<F, T>(future: F) -> wardmem::Result<T>
+where
+    F: std::future::Future<Output = wardmem::Result<T>>,
 {
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(future)

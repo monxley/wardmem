@@ -10,7 +10,7 @@ Markdown notes stay the source of truth. SQLite FTS5 is a rebuildable index. Eve
 
 ## Status
 
-**v0.1 is complete on `main`** at [`a1e839b`](https://github.com/monxley/wardmem/commit/a1e839bc56c35e619748534360916c4598240fe2). No tagged release yet. The crate includes the vault core, write guards, namespace ACL, an `rmcp` MCP server, the full CLI, Obsidian import, and loopback HTTP with optional reverse-proxy Host/Origin allowlists.
+**v0.1 is complete on `main`**. v0.2 adds **AMCP/1** (Anonymous Unlinkable MCP): local `stdio` MCP stays the client interface, and every network request uses a fixed 4096-byte unlinkable cell. See [`docs/AMCP-1.md`](docs/AMCP-1.md).
 
 - Markdown notes with YAML frontmatter and a rebuildable SQLite FTS5 index
 - Secret/PII, prompt-injection, and Unicode write guards
@@ -18,6 +18,7 @@ Markdown notes stay the source of truth. SQLite FTS5 is a rebuildable index. Eve
 - MCP tools over `stdio` and loopback Streamable HTTP
 - CLI: `serve`, `verify`, `reindex`, `import-obsidian`, `token add`, `promote`, `revoke`
 - Remote HTTPS only behind a TLS reverse proxy; see [`docs/REMOTE_HTTPS.md`](docs/REMOTE_HTTPS.md)
+- AMCP/1: `serve --transport amcp`, `invite`, `connect`, `bridge`, `delegate`
 
 Local vectors are deferred to v0.2. Default build is FTS5-only.
 
@@ -50,6 +51,11 @@ wardmem import-obsidian --src ./obsidian --vault ./vault --data-dir ./data --nam
 wardmem token add --data-dir ./data --client-id local --namespace borisoff --capability read --capability propose
 wardmem promote --vault ./vault --data-dir ./data --id <id> --to verified --reason reviewed
 wardmem revoke --vault ./vault --data-dir ./data --id <id> --reason obsolete
+wardmem serve --vault ./vault --data-dir ./data --transport amcp --bind 127.0.0.1:8765
+wardmem invite --data-dir ./data --namespace notes --cap read --ttl 10m
+wardmem connect 'wardmem://pair?...' --for cursor --store "$HOME/.wardmem/amcp"
+wardmem bridge --profile cursor --store "$HOME/.wardmem/amcp"
+wardmem delegate --store "$HOME/.wardmem/amcp" --profile cursor --count 3 --cap read
 ```
 
 `token add` reads a token from `--token-env`, stdin, or generates one and prints it once. Plaintext tokens are never stored.
@@ -121,9 +127,10 @@ These items are **planned** and not implemented yet.
 
 Loopback `systemd` and Caddy examples already live in [`examples/wardmem.service`](examples/wardmem.service), [`examples/Caddyfile`](examples/Caddyfile), and [`docs/REMOTE_HTTPS.md`](docs/REMOTE_HTTPS.md). The tagged release, published binaries, and a complete VPS guide are still planned.
 
-**v0.2 (planned)**
+**v0.2**
 
-- Local embeddings / vector search and hybrid FTS5 + vector ranking
+- AMCP/1 anonymous unlinkable MCP (`docs/AMCP-1.md`)
+- Local embeddings / vector search and hybrid FTS5 + vector ranking remain planned
 - Optional CLI/MCP seed import and export tooling with namespace isolation checks
 - Tighter `wardgate` policy presets and audit verification docs
 - Scheduled backup/restore verification

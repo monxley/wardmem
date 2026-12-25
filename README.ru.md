@@ -10,7 +10,7 @@ Markdown-заметки остаются источником истины. SQLi
 
 ## Статус
 
-**v0.1 завершён на `main`** на коммите [`a1e839b`](https://github.com/monxley/wardmem/commit/a1e839bc56c35e619748534360916c4598240fe2). Тегированного релиза пока нет. В крейте есть ядро хранилища, проверки записи, ACL пространств имён, MCP-сервер на `rmcp`, полный CLI, импорт из Obsidian и loopback HTTP с необязательными allowlist Host/Origin для reverse-proxy.
+**v0.1 завершён на `main`**. В v0.2 добавлен **AMCP/1** (Anonymous Unlinkable MCP): клиент по-прежнему говорит обычным локальным `stdio` MCP, а каждый сетевой запрос идёт фиксированной несвязываемой ячейкой 4096 байт. См. [`docs/AMCP-1.md`](docs/AMCP-1.md).
 
 - Markdown-заметки с YAML frontmatter и пересобираемым индексом SQLite FTS5
 - Проверки записи на секреты/PII, prompt-injection и Unicode
@@ -121,9 +121,10 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 
 Примеры loopback `systemd` и Caddy уже есть в [`examples/wardmem.service`](examples/wardmem.service), [`examples/Caddyfile`](examples/Caddyfile) и [`docs/REMOTE_HTTPS.md`](docs/REMOTE_HTTPS.md). Тегированный релиз, опубликованные бинарники и полное руководство по VPS ещё запланированы.
 
-**v0.2 (запланировано)**
+**v0.2**
 
-- Локальные эмбеддинги / векторный поиск и гибридное ранжирование FTS5 + векторы
+- AMCP/1: анонимный несвязываемый MCP (`docs/AMCP-1.md`)
+- Локальные эмбеддинги / векторный поиск и гибридное ранжирование FTS5 + векторы остаются в плане
 - Необязательные инструменты CLI/MCP для seed-импорта и экспорта с проверками изоляции пространств имён
 - Более строгие пресеты политик `wardgate` и документация по проверке аудита
 - Плановая проверка резервного копирования и восстановления
