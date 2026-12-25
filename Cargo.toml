@@ -1,6 +1,6 @@
 [package]
 name = "wardmem"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -13,7 +13,10 @@ categories = ["command-line-utilities", "database"]
 [dependencies]
 axum = "0.8.9"
 blake3 = "1.8.9"
+chacha20poly1305 = "0.10"
+ciborium = "0.2"
 clap = { version = "4.6.10", features = ["derive"] }
+curve25519-dalek = { version = "4.1", default-features = false, features = ["digest", "zeroize", "rand_core"] }
 getrandom = "0.3"
 jiff = "1.1.1"
 regex = "1"
@@ -22,12 +25,16 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+snow = { version = "0.9", default-features = false, features = ["default-resolver"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 ulid = "3.0.0"
 unicode-normalization = "0.1"
 walkdir = "3.1.1"
+x25519-dalek = { version = "2.0", default-features = false, features = ["static_secrets", "zeroize"] }
 yaml_serde = "0.10.7"
+zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }

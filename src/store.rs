@@ -370,6 +370,15 @@ impl MemoryStore {
     }
 
     pub fn search_as(&self, principal: &Principal, query: SearchQuery) -> Result<Vec<SearchHit>> {
+        self.search_as_deadline(principal, query, None)
+    }
+
+    pub fn search_as_deadline(
+        &self,
+        principal: &Principal,
+        query: SearchQuery,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<SearchHit>> {
         require(principal, Capability::Read)?;
         authorize_namespace(principal, query.namespace.as_deref())?;
         if query.include_quarantined && !principal.has(Capability::Promote) {
@@ -380,7 +389,9 @@ impl MemoryStore {
         } else {
             Some(principal.namespaces.as_slice())
         };
-        let hits = self.index.search_scoped(&query, allowed)?;
+        let hits = self
+            .index
+            .search_scoped_deadline(&query, allowed, deadline)?;
         Ok(hits
             .into_iter()
             .filter(|hit| principal.allows_namespace(&hit.namespace))
