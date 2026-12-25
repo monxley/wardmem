@@ -46,6 +46,19 @@ pub fn is_untrusted_source(source_kind: &str, taint: bool) -> bool {
         )
 }
 
+/// Untrusted taint applies the reset channel toward `quarantined`.
+pub fn apply_untrusted_taint(
+    trust: crate::engine::trust::TrustVector,
+    source_kind: &str,
+    taint: bool,
+) -> crate::engine::trust::TrustVector {
+    if is_untrusted_source(source_kind, taint) {
+        crate::engine::trust::apply_taint(trust, 1.0)
+    } else {
+        trust
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

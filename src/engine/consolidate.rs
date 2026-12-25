@@ -3,8 +3,12 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::activation::activation;
-use super::vector::{binary_quantize, hamming_distance};
+use super::info::{bhattacharyya_fidelity, note_distribution, trace_distance};
 use crate::types::MemoryPhase;
+
+/// Near-duplicate when fidelity is high and trace distance is low.
+pub const DEDUP_FIDELITY_MIN: f64 = 0.92;
+pub const DEDUP_TRACE_MAX: f64 = 0.18;
 
 #[derive(Debug, Clone)]
 pub struct ConsolidateFact {
@@ -50,13 +54,15 @@ pub fn low_activation_groups(facts: &[ConsolidateFact], threshold: f64) -> Vec<V
         }
         let mut group = vec![episodic[i].id.clone()];
         used[i] = true;
-        let left = binary_quantize(&format!("{} {}", episodic[i].title, episodic[i].body));
+        let left = note_distribution(&episodic[i].title, &episodic[i].body, &[], None);
         for j in (i + 1)..episodic.len() {
             if used[j] {
                 continue;
             }
-            let right = binary_quantize(&format!("{} {}", episodic[j].title, episodic[j].body));
-            if hamming_distance(&left, &right) <= 48 {
+            let right = note_distribution(&episodic[j].title, &episodic[j].body, &[], None);
+            let fidelity = bhattacharyya_fidelity(&left, &right);
+            let distance = trace_distance(&left, &right);
+            if fidelity >= DEDUP_FIDELITY_MIN && distance <= DEDUP_TRACE_MAX {
                 used[j] = true;
                 group.push(episodic[j].id.clone());
             }

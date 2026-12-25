@@ -10,7 +10,7 @@ Markdown notes stay the source of truth. SQLite FTS5 is a rebuildable index. Eve
 
 ## Status
 
-**v0.4.0** adds E2EE delta-sync, hybrid post-quantum transport, anonymous relays, and fleet operations on top of v0.3. v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1 (`4096`-byte cells, VOPRF, Noise_NK), and v0.3 Memory Engine stay backward compatible.
+**v0.5.0** adds classical information metrics, a stochastic trust channel, Helstrom-style anomaly routing, side-channel isolation, and quarantine-first operations on top of v0.4. v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1 (`4096`-byte cells, VOPRF, Noise_NK), v0.3 Memory Engine, and v0.4 sync/ops stay backward compatible.
 
 - Markdown notes with YAML frontmatter and a rebuildable SQLite FTS5 index
 - Secret/PII, prompt-injection, and Unicode write guards
@@ -21,6 +21,7 @@ Markdown notes stay the source of truth. SQLite FTS5 is a rebuildable index. Eve
 - **v0.2 AMCP/1:** anonymous unlinkable MCP — `serve --transport amcp`, `invite`, `connect`, `bridge`, `delegate`. See [`docs/AMCP-1.md`](docs/AMCP-1.md)
 - **v0.3 Memory Engine:** bi-temporal BLAKE3 Merkle-DAG, MV-CRDT/AGM, taint/`retract`, 3-layer hybrid retrieval + `memory_pack`, ACT-R/`PINNED`/MDL. See [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md)
 - **v0.4:** E2EE `wardmem sync`, `epoch_lag = 1`, PQNoise (`X25519 + ML-KEM-768`), multi-provider OHTTP, Tor `.onion` v3, Poisson cover traffic, `migrate`, `fleet`, Prometheus `/metrics`
+- **v0.5:** Bhattacharyya fidelity and L1 trace distance, 4-state trust channels, consolidation rollback gate, anomaly quarantine with `anomaly_score`, scoped `memory_verify`, `wardmem audit-leakage`, `wardmem backup --verify`
 
 Timestamps use [`jiff`](https://crates.io/crates/jiff). Direct and optional `chrono` dependencies were removed so [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543) no longer matches this lockfile. The advisory lists no patched `chrono` release.
 
@@ -39,9 +40,11 @@ cargo test --locked
 cargo fmt --check
 cargo clippy --locked -- -D warnings
 cargo clippy --all-targets --locked -- -D warnings
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --locked --features psd-drift
 ```
 
-## Architecture (v0.1–v0.4)
+## Architecture (v0.1–v0.5)
 
 | Layer | What it does |
 |---|---|
@@ -49,6 +52,7 @@ cargo clippy --all-targets --locked -- -D warnings
 | v0.2 AMCP/1 | Fixed 4096-byte cells, Ristretto255 VOPRF, Privacy Pass style tokens, Noise_NK spend, Noise_IK mint |
 | v0.3 engine | Bi-temporal DAG (`dag_hash` / `parent_hashes`), MV-CRDT, hybrid RRF, `memory_pack`, ACT-R, `consolidate` |
 | v0.4 sync/ops | E2EE DAG delta-sync, PQNoise suite negotiation, OHTTP/Tor transports, Poisson multiplexer, migrate/fleet/metrics |
+| v0.5 metrics/ops | Sparse term distributions, Bhattacharyya \(F\) and L1 trace distance \(T\), trust channels, anomaly quarantine, ACL post-filter, backup/leakage audit |
 
 Untrusted relays see only ciphertext. Metrics export counters and gauges, never note bodies, tokens, or keys.
 
@@ -77,6 +81,9 @@ wardmem sync --vault ./vault --data-dir ./data --namespace notes --listen 127.0.
 wardmem sync --vault ./vault --data-dir ./data --namespace notes --peer 127.0.0.1:8770
 wardmem fleet --vault ./vault --data-dir ./data
 wardmem fleet --vault ./vault --data-dir ./data --health --config ./fleet.json
+wardmem --version
+wardmem audit-leakage --vault ./vault --data-dir ./data --threshold 0.02
+wardmem backup --vault ./vault --data-dir ./data --out ./wardmem.wmbak --verify
 ```
 
 `token add` reads a token from `--token-env`, stdin, or generates one and prints it once. Plaintext tokens are never stored.
@@ -121,6 +128,30 @@ wardmem serve --vault ./vault --data-dir ./data --transport http --bind 127.0.0.
 Use the printed token as `Authorization: Bearer <YOUR_TOKEN>`.
 
 ## Live demo
+
+A real run of the release binary (`cargo build --release --locked`, reported by `/health` as `version` `0.5.0`) on a throwaway local stand: loopback only (`127.0.0.1`), synthetic notes, freshly generated demo tokens replaced with placeholders. `mcp-call` is a tiny stdio client that sends one MCP `tools/call` and prints the JSON result.
+
+What the v0.5.0 run shows:
+
+1. `wardmem --version` and `/health` both report `0.5.0`.
+2. An identical second `memory_write` is idempotent (`idempotent: true`, same `id`) and does not create a stray revision. `consolidate` groups near-duplicate Standup notes using Bhattacharyya fidelity \(F\) and L1 trace distance \(T\), checked against the Fuchs–van de Graaf bounds.
+3. A quarantine-first namespace stores a non-owner write as `PROPOSED` and keeps it out of `memory_pack`. An untrusted web propose is routed to `quarantined` with `anomaly_score`.
+4. Owner `memory_verify` returns the global vault root. An agent token sees a namespace-scoped head. Foreign-namespace verify and missing-id get both return uniform `unauthorized`.
+5. `wardmem audit-leakage --threshold 0.02` reports `passed: true`, and `wardmem backup --verify` writes a BLAKE3-checked archive.
+
+![wardmem v0.5.0 live demo terminal transcript](docs/assets/wardmem-v050-live-demo.svg)
+
+Full copyable transcript: [`docs/assets/wardmem-v050-live-demo.txt`](docs/assets/wardmem-v050-live-demo.txt).
+
+```bash
+wardmem --version
+curl -sS http://127.0.0.1:8765/health
+wardmem consolidate --vault ./vault --data-dir ./data --namespace notes
+wardmem audit-leakage --vault ./vault --data-dir ./data --threshold 0.02
+wardmem backup --vault ./vault --data-dir ./data --out ./wardmem.wmbak --verify
+```
+
+The previous v0.4.0 transcript remains available for the sync/PQNoise stand.
 
 A real run of the release binary (`cargo build --release --locked`, reported by `/health` as `version` `0.4.0`) on a throwaway local stand: loopback only (`127.0.0.1`), synthetic notes, freshly generated demo namespace keys. Key fingerprints are replaced with placeholders. `mcp-call` is a tiny stdio client that sends one MCP `tools/call` and prints the JSON result.
 
@@ -590,6 +621,9 @@ Tests use `--poisson-zero-ms` so the multiplexer emits immediately. Cover cells 
 | Client IP / relay correlation | Multi-provider OHTTP list and Tor `.onion` v3 SOCKS5 |
 | Traffic analysis of idle vs busy links | Poisson multiplexer, default 1 cell/s |
 | Metrics scraping | Counters and gauges only; no note text |
+| Namespace probe via error text | Uniform `unauthorized` for restricted and missing ids |
+| Cross-namespace pack leak | Post-filter assert plus `wardmem_acl_violation_blocked_total` |
+| Poisoned propose | Trace-distance anomaly score routes the note to quarantine |
 
 Keep `wardmem` on loopback. Publish OHTTP or a Tor hidden service in front of `127.0.0.1:8765`. Do not bind AMCP or sync to a public interface.
 
@@ -601,12 +635,33 @@ Local clients keep talking ordinary `stdio` MCP to `wardmem bridge`. Every netwo
 
 Each fact carries valid time and transaction time plus causal `parent_hashes`. `dag_hash` is a BLAKE3 digest over content, parents, and both clocks. Search fuses FTS5/BM25, Personalized PageRank, and optional 48-byte sketches with weighted RRF. See [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md).
 
+## v0.5 — Information metrics, trust channels, isolation
+
+All v0.5 distances are classical. Note terms, tags, and entities form a sparse distribution with \(\sum p_i = 1\). Dedup and length-invariant MMR use Bhattacharyya fidelity \(F(p,q)=\sum_i\sqrt{p_i q_i}\) and L1 trace distance \(T(p,q)=\frac12\sum_i|p_i-q_i|\), checked against \(1-F\le T\le\sqrt{1-F^2}\).
+
+Each note carries a trust vector `p = [verified, draft, stale, quarantined]`. Aging, untrusted taint, and independent verification are stochastic 4×4 channels that preserve the simplex. `consolidate` rolls back when fidelity of the namespace trust distribution drops below `0.90` or a `PINNED` note changes.
+
+On `memory_propose` (and non-owner `memory_write`), a per-namespace baseline scores trace distance plus a likelihood ratio. Scores above threshold go to `quarantine` with `anomaly_score`. `memory_verify` checks trust-vector invariants and `supersedes` cycles.
+
+Agent `memory_verify` output is scoped to `allowed_namespaces`. Restricted and missing ids both return `unauthorized`. `/metrics` can require a dedicated read-only bearer token and scopes gauges to the caller. Optional Cargo feature `psd-drift` adds a 32×32 real symmetric PSD snapshot; the default build stays unchanged.
+
+Policy lives in `data/wardmem.json`:
+
+```json
+{
+  "quarantine_first_namespaces": ["protected"],
+  "consolidation_fidelity_min": 0.90,
+  "anomaly_threshold": 0.55,
+  "leakage_threshold": 0.02
+}
+```
+
 ## v0.4 — Sync, PQNoise, relays, operations
 
 - `wardmem sync` reconciles namespace DAG heads and transfers only missing nodes as ciphertext.
 - PQNoise is negotiated with `ver = 2`, `suite_id = 2`. AMCP/1 clients keep `ver = 1`, `suite_id = 1`.
 - OHTTP relay lists and Tor SOCKS5 are configuration, not a public bind.
-- `wardmem migrate` walks v0.1 → v0.4 with `--dry-run` and a backup check.
+- `wardmem migrate` walks v0.1 → v0.5 with `--dry-run` and a backup check.
 - `wardmem fleet` reports epoch, DAG heads, and optional peer health.
 
 ## Benchmarks
@@ -623,10 +678,10 @@ cargo run --locked --example bench -- 10000
 ```text
 src/mcp.rs          rmcp server, stdio + loopback HTTP, /metrics
 src/main.rs         full CLI
-src/engine/         v0.3 Memory Engine
+src/engine/         v0.3 Memory Engine + v0.5 information metrics / trust channels
 src/amcp/           v0.2 AMCP/1 + v0.4 PQNoise / OHTTP / Tor / Poisson
 src/sync/           v0.4 E2EE DAG delta-sync
-src/ops/            migrate + fleet
+src/ops/            migrate + fleet + backup + leakage audit
 src/metrics.rs      Prometheus counters
 src/import.rs       Obsidian import
 src/store.rs        authenticated vault operations
@@ -669,6 +724,12 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 | Item | Scope | Status |
 |---|---|---|
 | Sync, PQNoise, OHTTP/Tor, ops | E2EE DAG delta-sync, `epoch_lag = 1`, hybrid PQ handshake, relays, migrate/fleet/`/metrics` | Merged in [#14](https://github.com/monxley/wardmem/pull/14) |
+
+### v0.5 (this change)
+
+| Item | Scope | Status |
+|---|---|---|
+| Information metrics, trust channels, isolation, ops | Bhattacharyya/L1 dedup, stochastic trust, anomaly quarantine, scoped verify, backup/leakage audit | In review |
 
 Architecture details: [`docs/RFC-v0.1.md`](docs/RFC-v0.1.md), [`docs/AMCP-1.md`](docs/AMCP-1.md), [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md).
 

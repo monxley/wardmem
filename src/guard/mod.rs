@@ -1,3 +1,4 @@
+pub mod anomaly;
 pub mod injection;
 pub mod secrets;
 pub mod unicode;

@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="2034" viewBox="0 0 1100 2034" role="img" aria-label="wardmem v0.5.0 live demo terminal transcript">
+<rect width="100%" height="100%" rx="12" fill="#0d1117"/>
+<rect width="100%" height="34" rx="12" fill="#161b22"/><rect y="22" width="100%" height="12" fill="#161b22"/>
+<circle cx="20" cy="17" r="6" fill="#ff5f56"/>
+<circle cx="40" cy="17" r="6" fill="#ffbd2e"/>
+<circle cx="60" cy="17" r="6" fill="#27c93f"/>
+<text x="550.0" y="22" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" fill="#8b949e">wardmem v0.5.0 — live demo, loopback stand</text>
+<text x="22" y="48" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#79c0ff"># wardmem v0.5.0 live demo — loopback 127.0.0.1, synthetic notes only</text>
+<text x="22" y="67" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9"></text>
+<text x="22" y="86" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#79c0ff"># (a) version and /health</text>
+<text x="22" y="105" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#7ee787">$ wardmem --version</text>
+<text x="22" y="124" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">wardmem 0.5.0</text>
+<text x="22" y="143" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#7ee787">$ curl -sS http://127.0.0.1:8765/health</text>
+<text x="22" y="162" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">{"ok":true,"status":"ok","version":"0.5.0"}</text>
+<text x="22" y="181" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9"></text>
+<text x="22" y="200" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#79c0ff"># (b) idempotent write + Bhattacharyya / L1 deduplication</text>
+<text x="22" y="219" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#7ee787">$ mcp-call memory_write '{"namespace":"notes","title":"Release checklist",...}'</text>
+<text x="22" y="238" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">{</text>
+<text x="22" y="257" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "anomaly_score": null,</text>
+<text x="22" y="276" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "belief_state": "ACTIVE",</text>
+<text x="22" y="295" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "hash": "blake3:adabc927af6bf6f102c68568fb74d7d24f2cf552ca2dc7f129967927c831b9c1",</text>
+<text x="22" y="314" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "id": "01MAQDZ6SA7K0GWCGK38MEW4M7",</text>
+<text x="22" y="333" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "idempotent": false,</text>
+<text x="22" y="352" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "trust_level": "verified",</text>
+<text x="22" y="371" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "warnings": []</text>
+<text x="22" y="390" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">}</text>
+<text x="22" y="409" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#7ee787">$ mcp-call memory_write  # identical title/body</text>
+<text x="22" y="428" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">{</text>
+<text x="22" y="447" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "anomaly_score": null,</text>
+<text x="22" y="466" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "belief_state": "ACTIVE",</text>
+<text x="22" y="485" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "hash": "blake3:adabc927af6bf6f102c68568fb74d7d24f2cf552ca2dc7f129967927c831b9c1",</text>
+<text x="22" y="504" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "id": "01MAQDZ6SA7K0GWCGK38MEW4M7",</text>
+<text x="22" y="523" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "idempotent": true,</text>
+<text x="22" y="542" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "trust_level": "verified",</text>
+<text x="22" y="561" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "warnings": []</text>
+<text x="22" y="580" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">}</text>
+<text x="22" y="599" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#7ee787">$ wardmem consolidate --vault ./demo/vault --data-dir ./demo/data --namespace notes</text>
+<text x="22" y="618" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">consolidated groups=1 summarized=1 audit_retained=true</text>
+<text x="22" y="637" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#7ee787">$ python3  # classical F and T for the two Standup notes</text>
+<text x="22" y="656" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">F=0.925820 T=0.142857 FvdG=0.074180 &lt;= T &lt;= 0.377964</text>
+<text x="22" y="675" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9"></text>
+<text x="22" y="694" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#79c0ff"># (c) quarantine-first + Helstrom-style anomaly routing</text>
+<text x="22" y="713" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#7ee787">$ mcp-call memory_write  # agent token, namespace protected</text>
+<text x="22" y="732" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">{</text>
+<text x="22" y="751" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "anomaly_score": 0.0,</text>
+<text x="22" y="770" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "belief_state": "PROPOSED",</text>
+<text x="22" y="789" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "hash": "blake3:4f4d6bbd13e5b74409cc2a5f00932333864513a6fb4bfb12a622c2c54e40eca3",</text>
+<text x="22" y="808" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "id": "01MAQDZ6V7EF8J8TXQ20Y75HWW",</text>
+<text x="22" y="827" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "idempotent": false,</text>
+<text x="22" y="846" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "trust_level": "verified",</text>
+<text x="22" y="865" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "warnings": []</text>
+<text x="22" y="884" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">}</text>
+<text x="22" y="903" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#7ee787">$ mcp-call memory_pack  # PROPOSED notes stay out of the pack</text>
+<text x="22" y="922" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">{</text>
+<text x="22" y="941" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "budget_tokens": 64,</text>
+<text x="22" y="960" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "facts": [],</text>
+<text x="22" y="979" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "query": "promote",</text>
+<text x="22" y="998" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "used_tokens": 0</text>
+<text x="22" y="1017" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">}</text>
+<text x="22" y="1036" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#7ee787">$ mcp-call memory_propose  # untrusted web note</text>
+<text x="22" y="1055" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">{</text>
+<text x="22" y="1074" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "anomaly_score": 0.87,</text>
+<text x="22" y="1093" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "belief_state": "QUARANTINED",</text>
+<text x="22" y="1112" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "hash": "blake3:448edb16af4a3e8d897a59a4487459c9f3a34772b3f5a8dbedd570a0c4e8fcd0",</text>
+<text x="22" y="1131" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "id": "01MAQDZ6WHY86YCZ8QWMKVVCZM",</text>
+<text x="22" y="1150" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "idempotent": false,</text>
+<text x="22" y="1169" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "trust_level": "quarantined",</text>
+<text x="22" y="1188" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "warnings": [</text>
+<text x="22" y="1207" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">    "SG-INJ-001"</text>
+<text x="22" y="1226" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  ]</text>
+<text x="22" y="1245" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">}</text>
+<text x="22" y="1264" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9"></text>
+<text x="22" y="1283" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#79c0ff"># (d) per-namespace memory_verify + uniform unauthorized</text>
+<text x="22" y="1302" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#7ee787">$ mcp-call memory_verify  # owner stdio, global vault root</text>
+<text x="22" y="1321" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">{</text>
+<text x="22" y="1340" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "entries": 12,</text>
+<text x="22" y="1359" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "head_hash": "blake3:8c3c6ae8fceee4d42c757076378ba53241a924e69aee7f65d8993d9bfaf57659",</text>
+<text x="22" y="1378" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "ok": true</text>
+<text x="22" y="1397" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">}</text>
+<text x="22" y="1416" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#7ee787">$ mcp-call memory_verify '{"namespace":"alpha"}'  # agent token</text>
+<text x="22" y="1435" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">{</text>
+<text x="22" y="1454" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "conflicts": [],</text>
+<text x="22" y="1473" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "entries": 1,</text>
+<text x="22" y="1492" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "head_hash": "blake3:75990c0271ad04c19ac5b64ca12a6fdfc1902ea6ba245e67e618cf8c59134a80",</text>
+<text x="22" y="1511" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "ok": true</text>
+<text x="22" y="1530" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">}</text>
+<text x="22" y="1549" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#7ee787">$ mcp-call memory_verify '{"namespace":"beta"}'  # foreign namespace</text>
+<text x="22" y="1568" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">{</text>
+<text x="22" y="1587" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "isError": true,</text>
+<text x="22" y="1606" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "raw": "unauthorized"</text>
+<text x="22" y="1625" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">}</text>
+<text x="22" y="1644" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#7ee787">$ mcp-call memory_get '{"id":"01MISSINGNOTEID000000000000"}'</text>
+<text x="22" y="1663" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">{</text>
+<text x="22" y="1682" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "isError": true,</text>
+<text x="22" y="1701" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "raw": "unauthorized"</text>
+<text x="22" y="1720" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">}</text>
+<text x="22" y="1739" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9"></text>
+<text x="22" y="1758" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#79c0ff"># (e) audit-leakage and backup --verify</text>
+<text x="22" y="1777" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#7ee787">$ wardmem audit-leakage --vault ./demo/vault --data-dir ./demo/data --threshold 0.02</text>
+<text x="22" y="1796" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">{</text>
+<text x="22" y="1815" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "threshold": 0.02,</text>
+<text x="22" y="1834" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "size_tvd": 0.0,</text>
+<text x="22" y="1853" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "timing_tvd": 0.0,</text>
+<text x="22" y="1872" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "max_tvd": 0.0,</text>
+<text x="22" y="1891" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "passed": true,</text>
+<text x="22" y="1910" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">  "pairs": 2</text>
+<text x="22" y="1929" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">}</text>
+<text x="22" y="1948" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="600" fill="#7ee787">$ wardmem backup --vault ./demo/vault --data-dir ./demo/data --out ./demo/wardmem.wmbak --verify</text>
+<text x="22" y="1967" xml:space="preserve" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="13" font-weight="400" fill="#c9d1d9">backup files=22 hash=blake3:c307aa416d41e384aff8cd921549d858ed74d17a85e8adee35ea3da48d64493f verified=true</text>
+</svg>
