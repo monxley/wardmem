@@ -5,7 +5,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::Router;
 use tokio::net::{TcpListener, TcpStream};
 
@@ -42,6 +42,8 @@ pub async fn serve_amcp(
 async fn serve_http(engine: Arc<AmcpEngine>, bind: SocketAddr) -> Result<()> {
     let app = Router::new()
         .route("/amcp", post(handle_http))
+        .route("/metrics", get(handle_metrics))
+        .route("/health", get(handle_health))
         .with_state(engine);
     let listener = TcpListener::bind(bind)
         .await
@@ -52,7 +54,27 @@ async fn serve_http(engine: Arc<AmcpEngine>, bind: SocketAddr) -> Result<()> {
     Ok(())
 }
 
+async fn handle_metrics(State(engine): State<Arc<AmcpEngine>>) -> impl IntoResponse {
+    let store = engine.store.lock().await;
+    (
+        StatusCode::OK,
+        [("content-type", "text/plain; version=0.0.4")],
+        crate::metrics::render(Some(&store)),
+    )
+}
+
+async fn handle_health() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [("content-type", "application/json")],
+        "{\"ok\":true,\"status\":\"ok\",\"version\":\"0.4.0\"}",
+    )
+}
+
 async fn handle_http(State(engine): State<Arc<AmcpEngine>>, body: Bytes) -> impl IntoResponse {
+    if crate::amcp::pqnoise::is_pqnoise_preamble(&body) {
+        return handle_http_pq(engine, body).await;
+    }
     if body.len() != HTTP_REQ_LEN {
         return StatusCode::NO_CONTENT.into_response();
     }
@@ -74,6 +96,33 @@ async fn handle_http(State(engine): State<Arc<AmcpEngine>>, body: Bytes) -> impl
         Ok(envelope) => (
             StatusCode::OK,
             [("content-type", "application/amcp")],
+            envelope,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
+async fn handle_http_pq(engine: Arc<AmcpEngine>, body: Bytes) -> axum::response::Response {
+    let (server_sk, _, mlkem_seed, _) = engine.pq_keys().await;
+    let Ok((cell, keys)) = crate::amcp::pqnoise::pq_http_open(&server_sk, &mlkem_seed, &body)
+    else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    if cell.len() != CELL_SIZE {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let response_cell = match engine.handle_cell(&cell, None).await {
+        Ok(cell) => cell,
+        Err(_) => match default_seal(&AmcpResponse::error()) {
+            Ok(cell) => cell,
+            Err(_) => return StatusCode::NO_CONTENT.into_response(),
+        },
+    };
+    match crate::amcp::pqnoise::seal(&keys.send, &response_cell) {
+        Ok(envelope) => (
+            StatusCode::OK,
+            [("content-type", "application/amcp-pq")],
             envelope,
         )
             .into_response(),
@@ -104,6 +153,11 @@ async fn handle_noise(engine: Arc<AmcpEngine>, mut stream: TcpStream) -> Result<
         Err(_) => return Ok(()),
     };
     // NK empty handshake is 48 bytes; IK empty handshake is 80 bytes.
+    // PQNoise initiator frames start with magic `PQN2`.
+    if crate::amcp::pqnoise::is_pqnoise_preamble(&first) {
+        let _ = try_pq(&engine, &mut stream, &first).await;
+        return Ok(());
+    }
     match first.len() {
         48 => {
             let _ = try_nk(&engine, &mut stream, &server_sk, &first).await;
@@ -114,6 +168,15 @@ async fn handle_noise(engine: Arc<AmcpEngine>, mut stream: TcpStream) -> Result<
         _ => {}
     }
     Ok(())
+}
+
+async fn try_pq(engine: &AmcpEngine, stream: &mut TcpStream, first: &[u8]) -> Result<()> {
+    let (server_sk, _, mlkem_seed, _) = engine.pq_keys().await;
+    let keys =
+        crate::amcp::pqnoise::responder_handshake(stream, first, &server_sk, &mlkem_seed).await?;
+    let cell = crate::amcp::pqnoise::read_sealed(stream, &keys.recv).await?;
+    let response = engine.handle_cell(&cell, None).await?;
+    crate::amcp::pqnoise::write_sealed(stream, &keys.send, &response).await
 }
 
 async fn try_nk(

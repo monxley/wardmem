@@ -81,6 +81,17 @@ impl AmcpEngine {
         (state.noise_secret, state.noise_public)
     }
 
+    pub async fn pq_keys(&self) -> ([u8; 32], [u8; 32], [u8; 64], Vec<u8>) {
+        let state = self.state.lock().await;
+        let kem = super::pqnoise::PqKeypair::from_seed(state.mlkem_seed);
+        (
+            state.noise_secret,
+            state.noise_public,
+            state.mlkem_seed,
+            kem.ek_bytes.clone(),
+        )
+    }
+
     pub async fn handle_cell(&self, cell: &[u8], client_pk: Option<[u8; 32]>) -> Result<Vec<u8>> {
         let started = Instant::now();
         let request: AmcpRequest = match default_open(cell) {
@@ -93,6 +104,7 @@ impl AmcpEngine {
         };
         let response = self.dispatch(request, client_pk).await;
         let cell = default_seal(&response)?;
+        crate::metrics::global().inc_cells();
         self.finish_cell(started, cell).await
     }
 
@@ -109,6 +121,7 @@ impl AmcpEngine {
         if target > elapsed {
             tokio::time::sleep(target - elapsed).await;
         }
+        crate::metrics::global().observe_slot_ms(started.elapsed().as_millis() as u64);
         if self.config.jitter_ms > 0 {
             if let Ok(extra) = rng::random_inclusive(self.config.jitter_ms as usize) {
                 if extra > 0 {
@@ -203,6 +216,7 @@ impl AmcpEngine {
         }
         let epochs = accepted_epochs(self.config.epoch_secs, self.config.grace_secs);
         if !epochs.contains(&request.epoch) {
+            crate::metrics::global().inc_voprf_reject();
             return AmcpResponse::error();
         }
         if request.blinded.is_empty() || request.blinded.len() > self.config.quota {
@@ -286,12 +300,16 @@ impl AmcpEngine {
         }
         let secret = derive_epoch_secret(&state.master, &request.ns, &request.cap, request.epoch);
         if !verify_unblinded(&secret, &token, &unblinded) {
+            crate::metrics::global().inc_voprf_reject();
             return AmcpResponse::error();
         }
         let nf = nullifier(&request.ns, request.epoch, &token);
         match state.spend_nullifier(request.epoch, &nf) {
-            Ok(true) => {}
+            Ok(true) => {
+                crate::metrics::global().inc_voprf_burn();
+            }
             Ok(false) => {
+                crate::metrics::global().inc_voprf_reject();
                 let _ = state.set_quarantine(&request.ns, true);
                 return AmcpResponse::error();
             }

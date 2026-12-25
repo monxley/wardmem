@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension};
 use zeroize::Zeroize;
 
-use super::constants::{EPOCH_GRACE_SECS, EPOCH_SECS};
+use super::constants::{EPOCH_GRACE_SECS, EPOCH_LAG, EPOCH_SECS, MLKEM768_DK_SEED_LEN};
 use super::rng;
 use crate::error::{Error, Result};
 
@@ -15,12 +15,14 @@ pub struct AmcpState {
     pub master: [u8; 32],
     pub noise_secret: [u8; 32],
     pub noise_public: [u8; 32],
+    pub mlkem_seed: [u8; MLKEM768_DK_SEED_LEN],
 }
 
 impl Drop for AmcpState {
     fn drop(&mut self) {
         self.master.zeroize();
         self.noise_secret.zeroize();
+        self.mlkem_seed.zeroize();
     }
 }
 
@@ -87,6 +89,7 @@ impl AmcpState {
             master: [0u8; 32],
             noise_secret: [0u8; 32],
             noise_public: [0u8; 32],
+            mlkem_seed: [0u8; MLKEM768_DK_SEED_LEN],
         };
         state.load_or_create_keys()?;
         Ok(state)
@@ -107,6 +110,15 @@ impl AmcpState {
         }
         let secret = x25519_dalek::StaticSecret::from(self.noise_secret);
         self.noise_public = x25519_dalek::PublicKey::from(&secret).to_bytes();
+        if let Some(seed) = self.meta_get("mlkem_seed")? {
+            if seed.len() != MLKEM768_DK_SEED_LEN {
+                return Err(Error::Message("invalid mlkem seed length".to_string()));
+            }
+            self.mlkem_seed.copy_from_slice(&seed);
+        } else {
+            rng::fill(&mut self.mlkem_seed)?;
+            self.meta_put("mlkem_seed", &self.mlkem_seed)?;
+        }
         Ok(())
     }
 
@@ -207,13 +219,9 @@ impl AmcpState {
     }
 
     pub fn gc_nullifiers(&self, epoch_secs: u64, grace_secs: u64, now: u64) -> Result<()> {
+        let _ = grace_secs;
         let epoch = now / epoch_secs.max(1);
-        let into = now % epoch_secs.max(1);
-        let min_keep = if into < grace_secs {
-            epoch.saturating_sub(1)
-        } else {
-            epoch
-        };
+        let min_keep = epoch.saturating_sub(EPOCH_LAG);
         self.conn.execute(
             "DELETE FROM spent_nullifiers WHERE epoch < ?1",
             params![min_keep as i64],
@@ -277,14 +285,23 @@ pub fn current_epoch(epoch_secs: u64) -> u64 {
 }
 
 pub fn accepted_epochs(epoch_secs: u64, grace_secs: u64) -> Vec<u64> {
-    let now = now_unix();
+    let _ = grace_secs;
+    accepted_epochs_at(epoch_secs, now_unix(), EPOCH_LAG)
+}
+
+pub fn accepted_epochs_at(epoch_secs: u64, now: u64, lag: u64) -> Vec<u64> {
     let epoch = now / epoch_secs.max(1);
-    let into = now % epoch_secs.max(1);
-    if into < grace_secs && epoch > 0 {
-        vec![epoch, epoch - 1]
-    } else {
-        vec![epoch]
+    let mut out = vec![epoch];
+    for step in 1..=lag {
+        if epoch >= step {
+            out.push(epoch - step);
+        }
     }
+    out
+}
+
+pub fn epoch_accepted(epoch_secs: u64, request_epoch: u64, now: u64) -> bool {
+    accepted_epochs_at(epoch_secs, now, EPOCH_LAG).contains(&request_epoch)
 }
 
 pub fn default_gc(state: &AmcpState) -> Result<()> {

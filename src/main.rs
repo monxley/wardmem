@@ -24,6 +24,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Command {
     Serve {
         #[arg(long)]
@@ -58,6 +59,16 @@ enum Command {
         amcp_jitter_ms: u64,
         #[arg(long, default_value_t = 35)]
         amcp_search_deadline_ms: u64,
+        #[arg(long = "ohttp-relay")]
+        ohttp_relays: Vec<String>,
+        #[arg(long)]
+        tor_socks: Option<String>,
+        #[arg(long, default_value_t = 1.0)]
+        poisson_mean: f64,
+        #[arg(long)]
+        poisson_zero_ms: bool,
+        #[arg(long)]
+        pqnoise: bool,
     },
     Bridge {
         #[arg(long)]
@@ -176,6 +187,42 @@ enum Command {
         #[arg(long)]
         reason: String,
     },
+    Sync {
+        #[arg(long)]
+        vault: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        namespace: String,
+        #[arg(long)]
+        listen: Option<String>,
+        #[arg(long)]
+        peer: Option<String>,
+        #[arg(long)]
+        keygen: bool,
+        #[arg(long)]
+        pqnoise: bool,
+    },
+    Migrate {
+        #[arg(long)]
+        vault: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        backup_dir: Option<PathBuf>,
+    },
+    Fleet {
+        #[arg(long)]
+        vault: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        health: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -226,7 +273,21 @@ fn run() -> wardmem::Result<ExitCode> {
             amcp_slot_ms,
             amcp_jitter_ms,
             amcp_search_deadline_ms,
+            ohttp_relays,
+            tor_socks,
+            poisson_mean,
+            poisson_zero_ms,
+            pqnoise,
         } => {
+            let _ = wardmem::amcp::ohttp::OhttpConfig::parse_list(&ohttp_relays)?;
+            if let Some(socks) = tor_socks.as_deref() {
+                let _ = wardmem::amcp::tor::parse_socks5(socks)?;
+            }
+            let _ = wardmem::amcp::poisson::PoissonConfig {
+                mean_cells_per_sec: poisson_mean,
+                deterministic_zero_ms: poisson_zero_ms,
+            };
+            let _ = pqnoise;
             let mut store = open_store(vault, data_dir.clone())?;
             store.set_guard_mode(parse_guard_mode(&guard_mode)?);
             match transport.as_str() {
@@ -455,6 +516,86 @@ fn run() -> wardmem::Result<ExitCode> {
             let report = store.retract(&Principal::local_owner(), &id, &reason)?;
             println!("retracted {}", report.retracted.join(","));
             Ok(ExitCode::SUCCESS)
+        }
+        Command::Sync {
+            vault,
+            data_dir,
+            namespace,
+            listen,
+            peer,
+            keygen,
+            pqnoise,
+        } => {
+            if keygen {
+                let key = wardmem::sync::load_or_create_key(&data_dir, &namespace)?;
+                println!(
+                    "sync key ready path={} fingerprint={}",
+                    wardmem::sync::key_path(&data_dir, &namespace).display(),
+                    blake3::hash(&key).to_hex()
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            if let Some(bind) = listen {
+                let store = open_store(vault, data_dir.clone())?;
+                let addr: SocketAddr = wardmem::mcp::parse_bind(&bind)?;
+                tokio_block(wardmem::sync::listen(
+                    store, data_dir, namespace, addr, pqnoise,
+                ))?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            if let Some(peer) = peer {
+                let mut store = open_store(vault, data_dir.clone())?;
+                let addr: SocketAddr = peer
+                    .parse()
+                    .map_err(|_| wardmem::Error::Message("invalid --peer address".to_string()))?;
+                let report = tokio_block_value(wardmem::sync::pull(
+                    &mut store, &data_dir, &namespace, addr, pqnoise,
+                ))?;
+                println!(
+                    "synced namespace={} pulled={} pushed={} lag={} local_head={}",
+                    report.namespace, report.pulled, report.pushed, report.lag, report.local_head
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            Err(wardmem::Error::Message(
+                "sync requires --keygen, --listen, or --peer".to_string(),
+            ))
+        }
+        Command::Migrate {
+            vault,
+            data_dir,
+            dry_run,
+            backup_dir,
+        } => {
+            let report =
+                wardmem::ops::migrate_store(&vault, &data_dir, dry_run, backup_dir.as_deref())?;
+            println!(
+                "migrate from={} to={} dry_run={} backup_ok={} notes={}",
+                report.from, report.to, report.dry_run, report.backup_ok, report.notes
+            );
+            for action in report.actions {
+                println!("action {action}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Fleet {
+            vault,
+            data_dir,
+            config,
+            health,
+        } => {
+            let fleet = wardmem::ops::fleet::load_fleet_config(config.as_deref())?;
+            let report = if health {
+                tokio_block_value(wardmem::ops::fleet_health(&vault, &data_dir, &fleet))?
+            } else {
+                wardmem::ops::fleet_status(&vault, &data_dir, &fleet)?
+            };
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if health && !report.healthy {
+                Ok(ExitCode::from(2))
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
         }
     }
 }
