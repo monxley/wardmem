@@ -1,3 +1,5 @@
+**English** · [Русский](README.ru.md)
+
 # wardmem
 
 Security-first, local-first shared memory for AI agents.
