@@ -1,6 +1,6 @@
 # AMCP/1 — Anonymous Unlinkable MCP
 
-AMCP/1 lets Cursor, Grok Bot, Codex, Claude, and other MCP clients keep talking ordinary local `stdio` MCP to `wardmem bridge`. Every network hop uses a fixed-size, timing-quantized, unlinkable protocol. Spend calls carry no `Authorization` header, cookie, OAuth token, `Mcp-Session-Id`, or client static key.
+AMCP/1 lets Grok Bot, Codex, Claude, and other MCP clients keep talking ordinary local `stdio` MCP to `wardmem bridge`. Every network hop uses a fixed-size, timing-quantized, unlinkable protocol. Spend calls carry no `Authorization` header, cookie, OAuth token, `Mcp-Session-Id`, or client static key.
 
 v0.1 local MCP (`wardmem serve --transport stdio|http`) stays backward-compatible.
 
@@ -59,9 +59,9 @@ The header always carries `ver: u8` and `suite_id: u16` so AMCP/2 can add PQNois
 ```bash
 wardmem serve --vault ./vault --data-dir ./data --transport amcp --bind 127.0.0.1:8765 --noise-bind 127.0.0.1:8766
 wardmem invite --data-dir ./data --namespace notes --cap read --ttl 10m
-wardmem connect 'wardmem://pair?...' --for cursor --store "$HOME/.wardmem/amcp"
-wardmem bridge --profile cursor --store "$HOME/.wardmem/amcp"
-wardmem delegate --store "$HOME/.wardmem/amcp" --profile cursor --count 3 --cap read
+wardmem connect 'wardmem://pair?...' --for default --store "$HOME/.wardmem/amcp"
+wardmem bridge --profile default --store "$HOME/.wardmem/amcp"
+wardmem delegate --store "$HOME/.wardmem/amcp" --profile default --count 3 --cap read
 wardmem quarantine-reset --data-dir ./data --namespace notes
 ```
 
@@ -74,7 +74,7 @@ Point the MCP client at:
   "mcpServers": {
     "wardmem": {
       "command": "wardmem",
-      "args": ["bridge", "--profile", "cursor", "--store", "/home/you/.wardmem/amcp"]
+      "args": ["bridge", "--profile", "default", "--store", "/home/you/.wardmem/amcp"]
     }
   }
 }
