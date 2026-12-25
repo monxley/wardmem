@@ -366,18 +366,122 @@ impl MemoryStore {
         since_seq: Option<u64>,
         limit: usize,
     ) -> Result<Vec<AuditEntry>> {
+        self.history_as_filtered(principal, None, namespace, since_seq, limit)
+    }
+
+    pub fn history_as_filtered(
+        &self,
+        principal: &Principal,
+        id: Option<&str>,
+        namespace: Option<&str>,
+        since_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>> {
         require(principal, Capability::Read)?;
         authorize_namespace(principal, namespace)?;
         let mut entries = self.audit.read_all()?;
         entries.retain(|entry| {
             principal.allows_namespace(&entry.namespace)
                 && namespace.map(|ns| entry.namespace == ns).unwrap_or(true)
+                && id.map(|wanted| entry.id == wanted).unwrap_or(true)
                 && since_seq.map(|seq| entry.seq >= seq).unwrap_or(true)
         });
+        let limit = limit.max(1);
         if entries.len() > limit {
             entries.truncate(limit);
         }
         Ok(entries)
+    }
+
+    pub fn indexed_as(&self, principal: &Principal, id: &str) -> Result<crate::index::IndexedNote> {
+        require(principal, Capability::Read)?;
+        let indexed = self.index.get(id)?.ok_or(Error::Unauthorized)?;
+        if !principal.allows_namespace(&indexed.namespace) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(indexed)
+    }
+
+    pub fn export_namespace(
+        &self,
+        principal: &Principal,
+        namespace: &str,
+        out_dir: &Path,
+        export_root: &Path,
+    ) -> Result<usize> {
+        require(principal, Capability::Promote)?;
+        if !principal_is_wildcard(principal) {
+            return Err(Error::Unauthorized);
+        }
+        authorize_namespace(principal, Some(namespace))?;
+        validate_namespace(namespace)?;
+        if out_dir.is_absolute() {
+            return Err(Error::PathEscape(out_dir.to_path_buf()));
+        }
+        for component in out_dir.components() {
+            match component {
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    return Err(Error::PathEscape(out_dir.to_path_buf()));
+                }
+                std::path::Component::CurDir | std::path::Component::Normal(_) => {}
+            }
+        }
+
+        fs::create_dir_all(export_root)?;
+        let dest = resolve_in_vault(export_root, out_dir)?;
+        fs::create_dir_all(&dest)?;
+        let dest = resolve_in_vault(export_root, out_dir)?;
+
+        let ns_dir = resolve_in_vault(&self.config.vault_root, Path::new(namespace))?;
+        if !ns_dir.exists() {
+            return Ok(0);
+        }
+        let vault_root = fs::canonicalize(&self.config.vault_root)?;
+
+        let mut count = 0usize;
+        for entry in WalkDir::new(&ns_dir)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() {
+                let resolved = fs::canonicalize(path)?;
+                if !resolved.starts_with(&vault_root) {
+                    return Err(Error::PathEscape(path.to_path_buf()));
+                }
+                continue;
+            }
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                continue;
+            }
+            let source_rel = path
+                .strip_prefix(&vault_root)
+                .or_else(|_| path.strip_prefix(&self.config.vault_root))
+                .map_err(|_| Error::PathEscape(path.to_path_buf()))?;
+            let _ = resolve_in_vault(&self.config.vault_root, source_rel)?;
+            let relative = path
+                .strip_prefix(&ns_dir)
+                .map_err(|_| Error::PathEscape(path.to_path_buf()))?;
+            let dest_rel = out_dir.join(relative);
+            let target = resolve_in_vault(export_root, &dest_rel)?;
+            if let Some(parent_rel) = dest_rel.parent() {
+                if !parent_rel.as_os_str().is_empty() {
+                    let _ = resolve_in_vault(export_root, parent_rel)?;
+                    fs::create_dir_all(target.parent().unwrap_or(&dest))?;
+                }
+            }
+            let target = resolve_in_vault(export_root, &dest_rel)?;
+            fs::copy(path, &target)?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub fn verify_as(
