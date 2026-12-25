@@ -80,7 +80,9 @@ const RULES: &[SecretRule] = &[
     SecretRule {
         rule_id: "WM-PII-PHONE",
         category: "pii",
-        pattern: r"(?:\+\d{1,3}[\s\-]?)?(?:\(?\d{3}\)?[\s\-]?)\d{3}[\s\-]?\d{2}[\s\-]?\d{2}\b|\+\d{10,15}\b",
+        // Digit isolation is enforced in `phone_match_isolated`: the `regex` crate
+        // has no look-around, and a leading `\b` would miss `+7…` numbers.
+        pattern: r"(?:\+\d{1,3}[\s\-]?)?(?:\(?\d{3}\)?[\s\-]?)\d{3}[\s\-]?\d{2}[\s\-]?\d{2}\b|\+\d{10,15}\b|\b[78]\d{10}\b",
         dotall: false,
     },
     SecretRule {
@@ -123,6 +125,11 @@ pub fn find_secrets(text: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
     for (meta, regex) in compiled() {
         for found in regex.find_iter(text) {
+            if meta.rule_id == "WM-PII-PHONE"
+                && !phone_match_isolated(text, found.start(), found.end())
+            {
+                continue;
+            }
             findings.push(Finding {
                 rule_id: meta.rule_id.to_string(),
                 category: meta.category.to_string(),
@@ -135,8 +142,98 @@ pub fn find_secrets(text: &str) -> Vec<Finding> {
 
 pub fn redact_secrets(text: &str) -> String {
     let mut redacted = text.to_string();
-    for (_, regex) in compiled() {
-        redacted = regex.replace_all(&redacted, "[REDACTED]").into_owned();
+    for (meta, regex) in compiled() {
+        if meta.rule_id == "WM-PII-PHONE" {
+            redacted = redact_phones(&redacted, regex);
+        } else {
+            redacted = regex.replace_all(&redacted, "[REDACTED]").into_owned();
+        }
     }
     redacted
+}
+
+/// Reject matches that sit inside a longer digit run, such as X status IDs.
+fn phone_match_isolated(text: &str, start: usize, end: usize) -> bool {
+    let preceded_by_digit = text[..start]
+        .chars()
+        .next_back()
+        .is_some_and(|ch| ch.is_ascii_digit());
+    let followed_by_digit = text[end..]
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_digit());
+    !preceded_by_digit && !followed_by_digit
+}
+
+fn redact_phones(text: &str, regex: &Regex) -> String {
+    let mut out = String::new();
+    let mut last = 0;
+    for found in regex.find_iter(text) {
+        if !phone_match_isolated(text, found.start(), found.end()) {
+            continue;
+        }
+        out.push_str(&text[last..found.start()]);
+        out.push_str("[REDACTED]");
+        last = found.end();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_secrets;
+    use crate::guard::scan_text;
+    use crate::guard::GuardMode;
+
+    fn phone_hits(text: &str) -> Vec<String> {
+        find_secrets(text)
+            .into_iter()
+            .filter(|finding| finding.rule_id == "WM-PII-PHONE")
+            .map(|finding| finding.rule_id)
+            .collect()
+    }
+
+    #[test]
+    fn x_status_urls_and_long_ids_are_not_phones() {
+        let allowed = [
+            "https://x.com/DavydBorisovA/status/2120600378601254955",
+            "2120600378601254955",
+            "status/2120600378601254955",
+        ];
+        for sample in allowed {
+            assert!(
+                phone_hits(sample).is_empty(),
+                "WM-PII-PHONE false positive on `{sample}`"
+            );
+            let report = scan_text(sample, GuardMode::Reject);
+            assert!(
+                !report
+                    .secret_rule_ids()
+                    .iter()
+                    .any(|id| id == "WM-PII-PHONE"),
+                "scan_text flagged `{sample}`: {:?}",
+                report.secret_rule_ids()
+            );
+        }
+    }
+
+    #[test]
+    fn real_russian_and_international_phones_are_detected() {
+        let phones = [
+            "+7 999 123-45-67",
+            "8 (999) 123-45-67",
+            "+1-555-123-4567",
+            "79991234567",
+            "+1 415-555-2671",
+            "89991234567",
+            "+79991234567",
+        ];
+        for sample in phones {
+            assert!(
+                !phone_hits(sample).is_empty(),
+                "WM-PII-PHONE missed `{sample}`"
+            );
+        }
+    }
 }
