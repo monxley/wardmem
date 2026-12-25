@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -224,7 +225,9 @@ impl MemoryStore {
                 Err(err) => return Err(err),
             };
             let previous_namespace = previous.namespace().unwrap_or_default();
-            if !principal.allows_namespace(&previous_namespace) {
+            if previous_namespace != req.namespace
+                || !principal.allows_namespace(&previous_namespace)
+            {
                 return Err(Error::Unauthorized);
             }
             let actual = previous.get_str("hash").unwrap_or(previous.content_hash()?);
@@ -603,7 +606,10 @@ impl MemoryStore {
             self.index.upsert_note(&indexed)?;
             count += 1;
         }
-        self.index.apply_supersede_windows()?;
+        let warnings = self.index.apply_supersede_windows()?;
+        for warning in &warnings {
+            eprintln!("{warning}");
+        }
         Ok(count)
     }
 
@@ -632,7 +638,15 @@ impl MemoryStore {
                 notes.push((id, note));
             }
         }
-        Ok(verify_notes(&entries, &notes))
+        let mut report = verify_notes(&entries, &notes);
+        if report.ok {
+            let warnings = cross_namespace_supersede_warnings(&notes, |_| true, true);
+            if let Some(reason) = warnings.into_iter().next() {
+                report.ok = false;
+                report.failure = Some(crate::audit::VerifyFailure { seq: 0, reason });
+            }
+        }
+        Ok(report)
     }
 
     fn verify_scoped(
@@ -694,6 +708,20 @@ impl MemoryStore {
                 });
             }
             return Ok(generic_verify_failure(visible_entries, &journal.head_hash));
+        }
+
+        let warnings = cross_namespace_supersede_warnings(
+            &notes,
+            |note_ns| entry_visible(principal, namespace, note_ns),
+            principal_is_wildcard(principal) && namespace.is_none(),
+        );
+        if let Some(reason) = warnings.into_iter().next() {
+            return Ok(VerifyReport {
+                ok: false,
+                entries: visible_entries,
+                head_hash: journal.head_hash,
+                failure: Some(crate::audit::VerifyFailure { seq: 0, reason }),
+            });
         }
 
         Ok(VerifyReport {
@@ -768,6 +796,47 @@ impl MemoryStore {
 
 fn principal_is_wildcard(principal: &Principal) -> bool {
     principal.namespaces.iter().any(|ns| ns == "*")
+}
+
+fn note_namespace(note: &Note) -> String {
+    note.namespace().unwrap_or_else(|| "default".to_string())
+}
+
+fn cross_namespace_supersede_warnings(
+    notes: &[(String, Note)],
+    visible: impl Fn(&str) -> bool,
+    include_foreign_namespace: bool,
+) -> Vec<String> {
+    let by_id: HashMap<&str, &Note> = notes.iter().map(|(id, note)| (id.as_str(), note)).collect();
+    let mut warnings = Vec::new();
+    for (id, note) in notes {
+        let Some(prev_id) = note.get_str("supersedes") else {
+            continue;
+        };
+        let Some(prev) = by_id.get(prev_id.as_str()) else {
+            continue;
+        };
+        let note_ns = note_namespace(note);
+        let prev_ns = note_namespace(prev);
+        if note_ns == prev_ns {
+            continue;
+        }
+        if !visible(&note_ns) {
+            continue;
+        }
+        let prev_namespace = if include_foreign_namespace {
+            Some(prev_ns.as_str())
+        } else {
+            None
+        };
+        warnings.push(crate::index::cross_namespace_supersede_warning(
+            id,
+            &note_ns,
+            &prev_id,
+            prev_namespace,
+        ));
+    }
+    warnings
 }
 
 fn entry_visible(principal: &Principal, requested: Option<&str>, namespace: &str) -> bool {
