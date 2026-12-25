@@ -366,18 +366,7 @@ impl MemoryStore {
         since_seq: Option<u64>,
         limit: usize,
     ) -> Result<Vec<AuditEntry>> {
-        require(principal, Capability::Read)?;
-        authorize_namespace(principal, namespace)?;
-        let mut entries = self.audit.read_all()?;
-        entries.retain(|entry| {
-            principal.allows_namespace(&entry.namespace)
-                && namespace.map(|ns| entry.namespace == ns).unwrap_or(true)
-                && since_seq.map(|seq| entry.seq >= seq).unwrap_or(true)
-        });
-        if entries.len() > limit {
-            entries.truncate(limit);
-        }
-        Ok(entries)
+        self.history_as_filtered(principal, None, namespace, since_seq, limit)
     }
 
     pub fn history_as_filtered(
@@ -388,9 +377,18 @@ impl MemoryStore {
         since_seq: Option<u64>,
         limit: usize,
     ) -> Result<Vec<AuditEntry>> {
-        let mut entries = self.history_as(principal, namespace, since_seq, limit.max(1))?;
-        if let Some(id) = id {
-            entries.retain(|entry| entry.id == id);
+        require(principal, Capability::Read)?;
+        authorize_namespace(principal, namespace)?;
+        let mut entries = self.audit.read_all()?;
+        entries.retain(|entry| {
+            principal.allows_namespace(&entry.namespace)
+                && namespace.map(|ns| entry.namespace == ns).unwrap_or(true)
+                && id.map(|wanted| entry.id == wanted).unwrap_or(true)
+                && since_seq.map(|seq| entry.seq >= seq).unwrap_or(true)
+        });
+        let limit = limit.max(1);
+        if entries.len() > limit {
+            entries.truncate(limit);
         }
         Ok(entries)
     }
@@ -417,46 +415,69 @@ impl MemoryStore {
         }
         authorize_namespace(principal, Some(namespace))?;
         validate_namespace(namespace)?;
-        fs::create_dir_all(export_root)?;
-        let root = fs::canonicalize(export_root)?;
-        let dest = if out_dir.is_absolute() {
-            out_dir.to_path_buf()
-        } else {
-            root.join(out_dir)
-        };
-        if dest
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
+        if out_dir.is_absolute() {
             return Err(Error::PathEscape(out_dir.to_path_buf()));
         }
-        fs::create_dir_all(&dest)?;
-        let dest_canon = fs::canonicalize(&dest)?;
-        if !dest_canon.starts_with(&root) {
-            return Err(Error::PathEscape(out_dir.to_path_buf()));
+        for component in out_dir.components() {
+            match component {
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    return Err(Error::PathEscape(out_dir.to_path_buf()));
+                }
+                std::path::Component::CurDir | std::path::Component::Normal(_) => {}
+            }
         }
 
-        let mut count = 0usize;
-        let ns_dir = self.config.vault_root.join(namespace);
+        fs::create_dir_all(export_root)?;
+        let dest = resolve_in_vault(export_root, out_dir)?;
+        fs::create_dir_all(&dest)?;
+        let dest = resolve_in_vault(export_root, out_dir)?;
+
+        let ns_dir = resolve_in_vault(&self.config.vault_root, Path::new(namespace))?;
         if !ns_dir.exists() {
             return Ok(0);
         }
-        for entry in WalkDir::new(&ns_dir).into_iter().filter_map(|e| e.ok()) {
-            if !entry.file_type().is_file() {
+        let vault_root = fs::canonicalize(&self.config.vault_root)?;
+
+        let mut count = 0usize;
+        for entry in WalkDir::new(&ns_dir)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() {
+                let resolved = fs::canonicalize(path)?;
+                if !resolved.starts_with(&vault_root) {
+                    return Err(Error::PathEscape(path.to_path_buf()));
+                }
                 continue;
             }
-            let path = entry.path();
+            if !meta.file_type().is_file() {
+                continue;
+            }
             if path.extension().and_then(|s| s.to_str()) != Some("md") {
                 continue;
             }
+            let source_rel = path
+                .strip_prefix(&vault_root)
+                .or_else(|_| path.strip_prefix(&self.config.vault_root))
+                .map_err(|_| Error::PathEscape(path.to_path_buf()))?;
+            let _ = resolve_in_vault(&self.config.vault_root, source_rel)?;
             let relative = path
                 .strip_prefix(&ns_dir)
                 .map_err(|_| Error::PathEscape(path.to_path_buf()))?;
-            let target = dest_canon.join(relative);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
+            let dest_rel = out_dir.join(relative);
+            let target = resolve_in_vault(export_root, &dest_rel)?;
+            if let Some(parent_rel) = dest_rel.parent() {
+                if !parent_rel.as_os_str().is_empty() {
+                    let _ = resolve_in_vault(export_root, parent_rel)?;
+                    fs::create_dir_all(target.parent().unwrap_or(&dest))?;
+                }
             }
-            let _ = resolve_in_vault(export_root, target.strip_prefix(&root).unwrap_or(relative))?;
+            let target = resolve_in_vault(export_root, &dest_rel)?;
             fs::copy(path, &target)?;
             count += 1;
         }

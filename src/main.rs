@@ -172,18 +172,13 @@ fn run() -> wardmem::Result<ExitCode> {
                 },
         } => {
             std::fs::create_dir_all(&data_dir)?;
-            let mut store = MemoryStore::open(StoreConfig {
-                vault_root: data_dir.join("vault-unused"),
-                data_dir: data_dir.clone(),
-            })?;
+            let mut tokens = wardmem::TokenStore::open(data_dir.join("tokens.json"))?;
             let (token, generated) = read_or_generate_token(token_env.as_deref())?;
             let caps = capabilities
                 .iter()
                 .map(|cap| parse_capability(cap))
                 .collect::<wardmem::Result<Vec<_>>>()?;
-            store
-                .tokens_mut()
-                .add_token(&token, &client_id, namespaces, caps, expires_at)?;
+            tokens.add_token(&token, &client_id, namespaces, caps, expires_at)?;
             if generated {
                 println!("{token}");
             }

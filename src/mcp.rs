@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -203,8 +204,17 @@ impl WardmemServer {
         let mut payload = note_json(&note);
         if args.include_history.unwrap_or(false) {
             let mut chain = Vec::new();
+            let mut visited = HashSet::new();
+            if let Some(id) = note.id() {
+                visited.insert(id);
+            }
             let mut current = note.get_str("supersedes");
+            let mut depth = 0usize;
             while let Some(prev_id) = current {
+                if depth >= 1000 || !visited.insert(prev_id.clone()) {
+                    break;
+                }
+                depth += 1;
                 match store.get_as(&principal, &prev_id) {
                     Ok(prev) => {
                         chain.push(json!({
@@ -543,23 +553,63 @@ fn validate_host_origin(headers: &HeaderMap) -> Result<(), Response> {
     Ok(())
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let host = host.trim();
-    let name = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        host.split(':').next().unwrap_or("")
+pub fn is_loopback_host(host: &str) -> bool {
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '@' | '\\' | '/' | '?' | '#'))
+    {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((name, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if name != "::1" {
+            return false;
+        }
+        if after.is_empty() {
+            return true;
+        }
+        return after.strip_prefix(':').is_some_and(valid_port);
+    }
+    if host.matches(':').count() > 1 {
+        return false;
+    }
+    let (name, port) = match host.rsplit_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
     };
-    matches!(name, "127.0.0.1" | "localhost" | "::1")
+    let name_ok = name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost");
+    name_ok && port.map(valid_port).unwrap_or(true)
 }
 
-fn is_loopback_origin(origin: &str) -> bool {
-    let origin = origin.trim();
-    let without_scheme = origin
-        .strip_prefix("http://")
-        .or_else(|| origin.strip_prefix("https://"))
-        .unwrap_or(origin);
-    is_loopback_host(without_scheme.split('/').next().unwrap_or(""))
+pub fn is_loopback_origin(origin: &str) -> bool {
+    if origin.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+    {
+        return false;
+    }
+    is_loopback_host(authority)
+}
+
+fn valid_port(port: &str) -> bool {
+    if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    port.parse::<u16>().ok().is_some_and(|value| value >= 1)
 }
 
 fn bearer_from_headers(headers: &HeaderMap) -> Option<String> {
@@ -607,7 +657,17 @@ fn public_error(err: &Error) -> String {
             format!("write rejected by guard: {}", rule_ids.join(","))
         }
         Error::PathEscape(_) => "path rejected".to_string(),
-        other => other.to_string(),
+        Error::Io(_)
+        | Error::Sqlite(_)
+        | Error::Yaml(_)
+        | Error::Json(_)
+        | Error::AuditCorrupt { .. } => "internal error".to_string(),
+        Error::InvalidNamespace(_)
+        | Error::InvalidTrust(_)
+        | Error::InvalidOrigin(_)
+        | Error::InvalidHash(_)
+        | Error::StaleHash { .. }
+        | Error::Message(_) => err.to_string(),
     }
 }
 
