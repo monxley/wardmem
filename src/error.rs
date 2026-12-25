@@ -46,6 +46,12 @@ pub enum Error {
     #[error("audit log is corrupt at seq {seq}: {reason}")]
     AuditCorrupt { seq: u64, reason: String },
 
+    #[error("unauthorized")]
+    Unauthorized,
+
+    #[error("write rejected by guard: {}", rule_ids.join(","))]
+    GuardRejected { rule_ids: Vec<String> },
+
     #[error("{0}")]
     Message(String),
 }
