@@ -16,6 +16,7 @@ pub enum StoreVersion {
     V02,
     V03,
     V04,
+    V05,
 }
 
 impl StoreVersion {
@@ -26,6 +27,7 @@ impl StoreVersion {
             Self::V02 => "0.2",
             Self::V03 => "0.3",
             Self::V04 => "0.4",
+            Self::V05 => "0.5",
         }
     }
 }
@@ -43,6 +45,9 @@ pub struct MigrateReport {
 pub fn detect_version(data_dir: &Path) -> StoreVersion {
     if data_dir.join("schema_version").exists() {
         if let Ok(text) = fs::read_to_string(data_dir.join("schema_version")) {
+            if text.trim().starts_with("0.5") {
+                return StoreVersion::V05;
+            }
             if text.trim().starts_with("0.4") {
                 return StoreVersion::V04;
             }
@@ -106,7 +111,10 @@ pub fn migrate_store(
             actions.push("ensure DAG columns and namespace indexes".to_string());
             actions.push("write v0.4 schema_version and sync directory".to_string());
         }
-        StoreVersion::V04 => actions.push("store already at v0.4; verify indexes".to_string()),
+        StoreVersion::V04 => {
+            actions.push("write v0.5 schema_version and policy defaults".to_string());
+        }
+        StoreVersion::V05 => actions.push("store already at v0.5; verify indexes".to_string()),
     }
 
     let backup_ok = match backup_dir {
@@ -118,7 +126,11 @@ pub fn migrate_store(
             "backup check failed: backup directory is missing vault or data copies".to_string(),
         ));
     }
-    if !dry_run && backup_dir.is_none() && from != StoreVersion::Empty && from != StoreVersion::V04
+    if !dry_run
+        && backup_dir.is_none()
+        && from != StoreVersion::Empty
+        && from != StoreVersion::V04
+        && from != StoreVersion::V05
     {
         return Err(Error::Message(
             "refusing to migrate without --backup-dir (use --dry-run to preview)".to_string(),
@@ -137,7 +149,10 @@ pub fn migrate_store(
         fs::create_dir_all(data_dir.join("amcp"))?;
         fs::create_dir_all(data_dir.join("ns"))?;
         fs::create_dir_all(data_dir.join("sync"))?;
-        fs::write(data_dir.join("schema_version"), "0.4.0\n")?;
+        fs::write(
+            data_dir.join("schema_version"),
+            format!("{}\n", crate::version::VERSION),
+        )?;
     } else if vault.exists() {
         notes = WalkDir::new(vault)
             .into_iter()
@@ -148,7 +163,7 @@ pub fn migrate_store(
 
     Ok(MigrateReport {
         from: from.as_str().to_string(),
-        to: "0.4".to_string(),
+        to: "0.5".to_string(),
         dry_run,
         backup_ok,
         notes,

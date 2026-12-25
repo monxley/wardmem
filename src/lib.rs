@@ -19,6 +19,7 @@ pub mod store;
 pub mod sync;
 pub mod types;
 pub mod vault;
+pub mod version;
 
 pub use acl::{Capability, Principal, TokenStore};
 pub use audit::{AuditEntry, AuditLog, VerifyFailure, VerifyReport};

@@ -61,6 +61,22 @@ pub fn recorded_visible_as_of(recorded_at: Option<&str>, as_of_tx: &str) -> bool
     normalize_timestamp(recorded_at) <= normalize_timestamp(as_of_tx)
 }
 
+/// Aging uses elapsed hours as a depolarizing parameter toward `stale`.
+pub fn aging_lambda(elapsed_hours: f64) -> f64 {
+    (1.0 - (-elapsed_hours.max(0.0) / 168.0).exp()).clamp(0.0, 0.95)
+}
+
+pub fn apply_temporal_aging(
+    trust: crate::engine::trust::TrustVector,
+    elapsed_hours: f64,
+    pinned: bool,
+) -> crate::engine::trust::TrustVector {
+    if pinned {
+        return trust;
+    }
+    crate::engine::trust::apply_aging(trust, aging_lambda(elapsed_hours))
+}
+
 pub fn merkle_root(hashes: &[String]) -> String {
     if hashes.is_empty() {
         return blake3_hex(b"wardmem-dag-empty");

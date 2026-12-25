@@ -102,7 +102,7 @@ pub fn fleet_status(vault: &Path, data_dir: &Path, config: &FleetConfig) -> Resu
         })
         .collect::<Vec<_>>();
     Ok(FleetReport {
-        version: "0.4.0".to_string(),
+        version: crate::version::VERSION.to_string(),
         epoch,
         namespaces,
         peers,
