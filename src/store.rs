@@ -5,14 +5,17 @@ use chrono::Utc;
 use ulid::Ulid;
 use walkdir::WalkDir;
 
-use crate::audit::{verify_notes, AuditLog, VerifyReport};
+use crate::acl::{authorize_namespace, require, Capability, Principal, TokenStore};
+use crate::audit::{verify_notes, AuditEntry, AuditLog, VerifyReport};
 use crate::error::{Error, Result};
+use crate::guard::{scan_text, GuardMode};
 use crate::hash::canonical_note_hash;
 use crate::index::{indexed_from_note, remove_db_files, Index, SearchHit, SearchQuery};
 use crate::path::{
     note_relative_path, resolve_in_vault, revision_filename, slugify, validate_namespace,
 };
-use crate::types::{default_trust_for_origin, OriginKind, TrustLevel};
+use crate::policy::assign_trust;
+use crate::types::{OriginKind, TrustLevel};
 use crate::vault::{read_note, write_note, Note};
 
 #[derive(Debug, Clone)]
@@ -48,6 +51,8 @@ pub struct WriteRequest {
     pub valid_from: Option<String>,
     pub client_id: String,
     pub extra: yaml_serde::Mapping,
+    pub write_verified: bool,
+    pub force_trust: Option<TrustLevel>,
 }
 
 impl WriteRequest {
@@ -72,6 +77,8 @@ impl WriteRequest {
             valid_from: None,
             client_id: "local".to_string(),
             extra: yaml_serde::Mapping::new(),
+            write_verified: false,
+            force_trust: None,
         }
     }
 }
@@ -83,12 +90,15 @@ pub struct WriteResult {
     pub hash: String,
     pub trust_level: TrustLevel,
     pub revision: u32,
+    pub warnings: Vec<String>,
 }
 
 pub struct MemoryStore {
     config: StoreConfig,
     audit: AuditLog,
     index: Index,
+    tokens: TokenStore,
+    guard_mode: GuardMode,
 }
 
 impl MemoryStore {
@@ -97,11 +107,26 @@ impl MemoryStore {
         fs::create_dir_all(&config.data_dir)?;
         let audit = AuditLog::open(config.audit_path())?;
         let index = Index::open(config.index_path())?;
+        let tokens = TokenStore::open(config.data_dir.join("tokens.json"))?;
         Ok(Self {
             config,
             audit,
             index,
+            tokens,
+            guard_mode: GuardMode::Reject,
         })
+    }
+
+    pub fn set_guard_mode(&mut self, mode: GuardMode) {
+        self.guard_mode = mode;
+    }
+
+    pub fn tokens_mut(&mut self) -> &mut TokenStore {
+        &mut self.tokens
+    }
+
+    pub fn authenticate(&self, token: &str) -> Result<Principal> {
+        self.tokens.authenticate(token)
     }
 
     pub fn config(&self) -> &StoreConfig {
@@ -109,12 +134,73 @@ impl MemoryStore {
     }
 
     pub fn write(&mut self, req: WriteRequest) -> Result<WriteResult> {
+        self.write_as(&Principal::local_owner(), req)
+    }
+
+    pub fn propose(&mut self, principal: &Principal, req: WriteRequest) -> Result<WriteResult> {
+        require(principal, Capability::Propose)?;
+        let mut req = req;
+        req.write_verified = false;
+        self.write_as(principal, req)
+    }
+
+    pub fn write_verified(
+        &mut self,
+        principal: &Principal,
+        req: WriteRequest,
+    ) -> Result<WriteResult> {
+        require(principal, Capability::WriteVerified)?;
+        let mut req = req;
+        req.write_verified = true;
+        self.write_as(principal, req)
+    }
+
+    fn write_as(&mut self, principal: &Principal, mut req: WriteRequest) -> Result<WriteResult> {
         validate_namespace(&req.namespace)?;
+        authorize_namespace(principal, Some(&req.namespace))?;
+        if req.write_verified {
+            require(principal, Capability::WriteVerified)?;
+        } else if !principal.has(Capability::Propose) && !principal.has(Capability::WriteVerified) {
+            return Err(Error::Unauthorized);
+        }
+        req.client_id = principal.client_id.clone();
+
+        let mut report = scan_text(&format!("{}\n{}", req.title, req.body), self.guard_mode);
+        if report.has_secrets() {
+            if self.guard_mode == GuardMode::Reject {
+                let rule_ids = report.secret_rule_ids();
+                let now = Utc::now().to_rfc3339();
+                let _ = self.audit.append(crate::audit::AuditAppend {
+                    ts: &now,
+                    op: "reject_secret",
+                    id: "",
+                    namespace: &req.namespace,
+                    client_id: &principal.client_id,
+                    trust_level: TrustLevel::Quarantined,
+                    content_hash: "",
+                    rule_ids: &rule_ids,
+                });
+                return Err(Error::GuardRejected { rule_ids });
+            }
+            req.body = crate::guard::secrets::redact_secrets(&req.body);
+            req.title = crate::guard::secrets::redact_secrets(&req.title);
+            report = scan_text(&format!("{}\n{}", req.title, req.body), self.guard_mode);
+        }
 
         let mut revision = 1u32;
         let mut supersedes = req.supersedes.clone();
         if let Some(prev_id) = &req.supersedes {
-            let previous = self.load_note_by_id(prev_id)?;
+            let previous = match self.load_note_by_id(prev_id) {
+                Ok(note) => note,
+                Err(Error::NotFound(_)) if !principal_is_wildcard(principal) => {
+                    return Err(Error::Unauthorized);
+                }
+                Err(err) => return Err(err),
+            };
+            let previous_namespace = previous.namespace().unwrap_or_default();
+            if !principal.allows_namespace(&previous_namespace) {
+                return Err(Error::Unauthorized);
+            }
             let actual = previous.get_str("hash").unwrap_or(previous.content_hash()?);
             if let Some(expected) = &req.expected_hash {
                 if expected != &actual {
@@ -134,7 +220,13 @@ impl MemoryStore {
             });
         }
 
-        let trust = default_trust_for_origin(req.origin_kind, req.trust_level);
+        let injection = report.has_heuristics();
+        let trust = if let Some(forced) = req.force_trust {
+            forced
+        } else {
+            assign_trust(req.origin_kind, principal, req.write_verified, injection)
+        };
+        let warnings = report.heuristic_rule_ids();
         let id = Ulid::generate().to_string();
         let now = Utc::now().to_rfc3339();
         let date = req
@@ -209,6 +301,7 @@ impl MemoryStore {
             client_id: &req.client_id,
             trust_level: trust,
             content_hash: &hash,
+            rule_ids: &warnings,
         })?;
 
         let indexed = indexed_from_note(&note, &relative.to_string_lossy(), &id)?;
@@ -223,6 +316,7 @@ impl MemoryStore {
             hash,
             trust_level: trust,
             revision,
+            warnings,
         })
     }
 
@@ -230,8 +324,126 @@ impl MemoryStore {
         self.load_note_by_id(id)
     }
 
+    pub fn get_as(&self, principal: &Principal, id: &str) -> Result<Note> {
+        require(principal, Capability::Read)?;
+        let note = self.load_note_by_id(id).map_err(|_| Error::Unauthorized)?;
+        let namespace = note.namespace().unwrap_or_default();
+        if !principal.allows_namespace(&namespace) {
+            return Err(Error::Unauthorized);
+        }
+        if note.trust_level() == TrustLevel::Quarantined && !principal.has(Capability::Promote) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(note)
+    }
+
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>> {
         self.index.search(query)
+    }
+
+    pub fn search_as(&self, principal: &Principal, query: SearchQuery) -> Result<Vec<SearchHit>> {
+        require(principal, Capability::Read)?;
+        authorize_namespace(principal, query.namespace.as_deref())?;
+        if query.include_quarantined && !principal.has(Capability::Promote) {
+            return Err(Error::Unauthorized);
+        }
+        let allowed = if principal_is_wildcard(principal) {
+            None
+        } else {
+            Some(principal.namespaces.as_slice())
+        };
+        let hits = self.index.search_scoped(&query, allowed)?;
+        Ok(hits
+            .into_iter()
+            .filter(|hit| principal.allows_namespace(&hit.namespace))
+            .collect())
+    }
+
+    pub fn history_as(
+        &self,
+        principal: &Principal,
+        namespace: Option<&str>,
+        since_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>> {
+        require(principal, Capability::Read)?;
+        authorize_namespace(principal, namespace)?;
+        let mut entries = self.audit.read_all()?;
+        entries.retain(|entry| {
+            principal.allows_namespace(&entry.namespace)
+                && namespace.map(|ns| entry.namespace == ns).unwrap_or(true)
+                && since_seq.map(|seq| entry.seq >= seq).unwrap_or(true)
+        });
+        if entries.len() > limit {
+            entries.truncate(limit);
+        }
+        Ok(entries)
+    }
+
+    pub fn verify_as(
+        &self,
+        principal: &Principal,
+        namespace: Option<&str>,
+    ) -> Result<VerifyReport> {
+        require(principal, Capability::Read)?;
+        authorize_namespace(principal, namespace)?;
+        self.verify_scoped(principal, namespace)
+    }
+
+    pub fn promote(
+        &mut self,
+        principal: &Principal,
+        id: &str,
+        to: TrustLevel,
+        _reason: &str,
+    ) -> Result<WriteResult> {
+        require(principal, Capability::Promote)?;
+        if !matches!(to, TrustLevel::AgentDraft | TrustLevel::Verified) {
+            return Err(Error::Unauthorized);
+        }
+        let note = self.get_as_for_promote(principal, id)?;
+        let mut req = WriteRequest::new(
+            note.namespace().unwrap_or_else(|| "default".to_string()),
+            note.title(),
+            note.body.clone(),
+        );
+        req.origin_kind = OriginKind::Owner;
+        req.supersedes = Some(id.to_string());
+        req.expected_hash = note.get_str("hash");
+        req.write_verified = to == TrustLevel::Verified;
+        req.tags = note.tags();
+        req.force_trust = Some(to);
+        self.write_as(principal, req)
+    }
+
+    pub fn revoke(&mut self, principal: &Principal, id: &str, _reason: &str) -> Result<()> {
+        require(principal, Capability::Promote)?;
+        let note = self.get_as_for_promote(principal, id)?;
+        let namespace = note.namespace().unwrap_or_default();
+        authorize_namespace(principal, Some(&namespace))?;
+        let now = Utc::now().to_rfc3339();
+        self.index.set_valid_to(id, &now)?;
+        let hash = note.get_str("hash").unwrap_or_default();
+        self.audit.append(crate::audit::AuditAppend {
+            ts: &now,
+            op: "revoke",
+            id,
+            namespace: &namespace,
+            client_id: &principal.client_id,
+            trust_level: note.trust_level(),
+            content_hash: &hash,
+            rule_ids: &[],
+        })?;
+        Ok(())
+    }
+
+    fn get_as_for_promote(&self, principal: &Principal, id: &str) -> Result<Note> {
+        let note = self.load_note_by_id(id).map_err(|_| Error::Unauthorized)?;
+        let namespace = note.namespace().unwrap_or_default();
+        if !principal.allows_namespace(&namespace) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(note)
     }
 
     pub fn reindex(&mut self) -> Result<usize> {
@@ -294,6 +506,102 @@ impl MemoryStore {
         Ok(verify_notes(&entries, &notes))
     }
 
+    fn verify_scoped(
+        &self,
+        principal: &Principal,
+        namespace: Option<&str>,
+    ) -> Result<VerifyReport> {
+        let entries = self.audit.read_all()?;
+        let journal = crate::audit::verify_journal(&entries);
+        let visible_entries = entries
+            .iter()
+            .filter(|entry| entry_visible(principal, namespace, &entry.namespace))
+            .count() as u64;
+
+        if !journal.ok {
+            let visible = journal
+                .failure
+                .as_ref()
+                .and_then(|failure| entries.iter().find(|entry| entry.seq == failure.seq))
+                .map(|entry| entry_visible(principal, namespace, &entry.namespace))
+                .unwrap_or(false);
+            if !visible {
+                return Ok(generic_verify_failure(visible_entries, &journal.head_hash));
+            }
+            return Ok(VerifyReport {
+                entries: visible_entries,
+                ..journal
+            });
+        }
+
+        let notes = self.load_all_notes()?;
+        for (id, note) in &notes {
+            let note_ns = note.namespace().unwrap_or_default();
+            let Some(entry) = entries.iter().rev().find(|e| e.id == *id) else {
+                continue;
+            };
+            let mismatch = match note.content_hash() {
+                Ok(actual) => {
+                    actual != entry.content_hash
+                        || note
+                            .get_str("hash")
+                            .map(|stored| stored != actual)
+                            .unwrap_or(false)
+                }
+                Err(_) => true,
+            };
+            if !mismatch {
+                continue;
+            }
+            if entry_visible(principal, namespace, &note_ns) {
+                return Ok(VerifyReport {
+                    ok: false,
+                    entries: visible_entries,
+                    head_hash: journal.head_hash,
+                    failure: Some(crate::audit::VerifyFailure {
+                        seq: entry.seq,
+                        reason: format!("note {id} content hash mismatch: file was modified"),
+                    }),
+                });
+            }
+            return Ok(generic_verify_failure(visible_entries, &journal.head_hash));
+        }
+
+        Ok(VerifyReport {
+            ok: true,
+            entries: visible_entries,
+            head_hash: journal.head_hash,
+            failure: None,
+        })
+    }
+
+    fn load_all_notes(&self) -> Result<Vec<(String, Note)>> {
+        let mut notes = Vec::new();
+        for entry in WalkDir::new(&self.config.vault_root)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(&self.config.vault_root)
+                .or_else(|_| {
+                    path.strip_prefix(fs::canonicalize(&self.config.vault_root).unwrap_or_default())
+                })
+                .map_err(|_| Error::PathEscape(path.to_path_buf()))?;
+            let note = read_note(&self.config.vault_root, relative)?;
+            if let Some(id) = note.id() {
+                notes.push((id, note));
+            }
+        }
+        Ok(notes)
+    }
+
     pub fn audit_path(&self) -> &Path {
         self.audit.path()
     }
@@ -326,6 +634,26 @@ impl MemoryStore {
             }
         }
         Err(Error::NotFound(id.to_string()))
+    }
+}
+
+fn principal_is_wildcard(principal: &Principal) -> bool {
+    principal.namespaces.iter().any(|ns| ns == "*")
+}
+
+fn entry_visible(principal: &Principal, requested: Option<&str>, namespace: &str) -> bool {
+    principal.allows_namespace(namespace) && requested.map(|ns| ns == namespace).unwrap_or(true)
+}
+
+fn generic_verify_failure(entries: u64, head_hash: &str) -> VerifyReport {
+    VerifyReport {
+        ok: false,
+        entries,
+        head_hash: head_hash.to_string(),
+        failure: Some(crate::audit::VerifyFailure {
+            seq: 0,
+            reason: "audit chain integrity failed".to_string(),
+        }),
     }
 }
 

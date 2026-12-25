@@ -21,6 +21,8 @@ pub struct AuditEntry {
     pub content_hash: String,
     pub prev_hash: String,
     pub entry_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +48,7 @@ pub struct AuditAppend<'a> {
     pub client_id: &'a str,
     pub trust_level: TrustLevel,
     pub content_hash: &'a str,
+    pub rule_ids: &'a [String],
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +110,7 @@ impl AuditLog {
             content_hash: draft.content_hash.to_string(),
             prev_hash: prev_hash.clone(),
             entry_hash: String::new(),
+            rule_ids: draft.rule_ids.to_vec(),
         };
         entry.entry_hash = hash_chain(&prev_hash, &canonical_record(&entry)?);
 
@@ -119,7 +123,7 @@ impl AuditLog {
 }
 
 pub fn canonical_record(entry: &AuditEntry) -> Result<Vec<u8>> {
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "seq": entry.seq,
         "ts": entry.ts,
         "op": entry.op,
@@ -130,6 +134,14 @@ pub fn canonical_record(entry: &AuditEntry) -> Result<Vec<u8>> {
         "content_hash": entry.content_hash,
         "prev_hash": entry.prev_hash,
     });
+    if !entry.rule_ids.is_empty() {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "rule_ids".to_string(),
+                serde_json::to_value(&entry.rule_ids)?,
+            );
+        }
+    }
     Ok(serde_json::to_vec(&value)?)
 }
 
