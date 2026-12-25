@@ -1,0 +1,102 @@
+# wardmem v0.5.0 live demo — loopback 127.0.0.1, synthetic notes only
+
+# (a) version and /health
+$ wardmem --version
+wardmem 0.5.0
+$ curl -sS http://127.0.0.1:8765/health
+{"ok":true,"status":"ok","version":"0.5.0"}
+
+# (b) idempotent write + Bhattacharyya / L1 deduplication
+$ mcp-call memory_write '{"namespace":"notes","title":"Release checklist",...}'
+{
+  "anomaly_score": null,
+  "belief_state": "ACTIVE",
+  "hash": "blake3:adabc927af6bf6f102c68568fb74d7d24f2cf552ca2dc7f129967927c831b9c1",
+  "id": "01MAQDZ6SA7K0GWCGK38MEW4M7",
+  "idempotent": false,
+  "trust_level": "verified",
+  "warnings": []
+}
+$ mcp-call memory_write  # identical title/body
+{
+  "anomaly_score": null,
+  "belief_state": "ACTIVE",
+  "hash": "blake3:adabc927af6bf6f102c68568fb74d7d24f2cf552ca2dc7f129967927c831b9c1",
+  "id": "01MAQDZ6SA7K0GWCGK38MEW4M7",
+  "idempotent": true,
+  "trust_level": "verified",
+  "warnings": []
+}
+$ wardmem consolidate --vault ./demo/vault --data-dir ./demo/data --namespace notes
+consolidated groups=1 summarized=1 audit_retained=true
+$ python3  # classical F and T for the two Standup notes
+F=0.925820 T=0.142857 FvdG=0.074180 <= T <= 0.377964
+
+# (c) quarantine-first + Helstrom-style anomaly routing
+$ mcp-call memory_write  # agent token, namespace protected
+{
+  "anomaly_score": 0.0,
+  "belief_state": "PROPOSED",
+  "hash": "blake3:4f4d6bbd13e5b74409cc2a5f00932333864513a6fb4bfb12a622c2c54e40eca3",
+  "id": "01MAQDZ6V7EF8J8TXQ20Y75HWW",
+  "idempotent": false,
+  "trust_level": "verified",
+  "warnings": []
+}
+$ mcp-call memory_pack  # PROPOSED notes stay out of the pack
+{
+  "budget_tokens": 64,
+  "facts": [],
+  "query": "promote",
+  "used_tokens": 0
+}
+$ mcp-call memory_propose  # untrusted web note
+{
+  "anomaly_score": 0.87,
+  "belief_state": "QUARANTINED",
+  "hash": "blake3:448edb16af4a3e8d897a59a4487459c9f3a34772b3f5a8dbedd570a0c4e8fcd0",
+  "id": "01MAQDZ6WHY86YCZ8QWMKVVCZM",
+  "idempotent": false,
+  "trust_level": "quarantined",
+  "warnings": [
+    "SG-INJ-001"
+  ]
+}
+
+# (d) per-namespace memory_verify + uniform unauthorized
+$ mcp-call memory_verify  # owner stdio, global vault root
+{
+  "entries": 12,
+  "head_hash": "blake3:8c3c6ae8fceee4d42c757076378ba53241a924e69aee7f65d8993d9bfaf57659",
+  "ok": true
+}
+$ mcp-call memory_verify '{"namespace":"alpha"}'  # agent token
+{
+  "conflicts": [],
+  "entries": 1,
+  "head_hash": "blake3:75990c0271ad04c19ac5b64ca12a6fdfc1902ea6ba245e67e618cf8c59134a80",
+  "ok": true
+}
+$ mcp-call memory_verify '{"namespace":"beta"}'  # foreign namespace
+{
+  "isError": true,
+  "raw": "unauthorized"
+}
+$ mcp-call memory_get '{"id":"01MISSINGNOTEID000000000000"}'
+{
+  "isError": true,
+  "raw": "unauthorized"
+}
+
+# (e) audit-leakage and backup --verify
+$ wardmem audit-leakage --vault ./demo/vault --data-dir ./demo/data --threshold 0.02
+{
+  "threshold": 0.02,
+  "size_tvd": 0.0,
+  "timing_tvd": 0.0,
+  "max_tvd": 0.0,
+  "passed": true,
+  "pairs": 2
+}
+$ wardmem backup --vault ./demo/vault --data-dir ./demo/data --out ./demo/wardmem.wmbak --verify
+backup files=22 hash=blake3:c307aa416d41e384aff8cd921549d858ed74d17a85e8adee35ea3da48d64493f verified=true

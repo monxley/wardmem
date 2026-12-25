@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::vector::{binary_quantize, similarity};
+use super::info::{bhattacharyya_fidelity, note_distribution, SparseDist};
 use crate::amcp::cell::seal_cell;
 use crate::amcp::constants::CELL_SIZE;
 use crate::amcp::messages::AmcpResponse;
@@ -34,7 +34,7 @@ pub fn pack_facts(
 ) -> PackResult {
     let budget = budget_tokens.max(1);
     let lambda = 0.7;
-    let mut remaining: Vec<(String, String, String, f64, [u8; 48])> = candidates
+    let mut remaining: Vec<(String, String, String, f64, SparseDist)> = candidates
         .iter()
         .map(|(id, title, body, rel)| {
             (
@@ -42,7 +42,7 @@ pub fn pack_facts(
                 title.clone(),
                 body.clone(),
                 *rel,
-                binary_quantize(&format!("{title} {body}")),
+                note_distribution(title, body, &[], None),
             )
         })
         .collect();
@@ -53,7 +53,7 @@ pub fn pack_facts(
     });
 
     let mut selected: Vec<PackedFact> = Vec::new();
-    let mut selected_vecs: Vec<[u8; 48]> = Vec::new();
+    let mut selected_vecs: Vec<SparseDist> = Vec::new();
     let mut used = 0usize;
 
     while !remaining.is_empty() {
@@ -67,7 +67,7 @@ pub fn pack_facts(
             }
             let redundancy = selected_vecs
                 .iter()
-                .map(|prev| similarity(prev, &item.4))
+                .map(|prev| bhattacharyya_fidelity(prev, &item.4))
                 .fold(0.0, f64::max);
             let mmr = lambda * item.3 - (1.0 - lambda) * redundancy;
             if mmr > best_score {

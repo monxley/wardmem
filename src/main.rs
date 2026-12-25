@@ -16,11 +16,12 @@ use wardmem::TrustLevel;
 #[derive(Parser)]
 #[command(
     name = "wardmem",
+    version,
     about = "Security-first local-first shared memory for AI agents"
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -223,6 +224,24 @@ enum Command {
         #[arg(long)]
         health: bool,
     },
+    Backup {
+        #[arg(long)]
+        vault: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        verify: bool,
+    },
+    AuditLeakage {
+        #[arg(long)]
+        vault: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long, default_value_t = 0.02)]
+        threshold: f64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -255,7 +274,12 @@ fn main() -> ExitCode {
 
 fn run() -> wardmem::Result<ExitCode> {
     let cli = Cli::parse();
-    match cli.command {
+    let Some(command) = cli.command else {
+        return Err(wardmem::Error::Message(
+            "missing command; try wardmem --help or wardmem --version".to_string(),
+        ));
+    };
+    match command {
         Command::Serve {
             vault,
             data_dir,
@@ -595,6 +619,41 @@ fn run() -> wardmem::Result<ExitCode> {
                 Ok(ExitCode::from(2))
             } else {
                 Ok(ExitCode::SUCCESS)
+            }
+        }
+        Command::Backup {
+            vault,
+            data_dir,
+            out,
+            verify,
+        } => {
+            let report = wardmem::ops::create_backup(&vault, &data_dir, &out)?;
+            if verify {
+                let checked = wardmem::ops::verify_backup(&out)?;
+                println!(
+                    "backup files={} hash={} verified={}",
+                    checked.files, checked.archive_hash, checked.verified
+                );
+            } else {
+                println!(
+                    "backup files={} hash={} verified={}",
+                    report.files, report.archive_hash, report.verified
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::AuditLeakage {
+            vault,
+            data_dir,
+            threshold,
+        } => {
+            let store = open_store(vault, data_dir)?;
+            let report = wardmem::ops::audit_leakage(&store, threshold)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if report.passed {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(2))
             }
         }
     }

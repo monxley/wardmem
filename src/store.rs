@@ -8,18 +8,22 @@ use walkdir::WalkDir;
 use crate::acl::{authorize_namespace, require, Capability, Principal, TokenStore};
 use crate::audit::{verify_notes, AuditEntry, AuditLog, VerifyReport};
 use crate::clock::{now_rfc3339, today_utc};
+use crate::engine::trust::{apply_verify, consolidation_gate, TrustVector};
 use crate::engine::{
     activation, belief_key, dag_hash, derived_closure, fact_visible_as_of, hybrid_fuse, pack_facts,
     parse_parent_hashes, record_now_unix, resolve_belief, unix_seconds, AuthorityWrite,
     BeliefDecision, HybridCandidate,
 };
 use crate::error::{Error, Result};
+use crate::guard::anomaly::{supersedes_anomalies, EntryFeatures, NamespaceBaseline};
 use crate::guard::{scan_text, GuardMode};
 use crate::hash::canonical_note_hash;
 use crate::index::{
     indexed_from_note, namespace_index_path, remove_db_files, Index, NamespaceIndexes, SearchHit,
     SearchQuery,
 };
+use crate::ops::config::PolicyConfig;
+use crate::ops::limits::{check_payload, CircuitBreaker, RateLimiter};
 use crate::path::{
     note_relative_path, resolve_in_vault, revision_filename, slugify, validate_namespace,
 };
@@ -129,6 +133,16 @@ pub struct WriteResult {
     pub trust_level: TrustLevel,
     pub revision: u32,
     pub warnings: Vec<String>,
+    pub anomaly_score: Option<f64>,
+    pub idempotent: bool,
+    pub belief_state: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IntegritySnapshot {
+    pub index_vault_drift: std::collections::BTreeMap<String, u64>,
+    pub orphan_revisions: std::collections::BTreeMap<String, u64>,
+    pub churn_ratio_1h: std::collections::BTreeMap<String, f64>,
 }
 
 pub struct MemoryStore {
@@ -138,6 +152,10 @@ pub struct MemoryStore {
     ns_indexes: NamespaceIndexes,
     tokens: TokenStore,
     guard_mode: GuardMode,
+    policy: PolicyConfig,
+    limiter: RateLimiter,
+    breaker: CircuitBreaker,
+    baselines: HashMap<String, NamespaceBaseline>,
 }
 
 impl MemoryStore {
@@ -148,6 +166,7 @@ impl MemoryStore {
         let index = Index::open(config.index_path())?;
         let ns_indexes = NamespaceIndexes::open(&config.data_dir)?;
         let tokens = TokenStore::open(config.data_dir.join("tokens.json"))?;
+        let policy = PolicyConfig::load(&config.data_dir)?;
         Ok(Self {
             config,
             audit,
@@ -155,7 +174,21 @@ impl MemoryStore {
             ns_indexes,
             tokens,
             guard_mode: GuardMode::Reject,
+            policy,
+            limiter: RateLimiter::default(),
+            breaker: CircuitBreaker::default(),
+            baselines: HashMap::new(),
         })
+    }
+
+    pub fn policy(&self) -> &PolicyConfig {
+        &self.policy
+    }
+
+    pub fn set_policy(&mut self, policy: PolicyConfig) -> Result<()> {
+        policy.save(&self.config.data_dir)?;
+        self.policy = policy;
+        Ok(())
     }
 
     pub fn set_guard_mode(&mut self, mode: GuardMode) {
@@ -229,6 +262,21 @@ impl MemoryStore {
             return Err(Error::Unauthorized);
         }
         req.client_id = principal.client_id.clone();
+        check_payload(&req.title, &req.body, self.policy.max_payload_bytes)?;
+        self.limiter
+            .check(&principal.client_id, self.policy.rate_limit_per_minute)?;
+        if self.breaker.is_open(&req.namespace) && !principal_is_owner(principal) {
+            crate::metrics::global().inc_acl_denied();
+            self.breaker
+                .record_reject(&req.namespace, self.policy.circuit_breaker_threshold);
+            return Err(Error::Unauthorized);
+        }
+
+        if req.supersedes.is_none() {
+            if let Some(existing) = self.find_idempotent(&req.namespace, &req.title, &req.body)? {
+                return Ok(existing);
+            }
+        }
 
         let mut report = scan_text(&format!("{}\n{}", req.title, req.body), self.guard_mode);
         if report.has_secrets() {
@@ -288,11 +336,49 @@ impl MemoryStore {
         }
 
         let injection = report.has_heuristics();
-        let trust = if let Some(forced) = req.force_trust {
+        let mut trust = if let Some(forced) = req.force_trust {
             forced
         } else {
             assign_trust(req.origin_kind, principal, req.write_verified, injection)
         };
+        let owner = principal_is_owner(principal);
+        let mut anomaly_score = None;
+        let score_anomaly = !owner && (!req.write_verified || req.origin_kind != OriginKind::Owner);
+        if score_anomaly {
+            let baseline = self
+                .baselines
+                .get(&req.namespace)
+                .cloned()
+                .unwrap_or_default();
+            let taint_flag = req
+                .taint
+                .unwrap_or_else(|| taint_for_origin(req.origin_kind));
+            let features = EntryFeatures::from_note(
+                &req.title,
+                &req.body,
+                &req.tags,
+                req.origin_kind,
+                req.entity.as_deref(),
+                taint_flag,
+                &baseline.entities,
+            );
+            let scored = crate::guard::anomaly::score_entry(
+                &features,
+                &baseline,
+                self.policy.anomaly_threshold,
+            );
+            anomaly_score = Some(scored.score);
+            if scored.flagged {
+                trust = TrustLevel::Quarantined;
+                crate::metrics::global().inc_anomaly_reject();
+                self.breaker
+                    .record_reject(&req.namespace, self.policy.circuit_breaker_threshold);
+            }
+            self.baselines
+                .entry(req.namespace.clone())
+                .or_default()
+                .observe(&features);
+        }
         let warnings = report.heuristic_rule_ids();
         let id = Ulid::generate().to_string();
         let now = now_rfc3339();
@@ -359,7 +445,6 @@ impl MemoryStore {
         parent_hashes = parse_parent_hashes(&parent_hashes);
         note.set_list("parent_hashes", &parent_hashes);
 
-        let owner = principal.has(Capability::WriteVerified) && principal.has(Capability::Promote);
         let authority = req.authority.unwrap_or_else(|| {
             Authority::from_write(trust, req.origin_kind, owner || req.write_verified)
         });
@@ -394,11 +479,41 @@ impl MemoryStore {
         note.set_str("phase", phase.as_str());
         note.set_bool("pinned", pinned);
 
+        let quarantine_first = self.policy.quarantine_first(&req.namespace)
+            && !owner
+            && !principal.has(Capability::Promote);
         let mut belief_state = if trust == TrustLevel::Quarantined {
             BeliefState::Quarantined
+        } else if quarantine_first {
+            BeliefState::Proposed
         } else {
             BeliefState::Active
         };
+        let mut trust_vector = TrustVector::from_trust_level(trust);
+        if taint {
+            trust_vector = crate::engine::taint::apply_untrusted_taint(
+                trust_vector,
+                req.origin_kind.as_str(),
+                true,
+            );
+        }
+        if trust == TrustLevel::Verified {
+            trust_vector = apply_verify(trust_vector, 1.0);
+        }
+        note.set_str(
+            "trust_vector",
+            format!(
+                "{:.6},{:.6},{:.6},{:.6}",
+                trust_vector.p[0], trust_vector.p[1], trust_vector.p[2], trust_vector.p[3]
+            ),
+        );
+        if let Some(score) = anomaly_score {
+            note.set_str("anomaly_score", format!("{score:.6}"));
+        }
+        note.set_str(
+            "content_fp",
+            content_fingerprint(&req.namespace, &req.title, &req.body),
+        );
         let mut conflict_peers = Vec::new();
         if let (Some(entity), Some(attribute)) = (&req.entity, &req.attribute) {
             let incoming = AuthorityWrite {
@@ -516,6 +631,9 @@ impl MemoryStore {
             trust_level: trust,
             revision,
             warnings,
+            anomaly_score,
+            idempotent: false,
+            belief_state: belief_state.as_str().to_string(),
         })
     }
 
@@ -699,7 +817,46 @@ impl MemoryStore {
     ) -> Result<VerifyReport> {
         require(principal, Capability::Read)?;
         authorize_namespace(principal, namespace)?;
-        self.verify_scoped(principal, namespace)
+        let mut report = self.verify_scoped(principal, namespace)?;
+        if !principal_is_owner(principal) {
+            report.head_hash = self.scoped_head_hash(principal, namespace)?;
+        }
+        let notes = self.load_all_notes()?;
+        let mut edges = Vec::new();
+        for (id, note) in &notes {
+            let ns = note.namespace().unwrap_or_default();
+            if !principal.allows_namespace(&ns) {
+                continue;
+            }
+            if let Some(prev) = note.get_str("supersedes") {
+                edges.push((id.clone(), prev));
+            }
+            if let Some(raw) = note.get_str("trust_vector") {
+                if parse_trust_vector(&raw).is_none() {
+                    report.ok = false;
+                    report.failure = Some(crate::audit::VerifyFailure {
+                        seq: 0,
+                        reason: format!("trust vector invariant failed for {id}"),
+                    });
+                }
+            }
+        }
+        let issues = supersedes_anomalies(&edges);
+        if let Some(reason) = issues.into_iter().next() {
+            report.ok = false;
+            report.failure = Some(crate::audit::VerifyFailure { seq: 0, reason });
+        }
+        Ok(report)
+    }
+
+    pub fn conflicts_as(
+        &self,
+        principal: &Principal,
+        namespace: Option<&str>,
+    ) -> Result<Vec<(String, String)>> {
+        let mut items = self.conflicts()?;
+        items.retain(|(key, _)| conflict_visible(principal, namespace, key, self));
+        Ok(items)
     }
 
     pub fn promote(
@@ -1231,10 +1388,42 @@ impl MemoryStore {
         )?;
         let mut candidates = Vec::new();
         for hit in hits {
+            if !principal.allows_namespace(&hit.namespace) {
+                crate::metrics::global().inc_acl_violation_blocked();
+                continue;
+            }
+            let indexed = self.index.get(&hit.id)?;
+            if indexed
+                .as_ref()
+                .map(|note| note.belief_state == BeliefState::Proposed.as_str())
+                .unwrap_or(false)
+            {
+                continue;
+            }
             let note = self.load_note_by_id(&hit.id)?;
             candidates.push((hit.id, hit.title, note.body, hit.score.max(0.01)));
         }
-        Ok(pack_facts(query, budget_tokens, &candidates))
+        let packed = pack_facts(query, budget_tokens, &candidates);
+        for fact in &packed.facts {
+            let indexed = self.index.get(&fact.id)?;
+            let allowed = indexed
+                .as_ref()
+                .map(|note| principal.allows_namespace(&note.namespace))
+                .unwrap_or(false);
+            if !allowed {
+                crate::metrics::global().inc_acl_violation_blocked();
+                return Err(Error::Unauthorized);
+            }
+            if let Some(note) = indexed {
+                for tag in note.tags.split_whitespace() {
+                    if tag.contains('/') && !principal.allows_namespace(tag) {
+                        crate::metrics::global().inc_acl_violation_blocked();
+                        return Err(Error::Unauthorized);
+                    }
+                }
+            }
+        }
+        Ok(packed)
     }
 
     pub fn conflicts(&self) -> Result<Vec<(String, String)>> {
@@ -1243,6 +1432,88 @@ impl MemoryStore {
 
     pub fn indexed_notes(&self) -> Result<Vec<crate::index::IndexedNote>> {
         self.index.all_notes()
+    }
+
+    pub fn integrity_snapshot(&self, principal: Option<&Principal>) -> Result<IntegritySnapshot> {
+        let notes = self.index.all_notes()?;
+        let mut index_vault_drift = std::collections::BTreeMap::new();
+        let mut live_by_ns: std::collections::BTreeMap<String, u64> =
+            std::collections::BTreeMap::new();
+        for note in &notes {
+            if principal
+                .map(|item| !item.allows_namespace(&note.namespace))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            *live_by_ns.entry(note.namespace.clone()).or_insert(0) += 1;
+            let path = self.config.vault_root.join(&note.path);
+            if !path.exists() {
+                *index_vault_drift.entry(note.namespace.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut orphan_revisions = std::collections::BTreeMap::new();
+        let indexed_paths: std::collections::HashSet<String> =
+            notes.iter().map(|note| note.path.clone()).collect();
+        for entry in WalkDir::new(&self.config.vault_root)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(&self.config.vault_root) else {
+                continue;
+            };
+            let rel = relative.to_string_lossy().to_string();
+            if indexed_paths.contains(&rel) {
+                continue;
+            }
+            let ns = relative
+                .iter()
+                .next()
+                .and_then(|part| part.to_str())
+                .unwrap_or("default")
+                .to_string();
+            if principal
+                .map(|item| !item.allows_namespace(&ns))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            *orphan_revisions.entry(ns).or_insert(0) += 1;
+        }
+        let now = record_now_unix();
+        let mut churn_ratio_1h = std::collections::BTreeMap::new();
+        let entries = self.audit.read_all()?;
+        let mut writes_1h: std::collections::BTreeMap<String, u64> =
+            std::collections::BTreeMap::new();
+        for entry in entries {
+            if principal
+                .map(|item| !item.allows_namespace(&entry.namespace))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let ts = unix_seconds(&entry.ts);
+            if now - ts <= 3600.0 {
+                *writes_1h.entry(entry.namespace.clone()).or_insert(0) += 1;
+            }
+        }
+        for (ns, live) in live_by_ns {
+            let writes = writes_1h.get(&ns).copied().unwrap_or(0) as f64;
+            let denom = (live as f64).max(1.0);
+            churn_ratio_1h.insert(ns, writes / denom);
+        }
+        Ok(IntegritySnapshot {
+            index_vault_drift,
+            orphan_revisions,
+            churn_ratio_1h,
+        })
     }
 
     pub fn note_markdown(&self, id: &str) -> Result<String> {
@@ -1332,6 +1603,17 @@ impl MemoryStore {
                 pinned: note.pinned,
             });
         }
+        let before_trust = self.namespace_trust_vectors(namespace)?;
+        let pinned_before = self.pinned_hashes(namespace)?;
+        let belief_before: Vec<(String, String)> = notes
+            .iter()
+            .filter(|note| {
+                namespace
+                    .map(|wanted| note.namespace == wanted)
+                    .unwrap_or(true)
+            })
+            .map(|note| (note.id.clone(), note.belief_state.clone()))
+            .collect();
         let groups = crate::engine::consolidate::low_activation_groups(&facts, 0.5);
         let mut semantic_ids = Vec::new();
         for group in &groups {
@@ -1363,6 +1645,26 @@ impl MemoryStore {
                 self.index
                     .set_belief_state(id, BeliefState::Consolidated.as_str())?;
             }
+        }
+        let after_trust = self.namespace_trust_vectors(namespace)?;
+        let pinned_after = self.pinned_hashes(namespace)?;
+        let pinned_altered = pinned_before != pinned_after;
+        let (gate_ok, _) = consolidation_gate(
+            &before_trust,
+            &after_trust,
+            pinned_altered,
+            self.policy.consolidation_fidelity_min,
+        );
+        if !gate_ok {
+            for (id, state) in &belief_before {
+                self.index.set_belief_state(id, state)?;
+            }
+            for id in &semantic_ids {
+                self.index
+                    .set_belief_state(id, BeliefState::Retracted.as_str())?;
+                self.index.set_trust_level(id, TrustLevel::Quarantined)?;
+            }
+            semantic_ids.clear();
         }
         let report = crate::engine::consolidate_namespace(
             namespace.unwrap_or("*"),
@@ -1427,6 +1729,153 @@ impl MemoryStore {
         }
         Err(Error::NotFound(id.to_string()))
     }
+
+    fn find_idempotent(
+        &self,
+        namespace: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<Option<WriteResult>> {
+        let fingerprint = content_fingerprint(namespace, title, body);
+        for note in self.index.all_notes()? {
+            if note.namespace != namespace {
+                continue;
+            }
+            if note.valid_to.is_some() {
+                continue;
+            }
+            let loaded = self.load_note_by_id(&note.id)?;
+            let stored = loaded.get_str("content_fp").unwrap_or_else(|| {
+                content_fingerprint(
+                    namespace,
+                    &note.title,
+                    &strip_generated_heading(&note.title, &note.body),
+                )
+            });
+            if stored == fingerprint {
+                return Ok(Some(WriteResult {
+                    id: note.id,
+                    path: PathBuf::from(note.path),
+                    hash: note.hash,
+                    trust_level: note.trust_level,
+                    revision: note.revision,
+                    warnings: Vec::new(),
+                    anomaly_score: loaded
+                        .get_str("anomaly_score")
+                        .and_then(|value| value.parse().ok()),
+                    idempotent: true,
+                    belief_state: note.belief_state,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn namespace_trust_vectors(&self, namespace: Option<&str>) -> Result<Vec<TrustVector>> {
+        let mut out = Vec::new();
+        for note in self.index.all_notes()? {
+            if namespace
+                .map(|wanted| note.namespace == wanted)
+                .unwrap_or(true)
+            {
+                out.push(TrustVector::from_trust_level(note.trust_level));
+            }
+        }
+        Ok(out)
+    }
+
+    fn pinned_hashes(&self, namespace: Option<&str>) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for note in self.index.all_notes()? {
+            if note.pinned
+                && namespace
+                    .map(|wanted| note.namespace == wanted)
+                    .unwrap_or(true)
+            {
+                out.push((note.id, note.hash));
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    fn scoped_head_hash(&self, principal: &Principal, namespace: Option<&str>) -> Result<String> {
+        let entries = self.audit.read_all()?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"wardmem-scoped-head");
+        for entry in entries {
+            if principal.allows_namespace(&entry.namespace)
+                && namespace
+                    .map(|wanted| entry.namespace == wanted)
+                    .unwrap_or(true)
+            {
+                hasher.update(entry.entry_hash.as_bytes());
+            }
+        }
+        Ok(format!("blake3:{}", hasher.finalize().to_hex()))
+    }
+}
+
+fn principal_is_owner(principal: &Principal) -> bool {
+    principal_is_wildcard(principal) && principal.has(Capability::Promote)
+}
+
+fn strip_generated_heading(title: &str, body: &str) -> String {
+    let prefix = format!("# {title}\n\n");
+    body.strip_prefix(&prefix).unwrap_or(body).to_string()
+}
+
+fn content_fingerprint(namespace: &str, title: &str, body: &str) -> String {
+    let normalized = format!(
+        "{}\n{}\n{}",
+        namespace.trim(),
+        title.split_whitespace().collect::<Vec<_>>().join(" "),
+        body.split_whitespace().collect::<Vec<_>>().join(" ")
+    );
+    crate::hash::blake3_hex(normalized.as_bytes())
+}
+
+fn parse_trust_vector(raw: &str) -> Option<TrustVector> {
+    let parts: Vec<f64> = raw
+        .split(',')
+        .filter_map(|item| item.trim().parse().ok())
+        .collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let vector = TrustVector::new(parts[0], parts[1], parts[2], parts[3]);
+    if vector.is_simplex() {
+        Some(vector)
+    } else {
+        None
+    }
+}
+
+fn conflict_visible(
+    principal: &Principal,
+    namespace: Option<&str>,
+    key: &str,
+    store: &MemoryStore,
+) -> bool {
+    if let Some((ns, _, _)) = key.split_once('\u{1f}').and_then(|(ns, rest)| {
+        rest.split_once('\u{1f}')
+            .map(|(entity, attr)| (ns, entity, attr))
+    }) {
+        return principal.allows_namespace(ns)
+            && namespace.map(|wanted| wanted == ns).unwrap_or(true);
+    }
+    store
+        .index
+        .get(key)
+        .ok()
+        .flatten()
+        .map(|note| {
+            principal.allows_namespace(&note.namespace)
+                && namespace
+                    .map(|wanted| wanted == note.namespace)
+                    .unwrap_or(true)
+        })
+        .unwrap_or(principal_is_owner(principal))
 }
 
 fn snippet_from_note(body: &str, query: &str) -> String {

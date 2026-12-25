@@ -159,6 +159,19 @@ pub fn default_vector_threshold() -> u32 {
     (VECTOR_BITS as u32) / 3
 }
 
+/// Near-duplicate retrieval filter using Bhattacharyya fidelity.
+pub fn near_duplicate(
+    left_title: &str,
+    left_body: &str,
+    right_title: &str,
+    right_body: &str,
+) -> bool {
+    let left = crate::engine::info::note_distribution(left_title, left_body, &[], None);
+    let right = crate::engine::info::note_distribution(right_title, right_body, &[], None);
+    crate::engine::info::bhattacharyya_fidelity(&left, &right) >= 0.92
+        && crate::engine::info::trace_distance(&left, &right) <= 0.18
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

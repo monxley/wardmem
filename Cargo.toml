@@ -1,6 +1,6 @@
 [package]
 name = "wardmem"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -36,6 +36,10 @@ walkdir = "3.1.1"
 x25519-dalek = { version = "2.0", default-features = false, features = ["static_secrets", "zeroize"] }
 yaml_serde = "0.10.7"
 zeroize = { version = "1.8", features = ["derive"] }
+
+[features]
+default = []
+psd-drift = []
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }

@@ -377,7 +377,9 @@ impl WardmemServer {
         let store = self.store.lock().await;
         match store.verify_as(&principal, args.namespace.as_deref()) {
             Ok(report) => {
-                let conflicts = store.conflicts().unwrap_or_default();
+                let conflicts = store
+                    .conflicts_as(&principal, args.namespace.as_deref())
+                    .unwrap_or_default();
                 ok_json(json!({
                     "ok": report.ok && conflicts.is_empty(),
                     "entries": report.entries,
@@ -506,6 +508,9 @@ impl WardmemServer {
                 "trust_level": written.trust_level.as_str(),
                 "hash": written.hash,
                 "warnings": written.warnings,
+                "anomaly_score": written.anomaly_score,
+                "idempotent": written.idempotent,
+                "belief_state": written.belief_state,
             })),
             Err(err) => tool_store_error(err),
         }
@@ -622,20 +627,20 @@ pub async fn serve_http(
             "/metrics",
             axum::routing::get({
                 let metrics_store = metrics_store.clone();
-                move || {
+                move |headers: HeaderMap| {
                     let metrics_store = metrics_store.clone();
                     async move {
                         let store = metrics_store.lock().await;
-                        crate::metrics::render(Some(&store))
+                        let principal = bearer_from_headers(&headers)
+                            .and_then(|token| store.authenticate(&token).ok());
+                        crate::metrics::render_scoped(Some(&store), principal.as_ref())
                     }
                 }
             }),
         )
         .route(
             "/health",
-            axum::routing::get(|| async {
-                "{\"ok\":true,\"status\":\"ok\",\"version\":\"0.4.0\"}"
-            }),
+            axum::routing::get(|| async { crate::version::health_json() }),
         )
         .layer(middleware::from_fn_with_state(state, guard_http));
     let listener = tokio::net::TcpListener::bind(bind)
@@ -660,8 +665,11 @@ async fn guard_http(
         return response;
     }
     let path = request.uri().path();
-    if path == "/metrics" || path == "/health" {
+    if path == "/health" {
         return next.run(request).await;
+    }
+    if path == "/metrics" {
+        return metrics_guard(&state, request, next).await;
     }
     let token = bearer_from_headers(request.headers());
     let Some(token) = token else {
@@ -882,6 +890,39 @@ fn bearer_from_context(ctx: &RequestContext<RoleServer>) -> Option<String> {
     ctx.extensions
         .get::<axum::http::request::Parts>()
         .and_then(|parts| bearer_from_headers(&parts.headers))
+}
+
+async fn metrics_guard(state: &HttpGuardState, request: Request<Body>, next: Next) -> Response {
+    let token = bearer_from_headers(request.headers());
+    let policy_hash = {
+        let store = state.store.lock().await;
+        store.policy().metrics_token_hash.clone()
+    };
+    if let Some(expected) = policy_hash {
+        let Some(token) = token.as_deref() else {
+            return unauthorized_response();
+        };
+        let hashed = crate::acl::hash_token(token);
+        let metrics_ok = crate::acl::constant_time_eq(hashed.as_bytes(), expected.as_bytes());
+        let agent_ok = {
+            let store = state.store.lock().await;
+            store.authenticate(token).is_ok()
+        };
+        if !metrics_ok && !agent_ok {
+            return unauthorized_response();
+        }
+        return next.run(request).await;
+    }
+    if let Some(token) = token {
+        let auth = {
+            let store = state.store.lock().await;
+            store.authenticate(&token)
+        };
+        if auth.is_err() {
+            return unauthorized_response();
+        }
+    }
+    next.run(request).await
 }
 
 fn unauthorized_response() -> Response {

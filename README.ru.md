@@ -10,7 +10,7 @@ Markdown-заметки остаются источником истины. SQLi
 
 ## Статус
 
-**v0.4.0** добавляет сквозное шифрование delta-sync, гибридный постквантовый транспорт, анонимные реле и операции флота поверх v0.3. Совместимость с v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1 (ячейки 4096 байт, VOPRF, Noise_NK) и v0.3 Memory Engine сохранена.
+**v0.5.0** добавляет классические информационные метрики, стохастический канал доверия, маршрутизацию аномалий в стиле Хелстрома, изоляцию побочных каналов и операции quarantine-first поверх v0.4. Совместимость с v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1 (ячейки 4096 байт, VOPRF, Noise_NK), v0.3 Memory Engine и v0.4 sync/ops сохранена.
 
 - Markdown-заметки с YAML frontmatter и пересобираемым индексом SQLite FTS5
 - Проверки записи на секреты/PII, prompt-injection и Unicode
@@ -21,6 +21,7 @@ Markdown-заметки остаются источником истины. SQLi
 - **v0.2 AMCP/1:** анонимный несвязываемый MCP. См. [`docs/AMCP-1.md`](docs/AMCP-1.md)
 - **v0.3 Memory Engine:** би-темпоральный Merkle-DAG BLAKE3, MV-CRDT/AGM, taint/`retract`, гибридный поиск из трёх слоёв + `memory_pack`, ACT-R/`PINNED`/MDL. См. [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md)
 - **v0.4:** E2EE `wardmem sync`, `epoch_lag = 1`, PQNoise (`X25519 + ML-KEM-768`), список OHTTP-реле, Tor `.onion` v3, пуассоновский cover-трафик, `migrate`, `fleet`, Prometheus `/metrics`
+- **v0.5:** верность Бхаттачария и L1 trace distance, каналы доверия из 4 состояний, откат consolidate, карантин аномалий с `anomaly_score`, scoped `memory_verify`, `wardmem audit-leakage`, `wardmem backup --verify`
 
 Метки времени используют [`jiff`](https://crates.io/crates/jiff). Прямые и необязательные зависимости от `chrono` удалены, поэтому [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543) больше не совпадает с этим lockfile. В advisory нет исправленного релиза `chrono`.
 
@@ -39,9 +40,11 @@ cargo test --locked
 cargo fmt --check
 cargo clippy --locked -- -D warnings
 cargo clippy --all-targets --locked -- -D warnings
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --locked --features psd-drift
 ```
 
-## Архитектура (v0.1–v0.4)
+## Архитектура (v0.1–v0.5)
 
 | Слой | Назначение |
 |---|---|
@@ -49,6 +52,7 @@ cargo clippy --all-targets --locked -- -D warnings
 | v0.2 AMCP/1 | Ячейки 4096 байт, VOPRF на Ristretto255, одноразовые токены, Noise_NK для spend, Noise_IK для mint |
 | v0.3 движок | Би-темпоральный DAG (`dag_hash` / `parent_hashes`), MV-CRDT, гибридный RRF, `memory_pack`, ACT-R, `consolidate` |
 | v0.4 sync/ops | E2EE delta-sync DAG, согласование PQNoise, транспорты OHTTP/Tor, пуассоновский мультиплексор, migrate/fleet/metrics |
+| v0.5 metrics/ops | Разреженные распределения терминов, верность Бхаттачария \(F\) и L1 trace distance \(T\), каналы доверия, карантин аномалий, ACL post-filter, backup/аудит утечек |
 
 Недоверенные реле видят только шифротекст. `/metrics` отдаёт счётчики и датчики, без тел заметок, токенов и ключей.
 
@@ -77,6 +81,9 @@ wardmem sync --vault ./vault --data-dir ./data --namespace notes --listen 127.0.
 wardmem sync --vault ./vault --data-dir ./data --namespace notes --peer 127.0.0.1:8770
 wardmem fleet --vault ./vault --data-dir ./data
 wardmem fleet --vault ./vault --data-dir ./data --health --config ./fleet.json
+wardmem --version
+wardmem audit-leakage --vault ./vault --data-dir ./data --threshold 0.02
+wardmem backup --vault ./vault --data-dir ./data --out ./wardmem.wmbak --verify
 ```
 
 `token add` читает токен из `--token-env`, stdin либо генерирует его и печатает один раз. Токены в открытом виде никогда не хранятся.
@@ -121,6 +128,30 @@ wardmem serve --vault ./vault --data-dir ./data --transport http --bind 127.0.0.
 Передавайте напечатанный токен как `Authorization: Bearer <YOUR_TOKEN>`.
 
 ## Демонстрация вживую
+
+Реальный прогон release-бинарника (`cargo build --release --locked`, `/health` отвечает `version` `0.5.0`) на одноразовом локальном стенде: только loopback (`127.0.0.1`), синтетические заметки, свежесгенерированные демонстрационные токены заменены заполнителями. `mcp-call` — маленький stdio-клиент: отправляет один MCP `tools/call` и печатает JSON-результат.
+
+Что видно в прогоне v0.5.0:
+
+1. `wardmem --version` и `/health` оба сообщают `0.5.0`.
+2. Повторный идентичный `memory_write` идемпотентен (`idempotent: true`, тот же `id`) и не создаёт лишнюю ревизию. `consolidate` группирует близкие заметки Standup по верности Бхаттачария \(F\) и L1 trace distance \(T\) с проверкой границ Фукса–ван де Граафа.
+3. Namespace с quarantine-first сохраняет запись не-владельца как `PROPOSED` и не включает её в `memory_pack`. Недоверенный web-propose уходит в `quarantined` с `anomaly_score`.
+4. Owner `memory_verify` возвращает глобальный корень хранилища. Токен агента видит scoped head своего namespace. Чужой namespace и отсутствующий id оба отвечают единообразным `unauthorized`.
+5. `wardmem audit-leakage --threshold 0.02` печатает `passed: true`, а `wardmem backup --verify` пишет архив с проверкой BLAKE3.
+
+![Терминальный транскрипт живой демонстрации wardmem v0.5.0](docs/assets/wardmem-v050-live-demo.svg)
+
+Полный транскрипт для копирования: [`docs/assets/wardmem-v050-live-demo.txt`](docs/assets/wardmem-v050-live-demo.txt).
+
+```bash
+wardmem --version
+curl -sS http://127.0.0.1:8765/health
+wardmem consolidate --vault ./vault --data-dir ./data --namespace notes
+wardmem audit-leakage --vault ./vault --data-dir ./data --threshold 0.02
+wardmem backup --vault ./vault --data-dir ./data --out ./wardmem.wmbak --verify
+```
+
+Предыдущий транскрипт v0.4.0 сохранён для стенда sync/PQNoise.
 
 Реальный прогон release-бинарника (`cargo build --release --locked`, `/health` отвечает `version` `0.4.0`) на одноразовом локальном стенде: только loopback (`127.0.0.1`), синтетические заметки, свежесгенерированные демонстрационные ключи namespace. Отпечатки ключей заменены заполнителями. `mcp-call` — маленький stdio-клиент: отправляет один MCP `tools/call` и печатает JSON-результат.
 
@@ -590,6 +621,9 @@ wardmem serve --vault ./vault --data-dir ./data --transport amcp \
 | Корреляция IP клиента и реле | Список OHTTP-провайдеров и Tor `.onion` v3 через SOCKS5 |
 | Анализ простоя и нагрузки | Пуассоновский мультиплексор, по умолчанию 1 ячейка/с |
 | Сбор метрик | Только счётчики и датчики, без текста заметок |
+| Зондирование namespace по тексту ошибки | Единый `unauthorized` для закрытых и отсутствующих id |
+| Утечка pack между namespace | Post-filter assert и `wardmem_acl_violation_blocked_total` |
+| Отравленный propose | Оценка аномалии по trace distance отправляет заметку в карантин |
 
 Держите `wardmem` на loopback. Публикуйте OHTTP или скрытый сервис Tor перед `127.0.0.1:8765`. Не делайте bind AMCP или sync на публичный интерфейс.
 
@@ -601,12 +635,33 @@ wardmem serve --vault ./vault --data-dir ./data --transport amcp \
 
 Каждый факт несёт valid time и transaction time плюс причинные `parent_hashes`. `dag_hash` — дайджест BLAKE3 по содержимому, родителям и обоим часам. Поиск сливает FTS5/BM25, Personalized PageRank и необязательные 48-байтные скетчи через взвешенный RRF. См. [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md).
 
+## v0.5 — информационные метрики, каналы доверия, изоляция
+
+Все расстояния v0.5 классические. Термины, теги и сущности заметки образуют разреженное распределение с \(\sum p_i = 1\). Дедупликация и length-invariant MMR используют верность Бхаттачария \(F(p,q)=\sum_i\sqrt{p_i q_i}\) и L1 trace distance \(T(p,q)=\frac12\sum_i|p_i-q_i|\) с проверкой \(1-F\le T\le\sqrt{1-F^2}\).
+
+У каждой заметки есть вектор доверия `p = [verified, draft, stale, quarantined]`. Старение, недоверенный taint и независимая проверка — стохастические каналы 4×4, сохраняющие симплекс. `consolidate` откатывается, если верность распределения доверия namespace падает ниже `0.90` или меняется заметка `PINNED`.
+
+На `memory_propose` (и на `memory_write` не-владельца) baseline namespace считает trace distance и отношение правдоподобия. Оценка выше порога отправляет запись в `quarantine` с `anomaly_score`. `memory_verify` проверяет инварианты вектора доверия и циклы `supersedes`.
+
+Вывод `memory_verify` для агента ограничен `allowed_namespaces`. Закрытый namespace и отсутствующий id оба возвращают `unauthorized`. `/metrics` может требовать отдельный read-only bearer token и ограничивает датчики пространствами вызывающего. Опциональная Cargo feature `psd-drift` добавляет вещественный симметричный PSD-снимок 32×32; сборка по умолчанию не меняется.
+
+Политика хранится в `data/wardmem.json`:
+
+```json
+{
+  "quarantine_first_namespaces": ["protected"],
+  "consolidation_fidelity_min": 0.90,
+  "anomaly_threshold": 0.55,
+  "leakage_threshold": 0.02
+}
+```
+
 ## v0.4 — sync, PQNoise, реле, операции
 
 - `wardmem sync` сверяет головы DAG пространства имён и передаёт только недостающие узлы в шифротексте.
 - PQNoise согласуется как `ver = 2`, `suite_id = 2`. Клиенты AMCP/1 остаются на `ver = 1`, `suite_id = 1`.
 - Списки реле OHTTP и Tor SOCKS5 — это конфигурация, а не публичный bind.
-- `wardmem migrate` проходит путь v0.1 → v0.4 с `--dry-run` и проверкой резервной копии.
+- `wardmem migrate` проходит путь v0.1 → v0.5 с `--dry-run` и проверкой резервной копии.
 - `wardmem fleet` показывает эпоху, головы DAG и необязательную проверку здоровья пиров.
 
 ## Бенчмарки
@@ -623,10 +678,10 @@ cargo run --locked --example bench -- 10000
 ```text
 src/mcp.rs          rmcp server, stdio + loopback HTTP, /metrics
 src/main.rs         full CLI
-src/engine/         v0.3 Memory Engine
+src/engine/         v0.3 Memory Engine + v0.5 информационные метрики / каналы доверия
 src/amcp/           v0.2 AMCP/1 + v0.4 PQNoise / OHTTP / Tor / Poisson
 src/sync/           v0.4 E2EE DAG delta-sync
-src/ops/            migrate + fleet
+src/ops/            migrate + fleet + backup + аудит утечек
 src/metrics.rs      Prometheus counters
 src/import.rs       Obsidian import
 src/store.rs        authenticated vault operations
@@ -669,6 +724,12 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 | Пункт | Объём | Статус |
 |---|---|---|
 | Sync, PQNoise, OHTTP/Tor, ops | E2EE DAG delta-sync, `epoch_lag = 1`, гибридный PQ handshake, реле, migrate/fleet/`/metrics` | Смержен в [#14](https://github.com/monxley/wardmem/pull/14) |
+
+### v0.5 (это изменение)
+
+| Пункт | Объём | Статус |
+|---|---|---|
+| Информационные метрики, каналы доверия, изоляция, ops | Дедуп Bhattacharyya/L1, стохастическое доверие, карантин аномалий, scoped verify, backup/аудит утечек | На ревью |
 
 Подробности архитектуры: [`docs/RFC-v0.1.md`](docs/RFC-v0.1.md), [`docs/AMCP-1.md`](docs/AMCP-1.md), [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md).
 

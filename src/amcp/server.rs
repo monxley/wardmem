@@ -67,7 +67,7 @@ async fn handle_health() -> impl IntoResponse {
     (
         StatusCode::OK,
         [("content-type", "application/json")],
-        "{\"ok\":true,\"status\":\"ok\",\"version\":\"0.4.0\"}",
+        crate::version::health_json(),
     )
 }
 

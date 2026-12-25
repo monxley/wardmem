@@ -154,6 +154,7 @@ pub enum BeliefState {
     Retracted,
     Quarantined,
     Consolidated,
+    Proposed,
 }
 
 impl BeliefState {
@@ -164,6 +165,7 @@ impl BeliefState {
             Self::Retracted => "RETRACTED",
             Self::Quarantined => "QUARANTINED",
             Self::Consolidated => "CONSOLIDATED",
+            Self::Proposed => "PROPOSED",
         }
     }
 
@@ -173,6 +175,7 @@ impl BeliefState {
             "RETRACTED" | "retracted" => Self::Retracted,
             "QUARANTINED" | "quarantined" => Self::Quarantined,
             "CONSOLIDATED" | "consolidated" => Self::Consolidated,
+            "PROPOSED" | "proposed" => Self::Proposed,
             _ => Self::Active,
         }
     }

@@ -37,6 +37,9 @@ pub const KNOWN_KEYS: &[&str] = &[
     "derived_from",
     "phase",
     "pinned",
+    "trust_vector",
+    "anomaly_score",
+    "content_fp",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
