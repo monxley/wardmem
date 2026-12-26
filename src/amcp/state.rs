@@ -78,6 +78,9 @@ impl AmcpState {
                 minted INTEGER NOT NULL,
                 PRIMARY KEY (client_pk, epoch)
             );
+            CREATE TABLE IF NOT EXISTS spent_mint_macs (
+                mac BLOB PRIMARY KEY
+            );
             "#,
         )?;
         #[cfg(unix)]
@@ -210,6 +213,14 @@ impl AmcpState {
             params![namespace, if quarantined { 1 } else { 0 }],
         )?;
         Ok(())
+    }
+
+    pub fn remember_mint_mac(&self, mac: &[u8]) -> Result<bool> {
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO spent_mint_macs (mac) VALUES (?1)",
+            params![mac],
+        )?;
+        Ok(inserted == 1)
     }
 
     pub fn spend_nullifier(&self, epoch: u64, nullifier: &[u8; 32]) -> Result<bool> {

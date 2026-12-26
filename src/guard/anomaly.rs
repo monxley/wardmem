@@ -25,12 +25,11 @@ pub struct NamespaceBaseline {
 
 impl NamespaceBaseline {
     pub fn dist(&self) -> SparseDist {
-        let mut dist = SparseDist::new();
-        for (key, value) in &self.counts {
-            dist.add(key.clone(), *value);
-        }
-        dist.normalize();
-        dist
+        family_dist(&self.counts, None)
+    }
+
+    pub fn family_dist(&self, prefix: &str) -> SparseDist {
+        family_dist(&self.counts, Some(prefix))
     }
 
     pub fn observe(&mut self, features: &EntryFeatures) {
@@ -98,13 +97,31 @@ impl EntryFeatures {
     }
 
     pub fn dist(&self) -> SparseDist {
-        let mut dist = SparseDist::new();
+        let mut counts = HashMap::new();
         for (key, value) in self.as_counts() {
-            dist.add(key, value);
+            counts.insert(key, value);
         }
-        dist.normalize();
-        dist
+        family_dist(&counts, None)
     }
+
+    pub fn family_dist(&self, prefix: &str) -> SparseDist {
+        let mut counts = HashMap::new();
+        for (key, value) in self.as_counts() {
+            counts.insert(key, value);
+        }
+        family_dist(&counts, Some(prefix))
+    }
+}
+
+fn family_dist(counts: &HashMap<String, f64>, prefix: Option<&str>) -> SparseDist {
+    let mut dist = SparseDist::new();
+    for (key, value) in counts {
+        if prefix.map(|wanted| key.starts_with(wanted)).unwrap_or(true) {
+            dist.add(key.clone(), *value);
+        }
+    }
+    dist.normalize();
+    dist
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -120,7 +137,6 @@ pub fn score_entry(
     baseline: &NamespaceBaseline,
     threshold: f64,
 ) -> AnomalyScore {
-    let entry = features.dist();
     if baseline.samples < 2 {
         let prior = untrusted_prior(features);
         return AnomalyScore {
@@ -131,9 +147,16 @@ pub fn score_entry(
                 && (features.taint || features.origin_kind.forces_quarantine()),
         };
     }
-    let norm = baseline.dist();
-    let distance = trace_distance(&entry, &norm);
-    let likelihood = likelihood_ratio(&entry, &norm);
+    let families = ["len:", "ent:", "ori:", "newent:", "taint:"];
+    let mut distance = 0.0;
+    let mut likelihood = 1.0;
+    for family in families {
+        let left = features.family_dist(family);
+        let right = baseline.family_dist(family);
+        distance += trace_distance(&left, &right);
+        likelihood *= likelihood_ratio(&left, &right);
+    }
+    distance /= families.len() as f64;
     let score =
         (0.65 * distance + 0.35 * (likelihood.ln().max(0.0) / 4.0).min(1.0)).clamp(0.0, 1.0);
     AnomalyScore {

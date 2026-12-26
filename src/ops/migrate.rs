@@ -17,6 +17,7 @@ pub enum StoreVersion {
     V03,
     V04,
     V05,
+    V06,
 }
 
 impl StoreVersion {
@@ -28,6 +29,7 @@ impl StoreVersion {
             Self::V03 => "0.3",
             Self::V04 => "0.4",
             Self::V05 => "0.5",
+            Self::V06 => "0.6",
         }
     }
 }
@@ -45,6 +47,9 @@ pub struct MigrateReport {
 pub fn detect_version(data_dir: &Path) -> StoreVersion {
     if data_dir.join("schema_version").exists() {
         if let Ok(text) = fs::read_to_string(data_dir.join("schema_version")) {
+            if text.trim().starts_with("0.6") {
+                return StoreVersion::V06;
+            }
             if text.trim().starts_with("0.5") {
                 return StoreVersion::V05;
             }
@@ -114,7 +119,12 @@ pub fn migrate_store(
         StoreVersion::V04 => {
             actions.push("write v0.5 schema_version and policy defaults".to_string());
         }
-        StoreVersion::V05 => actions.push("store already at v0.5; verify indexes".to_string()),
+        StoreVersion::V05 => {
+            actions.push(
+                "write v0.6 schema_version, tombstone ledger, and persisted baselines".to_string(),
+            );
+        }
+        StoreVersion::V06 => actions.push("store already at v0.6; verify indexes".to_string()),
     }
 
     let backup_ok = match backup_dir {
@@ -131,6 +141,7 @@ pub fn migrate_store(
         && from != StoreVersion::Empty
         && from != StoreVersion::V04
         && from != StoreVersion::V05
+        && from != StoreVersion::V06
     {
         return Err(Error::Message(
             "refusing to migrate without --backup-dir (use --dry-run to preview)".to_string(),
@@ -163,7 +174,7 @@ pub fn migrate_store(
 
     Ok(MigrateReport {
         from: from.as_str().to_string(),
-        to: "0.5".to_string(),
+        to: "0.6".to_string(),
         dry_run,
         backup_ok,
         notes,

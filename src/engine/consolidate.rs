@@ -38,6 +38,10 @@ pub struct DriftReport {
     pub baseline_writes: usize,
 }
 
+/// Single-presentation ACT-R activation is `B <= 0`. Consolidation therefore
+/// uses a threshold at or below zero so fresh notes are not grouped.
+pub const CONSOLIDATION_ACTIVATION_MAX: f64 = 0.0;
+
 pub fn low_activation_groups(facts: &[ConsolidateFact], threshold: f64) -> Vec<Vec<String>> {
     let mut episodic: Vec<&ConsolidateFact> = facts
         .iter()
@@ -46,35 +50,51 @@ pub fn low_activation_groups(facts: &[ConsolidateFact], threshold: f64) -> Vec<V
         })
         .collect();
     episodic.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut used = vec![false; episodic.len()];
-    let mut groups = Vec::new();
-    for i in 0..episodic.len() {
-        if used[i] {
-            continue;
+    let n = episodic.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
         }
-        let mut group = vec![episodic[i].id.clone()];
-        used[i] = true;
-        let left = note_distribution(&episodic[i].title, &episodic[i].body, &[], None);
-        for j in (i + 1)..episodic.len() {
-            if used[j] {
-                continue;
-            }
-            let right = note_distribution(&episodic[j].title, &episodic[j].body, &[], None);
-            let fidelity = bhattacharyya_fidelity(&left, &right);
-            let distance = trace_distance(&left, &right);
+        i
+    }
+    let dists: Vec<_> = episodic
+        .iter()
+        .map(|fact| note_distribution(&fact.title, &fact.body, &[], None))
+        .collect();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let fidelity = bhattacharyya_fidelity(&dists[i], &dists[j]);
+            let distance = trace_distance(&dists[i], &dists[j]);
             if fidelity >= DEDUP_FIDELITY_MIN && distance <= DEDUP_TRACE_MAX {
-                used[j] = true;
-                group.push(episodic[j].id.clone());
+                let a = find(&mut parent, i);
+                let b = find(&mut parent, j);
+                if a != b {
+                    parent[b] = a;
+                }
             }
-        }
-        if group.len() >= 2 {
-            groups.push(group);
         }
     }
+    let mut buckets: HashMap<usize, Vec<String>> = HashMap::new();
+    for (i, fact) in episodic.iter().enumerate() {
+        let root = find(&mut parent, i);
+        buckets.entry(root).or_default().push(fact.id.clone());
+    }
+    let mut groups: Vec<Vec<String>> = buckets
+        .into_values()
+        .filter(|group| group.len() >= 2)
+        .collect();
+    for group in &mut groups {
+        group.sort();
+    }
+    groups.sort();
     groups
 }
 
-pub fn mdl_summary(facts: &[&ConsolidateFact]) -> (String, String) {
+/// Extractive summary of grouped facts. Each line keeps a bounded snippet of
+/// the source body; this is not a learned MDL compressor.
+pub fn extractive_snippet_summary(facts: &[&ConsolidateFact]) -> (String, String) {
     let title = facts
         .first()
         .map(|fact| format!("Consolidated: {}", fact.title))
@@ -85,6 +105,10 @@ pub fn mdl_summary(facts: &[&ConsolidateFact]) -> (String, String) {
         lines.push(format!("- {} ({})", snippet.replace('\n', " "), fact.id));
     }
     (title, lines.join("\n"))
+}
+
+pub fn mdl_summary(facts: &[&ConsolidateFact]) -> (String, String) {
+    extractive_snippet_summary(facts)
 }
 
 pub fn score_activation(access_unix: &[f64], now: f64, phase: MemoryPhase) -> f64 {

@@ -26,6 +26,7 @@ pub use pack::{
 };
 pub use retrieve::{hybrid_fuse, HybridCandidate, RRF_K};
 pub use taint::{derived_closure, RetractReport};
-pub use temporal::{dag_hash, fact_visible_as_of, parse_parent_hashes};
+pub use temporal::merkle_root;
+pub use temporal::{dag_hash, dag_hash_matches, fact_visible_as_of, parse_parent_hashes};
 pub use trust::{consolidation_gate, TrustVector};
 pub use vector::{binary_quantize, hamming_distance, VECTOR_BITS, VECTOR_BYTES};

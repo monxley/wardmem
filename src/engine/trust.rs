@@ -159,7 +159,14 @@ pub fn verify_channel(gamma: f64) -> Channel {
     }
 }
 
+fn is_quarantine_absorbed(input: TrustVector) -> bool {
+    input.p[QUARANTINED] >= 1.0 - 1e-9
+}
+
 pub fn apply_aging(input: TrustVector, lambda: f64) -> TrustVector {
+    if is_quarantine_absorbed(input) {
+        return input;
+    }
     aging_channel(lambda).apply(input)
 }
 
@@ -168,7 +175,16 @@ pub fn apply_taint(input: TrustVector, eta: f64) -> TrustVector {
 }
 
 pub fn apply_verify(input: TrustVector, gamma: f64) -> TrustVector {
+    if is_quarantine_absorbed(input) {
+        return input;
+    }
     verify_channel(gamma).apply(input)
+}
+
+/// Owner promote is the only operator that may leave the quarantined absorbing state.
+pub fn apply_owner_release(input: TrustVector) -> TrustVector {
+    let _ = input;
+    TrustVector::from_trust_level(crate::types::TrustLevel::Verified)
 }
 
 /// Mean fidelity of paired namespace trust distributions.
@@ -243,6 +259,17 @@ mod tests {
         let start = TrustVector::from_trust_level(crate::types::TrustLevel::AgentDraft);
         let verified = apply_verify(start, 1.0);
         assert!((verified.p[VERIFIED] - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn quarantined_is_absorbing_until_owner_release() {
+        let start = TrustVector::from_trust_level(crate::types::TrustLevel::Quarantined);
+        let aged = apply_aging(start, 0.9);
+        let verified = apply_verify(start, 1.0);
+        assert!((aged.p[QUARANTINED] - 1.0).abs() < 1e-12);
+        assert!((verified.p[QUARANTINED] - 1.0).abs() < 1e-12);
+        let released = apply_owner_release(start);
+        assert!((released.p[VERIFIED] - 1.0).abs() < 1e-12);
     }
 
     #[test]
