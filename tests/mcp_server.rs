@@ -271,6 +271,47 @@ impl Drop for HttpServer {
     }
 }
 
+fn wait_for_http(port: u16) {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let url = format!("http://127.0.0.1:{port}/health");
+    for _ in 0..50 {
+        if client
+            .get(&url)
+            .send()
+            .map(|resp| resp.status().is_success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("http server on 127.0.0.1:{port} did not become ready");
+}
+
+fn spawn_http_on_port(vault: &std::path::Path, data: &std::path::Path, port: u16) -> Child {
+    let child = Command::new(bin())
+        .args([
+            "serve",
+            "--vault",
+            vault.to_str().unwrap(),
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--transport",
+            "http",
+            "--bind",
+            &format!("127.0.0.1:{port}"),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for_http(port);
+    child
+}
+
 fn http_post(
     url: &str,
     token: Option<&str>,
@@ -537,4 +578,90 @@ fn non_loopback_bind_is_rejected_by_cli() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("non-loopback"));
+}
+
+#[cfg(unix)]
+#[test]
+fn http_restart_rejects_stale_session_and_accepts_fresh_initialize() {
+    let tmp = TempDir::new().unwrap();
+    let vault = tmp.path().join("vault");
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    let mut store = MemoryStore::open(StoreConfig {
+        vault_root: vault.clone(),
+        data_dir: data.clone(),
+    })
+    .unwrap();
+    store
+        .tokens_mut()
+        .add_token(
+            "owner-token",
+            "owner",
+            vec!["*".to_string()],
+            vec![Capability::Read, Capability::Propose],
+            None,
+        )
+        .unwrap();
+    drop(store);
+
+    let port = free_port();
+    let mut child = spawn_http_on_port(&vault, &data, port);
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let init = json!({
+        "jsonrpc":"2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "restart-test", "version": "0"}
+        }
+    });
+    let first = http_post(&url, Some("owner-token"), None, None, init.clone());
+    assert!(first.status().is_success(), "{}", first.status());
+    let stale_session = first
+        .headers()
+        .get("mcp-session-id")
+        .expect("session id")
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    let pid = child.id().to_string();
+    let term = Command::new("kill")
+        .args(["-s", "TERM", &pid])
+        .status()
+        .unwrap();
+    assert!(term.success());
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "graceful shutdown should exit 0, got {status}"
+    );
+
+    let mut restarted = spawn_http_on_port(&vault, &data, port);
+    let stale = {
+        let client = reqwest::blocking::Client::new();
+        client
+            .post(&url)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("authorization", "Bearer owner-token")
+            .header("mcp-session-id", &stale_session)
+            .json(&json!({"jsonrpc":"2.0","id": 2, "method": "tools/list", "params": {}}))
+            .send()
+            .unwrap()
+    };
+    assert_eq!(stale.status(), 404);
+
+    let fresh = http_post(&url, Some("owner-token"), None, None, init);
+    assert!(fresh.status().is_success(), "{}", fresh.status());
+    assert!(fresh.headers().get("mcp-session-id").is_some());
+
+    let _ = Command::new("kill")
+        .args(["-s", "TERM", &restarted.id().to_string()])
+        .status();
+    let _ = restarted.wait();
 }

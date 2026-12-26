@@ -605,6 +605,7 @@ pub async fn serve_http(
     ];
     allowed_hosts.extend(allowlist.hosts.iter().cloned());
     let config = StreamableHttpServerConfig::default().with_allowed_hosts(allowed_hosts);
+    let shutdown_token = config.cancellation_token.clone();
     let service = StreamableHttpService::new(
         move || {
             Ok(WardmemServer::http(
@@ -647,9 +648,39 @@ pub async fn serve_http(
         .await
         .map_err(|err| Error::Message(err.to_string()))?;
     axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            wait_for_shutdown_signal().await;
+            shutdown_token.cancel();
+        })
         .await
         .map_err(|err| Error::Message(err.to_string()))?;
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 async fn guard_http(

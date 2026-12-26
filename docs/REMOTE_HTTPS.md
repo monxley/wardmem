@@ -38,7 +38,7 @@ See [`examples/Caddyfile`](../examples/Caddyfile). Caddy terminates TLS on port 
 
 ## systemd
 
-See [`examples/wardmem.service`](../examples/wardmem.service). Run as an unprivileged user. Store tokens in `tokens.json` (mode `0600`) under the data directory.
+See [`examples/wardmem.service`](../examples/wardmem.service). Run as an unprivileged user. Store tokens in `tokens.json` (mode `0600`) under the data directory. `SIGTERM` and `SIGINT` drain in-flight HTTP requests and close MCP sessions so a restart does not leave clients with a silently dropped TCP connection. After restart, a stale `Mcp-Session-Id` receives `404` and the client must `initialize` again.
 
 ## Token rotation and revocation
 
