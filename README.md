@@ -10,7 +10,7 @@ Markdown notes stay the source of truth. SQLite FTS5 is a rebuildable index. Eve
 
 ## Status
 
-**v0.5.1** is a security, correctness, and reliability hotfix on top of v0.5.0. v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1 (`4096`-byte cells, VOPRF, Noise_NK), v0.3 Memory Engine, v0.4 sync/ops, and v0.5 metrics stay backward compatible.
+**v0.5.2** is a bugfix release for loopback HTTP MCP shutdown and the optional SSH-tunnel stdio bridge. v0.5.1 remains the previous security hotfix on top of v0.5.0. v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1 (`4096`-byte cells, VOPRF, Noise_NK), v0.3 Memory Engine, v0.4 sync/ops, and v0.5 metrics stay backward compatible.
 
 - Markdown notes with YAML frontmatter and a rebuildable SQLite FTS5 index
 - Secret/PII, prompt-injection, and Unicode write guards
@@ -23,6 +23,7 @@ Markdown notes stay the source of truth. SQLite FTS5 is a rebuildable index. Eve
 - **v0.4:** E2EE `wardmem sync`, `epoch_lag = 1`, PQNoise (`X25519 + ML-KEM-768`), multi-provider OHTTP, Tor `.onion` v3, Poisson cover traffic, `migrate`, `fleet`, Prometheus `/metrics`
 - **v0.5:** Bhattacharyya fidelity and L1 trace distance, 4-state trust channels, consolidation rollback gate, anomaly quarantine with `anomaly_score`, scoped `memory_verify`, `wardmem audit-leakage`, `wardmem backup --verify`
 - **v0.5.1:** hash-verified namespace-confined sync, local trust downgrade for remote notes, PQNoise-bound sync sessions with sequenced AEAD frames, UTF-8-safe snippets, independent 384-bit sketches, and mixed-state PSD entropy
+- **v0.5.2:** graceful HTTP MCP shutdown on `SIGTERM`/`SIGINT`, stale session `404` after restart, and a self-healing SSH-tunnel stdio bridge in `contrib/wardmem_bridge.py`
 
 Timestamps use [`jiff`](https://crates.io/crates/jiff). Direct and optional `chrono` dependencies were removed so [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543) no longer matches this lockfile. The advisory lists no patched `chrono` release.
 
@@ -127,6 +128,37 @@ wardmem serve --vault ./vault --data-dir ./data --transport http --bind 127.0.0.
 ```
 
 Use the printed token as `Authorization: Bearer <YOUR_TOKEN>`.
+
+### SSH-tunnel MCP bridge
+
+Keep `wardmem serve --transport http` on loopback. A local MCP client can speak stdio to `contrib/wardmem_bridge.py`, which opens a restricted SSH forward to `127.0.0.1:8765` on the memory host.
+
+Store secrets with mode `0600`:
+
+```text
+~/.config/wardmem/tunnel.conf
+~/.config/wardmem/default-agent.token
+~/.config/wardmem/tunnel_ed25519
+```
+
+`~/.config/wardmem/tunnel.conf`:
+
+```json
+{
+  "ssh_key": "~/.config/wardmem/tunnel_ed25519",
+  "ssh_user": "wardmem-tunnel",
+  "ssh_host": "memory-host.example.com",
+  "remote_host": "127.0.0.1",
+  "remote_port": 8765,
+  "mcp_path": "/mcp"
+}
+```
+
+```bash
+python3 contrib/wardmem_bridge.py --profile default --config-dir ~/.config/wardmem
+```
+
+Override the directory with `--config-dir` or `WARDMEM_CONFIG_DIR`, and the profile with `--profile` or `WARDMEM_PROFILE`. The bridge never prints tokens, keys, or host addresses. After a tunnel drop it restarts ssh, re-initializes the MCP session, retries read-only calls once, and refuses to blindly retry mutating tools such as `memory_write`.
 
 ## Live demo
 
@@ -681,6 +713,7 @@ cargo run --locked --example bench -- 10000
 
 ```text
 src/mcp.rs          rmcp server, stdio + loopback HTTP, /metrics
+contrib/            self-healing SSH-tunnel MCP bridge and tests
 src/main.rs         full CLI
 src/engine/         v0.3 Memory Engine + v0.5 information metrics / trust channels
 src/amcp/           v0.2 AMCP/1 + v0.4 PQNoise / OHTTP / Tor / Poisson
@@ -740,6 +773,12 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 | Item | Scope | Status |
 |---|---|---|
 | Security, correctness, and reliability hotfix | Verifiable namespace-confined sync, PQNoise session binding, sequenced AEAD frames, UTF-8-safe snippets, sketch/PSD math, SQLite busy timeout | Released |
+
+### v0.5.2
+
+| Item | Scope | Status |
+|---|---|---|
+| HTTP MCP shutdown and SSH-tunnel bridge | Graceful `SIGTERM`/`SIGINT` drain, stale session `404` after restart, self-healing stdio bridge | Released |
 
 Architecture details: [`docs/RFC-v0.1.md`](docs/RFC-v0.1.md), [`docs/AMCP-1.md`](docs/AMCP-1.md), [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md).
 

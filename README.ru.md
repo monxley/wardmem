@@ -10,7 +10,7 @@ Markdown-заметки остаются источником истины. SQLi
 
 ## Статус
 
-**v0.5.1** — исправление безопасности, корректности и надёжности поверх v0.5.0. Совместимость с v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1 (ячейки 4096 байт, VOPRF, Noise_NK), v0.3 Memory Engine, v0.4 sync/ops и метриками v0.5 сохранена.
+**v0.5.2** — исправление loopback HTTP MCP и необязательного stdio-моста через SSH-туннель. v0.5.1 остаётся предыдущим исправлением безопасности поверх v0.5.0. Совместимость с v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1 (ячейки 4096 байт, VOPRF, Noise_NK), v0.3 Memory Engine, v0.4 sync/ops и метриками v0.5 сохранена.
 
 - Markdown-заметки с YAML frontmatter и пересобираемым индексом SQLite FTS5
 - Проверки записи на секреты/PII, prompt-injection и Unicode
@@ -23,6 +23,7 @@ Markdown-заметки остаются источником истины. SQLi
 - **v0.4:** E2EE `wardmem sync`, `epoch_lag = 1`, PQNoise (`X25519 + ML-KEM-768`), список OHTTP-реле, Tor `.onion` v3, пуассоновский cover-трафик, `migrate`, `fleet`, Prometheus `/metrics`
 - **v0.5:** верность Бхаттачария и L1 trace distance, каналы доверия из 4 состояний, откат consolidate, карантин аномалий с `anomaly_score`, scoped `memory_verify`, `wardmem audit-leakage`, `wardmem backup --verify`
 - **v0.5.1:** проверяемый sync внутри namespace, локальное понижение trust удалённых заметок, сессии sync с привязкой к PQNoise и нумерованными AEAD-кадрами, UTF-8-безопасные сниппеты, независимые 384-битные скетчи и энтропия смешанного PSD-состояния
+- **v0.5.2:** корректная остановка HTTP MCP по `SIGTERM`/`SIGINT`, ответ `404` на устаревшую сессию после перезапуска и самовосстанавливающийся stdio-мост `contrib/wardmem_bridge.py`
 
 Метки времени используют [`jiff`](https://crates.io/crates/jiff). Прямые и необязательные зависимости от `chrono` удалены, поэтому [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543) больше не совпадает с этим lockfile. В advisory нет исправленного релиза `chrono`.
 
@@ -127,6 +128,37 @@ wardmem serve --vault ./vault --data-dir ./data --transport http --bind 127.0.0.
 ```
 
 Передавайте напечатанный токен как `Authorization: Bearer <YOUR_TOKEN>`.
+
+### MCP-мост через SSH-туннель
+
+Держите `wardmem serve --transport http` на loopback. Локальный MCP-клиент может говорить по stdio с `contrib/wardmem_bridge.py`, который открывает ограниченный SSH-проброс к `127.0.0.1:8765` на хосте памяти.
+
+Храните секреты с режимом `0600`:
+
+```text
+~/.config/wardmem/tunnel.conf
+~/.config/wardmem/default-agent.token
+~/.config/wardmem/tunnel_ed25519
+```
+
+`~/.config/wardmem/tunnel.conf`:
+
+```json
+{
+  "ssh_key": "~/.config/wardmem/tunnel_ed25519",
+  "ssh_user": "wardmem-tunnel",
+  "ssh_host": "memory-host.example.com",
+  "remote_host": "127.0.0.1",
+  "remote_port": 8765,
+  "mcp_path": "/mcp"
+}
+```
+
+```bash
+python3 contrib/wardmem_bridge.py --profile default --config-dir ~/.config/wardmem
+```
+
+Каталог задаётся через `--config-dir` или `WARDMEM_CONFIG_DIR`, профиль — через `--profile` или `WARDMEM_PROFILE`. Мост не печатает токены, ключи и адреса хостов. После обрыва туннеля он перезапускает ssh, заново инициализирует MCP-сессию, один раз повторяет только безопасные для чтения вызовы и не повторяет вслепую изменяющие инструменты вроде `memory_write`.
 
 ## Демонстрация вживую
 
@@ -681,6 +713,7 @@ cargo run --locked --example bench -- 10000
 
 ```text
 src/mcp.rs          rmcp server, stdio + loopback HTTP, /metrics
+contrib/            самовосстанавливающийся MCP-мост через SSH-туннель и тесты
 src/main.rs         full CLI
 src/engine/         v0.3 Memory Engine + v0.5 информационные метрики / каналы доверия
 src/amcp/           v0.2 AMCP/1 + v0.4 PQNoise / OHTTP / Tor / Poisson
@@ -740,6 +773,12 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 | Пункт | Объём | Статус |
 |---|---|---|
 | Исправление безопасности, корректности и надёжности | Проверяемый sync внутри namespace, привязка сессии PQNoise, нумерованные AEAD-кадры, UTF-8-безопасные сниппеты, математика скетчей/PSD, SQLite busy timeout | Выпущено |
+
+### v0.5.2
+
+| Пункт | Объём | Статус |
+|---|---|---|
+| Остановка HTTP MCP и мост через SSH-туннель | Корректный drain по `SIGTERM`/`SIGINT`, `404` на устаревшую сессию после перезапуска, самовосстанавливающийся stdio-мост | Выпущено |
 
 Подробности архитектуры: [`docs/RFC-v0.1.md`](docs/RFC-v0.1.md), [`docs/AMCP-1.md`](docs/AMCP-1.md), [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md).
 

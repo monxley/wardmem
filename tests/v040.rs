@@ -138,7 +138,7 @@ fn migrate_dry_run_and_backup_check() {
         std::fs::read_to_string(data.join("schema_version"))
             .unwrap()
             .trim(),
-        "0.5.1"
+        "0.5.2"
     );
 }
 
@@ -150,7 +150,7 @@ fn fleet_status_reports_epoch_and_dag_heads() {
         .unwrap();
     let cfg = load_fleet_config(None).unwrap();
     let report = fleet_status(&env.vault, &env.data, &cfg).unwrap();
-    assert_eq!(report.version, "0.5.1");
+    assert_eq!(report.version, "0.5.2");
     assert!(report.healthy);
     assert!(report.namespaces.iter().any(|ns| ns.namespace == "notes"));
     let output = Command::new(bin())
@@ -165,7 +165,7 @@ fn fleet_status_reports_epoch_and_dag_heads() {
         .unwrap();
     assert!(output.status.success(), "{:?}", output);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("0.5.1"));
+    assert!(stdout.contains("0.5.2"));
     assert!(stdout.contains("dag_head"));
 }
 
