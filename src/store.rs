@@ -10,9 +10,9 @@ use crate::audit::{verify_notes, AuditEntry, AuditLog, VerifyReport};
 use crate::clock::{now_rfc3339, today_utc};
 use crate::engine::trust::{apply_verify, consolidation_gate, TrustVector};
 use crate::engine::{
-    activation, belief_key, dag_hash, derived_closure, fact_visible_as_of, hybrid_fuse, pack_facts,
-    parse_parent_hashes, record_now_unix, resolve_belief, unix_seconds, AuthorityWrite,
-    BeliefDecision, HybridCandidate,
+    activation, belief_key, dag_hash, dag_hash_matches, derived_closure, fact_visible_as_of,
+    hybrid_fuse, pack_facts, parse_parent_hashes, record_now_unix, resolve_belief, unix_seconds,
+    AuthorityWrite, BeliefDecision, HybridCandidate,
 };
 use crate::error::{Error, Result};
 use crate::guard::anomaly::{supersedes_anomalies, EntryFeatures, NamespaceBaseline};
@@ -170,6 +170,16 @@ impl MemoryStore {
         let tokens = TokenStore::open(config.data_dir.join("tokens.json"))?;
         let policy = PolicyConfig::load(&config.data_dir)?;
         let sync_trust = load_sync_trust(&config.data_dir)?;
+        crate::fsutil::set_private(&config.audit_path())?;
+        crate::fsutil::set_private(&config.index_path())?;
+        let mut baselines = HashMap::new();
+        if let Ok(stored) = index.load_baselines() {
+            for (ns, payload) in stored {
+                if let Ok(baseline) = serde_json::from_str::<NamespaceBaseline>(&payload) {
+                    baselines.insert(ns, baseline);
+                }
+            }
+        }
         Ok(Self {
             config,
             audit,
@@ -180,9 +190,15 @@ impl MemoryStore {
             policy,
             limiter: RateLimiter::default(),
             breaker: CircuitBreaker::default(),
-            baselines: HashMap::new(),
+            baselines,
             sync_trust,
         })
+    }
+
+    pub fn reload_runtime(&mut self) -> Result<()> {
+        self.tokens.reload()?;
+        self.policy = PolicyConfig::load(&self.config.data_dir)?;
+        Ok(())
     }
 
     pub fn policy(&self) -> &PolicyConfig {
@@ -378,10 +394,19 @@ impl MemoryStore {
                 self.breaker
                     .record_reject(&req.namespace, self.policy.circuit_breaker_threshold);
             }
-            self.baselines
-                .entry(req.namespace.clone())
-                .or_default()
-                .observe(&features);
+            if !scored.flagged {
+                self.baselines
+                    .entry(req.namespace.clone())
+                    .or_default()
+                    .observe(&features);
+                if let Ok(payload) = serde_json::to_string(
+                    self.baselines
+                        .get(&req.namespace)
+                        .unwrap_or(&NamespaceBaseline::default()),
+                ) {
+                    let _ = self.index.save_baseline(&req.namespace, &payload);
+                }
+            }
         }
         let warnings = report.heuristic_rule_ids();
         let id = Ulid::generate().to_string();
@@ -557,12 +582,7 @@ impl MemoryStore {
             req.valid_to.as_deref(),
         );
         note.set_str("dag_hash", dag);
-        let prev_hash = self
-            .audit
-            .read_all()?
-            .last()
-            .map(|e| e.entry_hash.clone())
-            .unwrap_or_else(crate::hash::genesis_hash);
+        let prev_hash = self.audit.last_hash()?;
         note.set_str("prev_hash", prev_hash);
 
         let filename = unique_filename(
@@ -595,13 +615,21 @@ impl MemoryStore {
 
         let indexed = indexed_from_note(&note, &relative.to_string_lossy(), &id)?;
         self.index.upsert_note(&indexed)?;
-        self.index
-            .record_write_label(unix_seconds(&recorded_at), req.origin_kind.as_str())?;
+        self.index.record_write_label_ns(
+            unix_seconds(&recorded_at),
+            req.origin_kind.as_str(),
+            &req.namespace,
+        )?;
         {
             let ns = self.ns_indexes.ensure(&req.namespace)?;
             ns.upsert_note(&indexed)?;
-            ns.record_write_label(unix_seconds(&recorded_at), req.origin_kind.as_str())?;
+            ns.record_write_label_ns(
+                unix_seconds(&recorded_at),
+                req.origin_kind.as_str(),
+                &req.namespace,
+            )?;
         }
+        let _ = self.index.checkpoint_wal();
         if let Some(prev_id) = supersedes.take() {
             // Index-only valid_to keeps historical Markdown immutable.
             self.index.set_valid_to(&prev_id, &valid_from)?;
@@ -654,6 +682,12 @@ impl MemoryStore {
         }
         if note.trust_level() == TrustLevel::Quarantined && !principal.has(Capability::Promote) {
             return Err(Error::Unauthorized);
+        }
+        let _ = self.index.record_access(id, record_now_unix());
+        if let Some(ns) = note.namespace() {
+            if let Some(index) = self.ns_indexes.get(&ns) {
+                let _ = index.record_access(id, record_now_unix());
+            }
         }
         Ok(note)
     }
@@ -910,6 +944,19 @@ impl MemoryStore {
             content_hash: &hash,
             rule_ids: &[],
         })?;
+        append_tombstone(
+            &self.config.data_dir,
+            Tombstone {
+                id: id.to_string(),
+                namespace: namespace.clone(),
+                kind: "revoke".to_string(),
+                valid_to: now,
+                belief_state: note
+                    .get_str("belief_state")
+                    .unwrap_or_else(|| "ACTIVE".to_string()),
+                trust_level: note.trust_level().as_str().to_string(),
+            },
+        )?;
         Ok(())
     }
 
@@ -950,6 +997,7 @@ impl MemoryStore {
             let fallback_id = fallback_id(relative);
             let mut indexed = indexed_from_note(&note, &relative.to_string_lossy(), &fallback_id)?;
             self.apply_sync_trust_overlay(&mut indexed);
+            apply_tombstone_overlay(&self.config.data_dir, &mut indexed)?;
             self.index.upsert_note(&indexed)?;
             if !indexed.namespace.is_empty() {
                 let ns = self.ns_indexes.ensure(&indexed.namespace)?;
@@ -992,6 +1040,16 @@ impl MemoryStore {
             let note = read_note(&self.config.vault_root, relative)?;
             if let Some(id) = note.id() {
                 notes.push((id, note));
+            } else {
+                return Ok(crate::audit::VerifyReport {
+                    ok: false,
+                    entries: entries.len() as u64,
+                    head_hash: crate::audit::verify_journal(&entries).head_hash,
+                    failure: Some(crate::audit::VerifyFailure {
+                        seq: 0,
+                        reason: format!("markdown file {} is missing an id", relative.display()),
+                    }),
+                });
             }
         }
         let mut report = verify_notes(&entries, &notes);
@@ -1000,6 +1058,18 @@ impl MemoryStore {
             if let Some(reason) = warnings.into_iter().next() {
                 report.ok = false;
                 report.failure = Some(crate::audit::VerifyFailure { seq: 0, reason });
+            }
+        }
+        if report.ok {
+            for (_, note) in &notes {
+                if note.id().is_none() {
+                    report.ok = false;
+                    report.failure = Some(crate::audit::VerifyFailure {
+                        seq: 0,
+                        reason: "markdown file is missing an id".to_string(),
+                    });
+                    break;
+                }
             }
         }
         Ok(report)
@@ -1034,6 +1104,27 @@ impl MemoryStore {
         }
 
         let notes = self.load_all_notes()?;
+        let fs_report = verify_notes(&entries, &notes);
+        if !fs_report.ok {
+            let visible = fs_report
+                .failure
+                .as_ref()
+                .map(|failure| {
+                    entries
+                        .iter()
+                        .find(|entry| entry.seq == failure.seq)
+                        .map(|entry| entry_visible(principal, namespace, &entry.namespace))
+                        .unwrap_or(true)
+                })
+                .unwrap_or(false);
+            if visible {
+                return Ok(VerifyReport {
+                    entries: visible_entries,
+                    ..fs_report
+                });
+            }
+            return Ok(generic_verify_failure(visible_entries, &journal.head_hash));
+        }
         for (id, note) in &notes {
             let note_ns = note.namespace().unwrap_or_default();
             let Some(entry) = entries.iter().rev().find(|e| e.id == *id) else {
@@ -1178,12 +1269,15 @@ impl MemoryStore {
             .iter()
             .map(|note| (note.id.clone(), format!("{} {}", note.title, note.body)))
             .collect();
-        let vector_ids = crate::engine::retrieve::vector_recall(
+        let sketches = self.index.sketches().unwrap_or_default();
+        let vector_ids = crate::engine::retrieve::vector_recall_with_sketches(
             &query.query,
             &docs,
             crate::engine::retrieve::default_vector_threshold(),
+            &sketches,
         );
-        let vector_rank = crate::engine::retrieve::vector_ranks(&query.query, &docs);
+        let vector_rank =
+            crate::engine::retrieve::vector_ranks_with_sketches(&query.query, &docs, &sketches);
 
         let mut candidate_ids: Vec<String> = fts_hits.iter().map(|hit| hit.id.clone()).collect();
         for id in vector_ids {
@@ -1241,6 +1335,7 @@ impl MemoryStore {
         let mut hits = Vec::new();
         for item in ranked.into_iter().take(query.limit.clamp(1, 50)) {
             if let Some(note) = notes.iter().find(|note| note.id == item.id) {
+                let _ = self.index.record_access(&note.id, now);
                 hits.push(SearchHit {
                     id: note.id.clone(),
                     namespace: note.namespace.clone(),
@@ -1360,6 +1455,17 @@ impl MemoryStore {
                     content_hash: &hash,
                     rule_ids: &[],
                 })?;
+                append_tombstone(
+                    &self.config.data_dir,
+                    Tombstone {
+                        id: target.clone(),
+                        namespace: namespace.clone(),
+                        kind: "retract".to_string(),
+                        valid_to: now.clone(),
+                        belief_state: BeliefState::Retracted.as_str().to_string(),
+                        trust_level: TrustLevel::Quarantined.as_str().to_string(),
+                    },
+                )?;
                 retracted.push(target.clone());
                 quarantined.push(target.clone());
             }
@@ -1634,8 +1740,8 @@ impl MemoryStore {
     pub fn drift_flagged(&self) -> Result<bool> {
         let now = record_now_unix();
         let split = now - 86_400.0;
-        let recent = self.index.write_label_counts(Some(split), None)?;
-        let baseline = self.index.write_label_counts(None, Some(split))?;
+        let recent = self.index.write_label_counts_ns(None, Some(split), None)?;
+        let baseline = self.index.write_label_counts_ns(None, None, Some(split))?;
         Ok(crate::engine::detect_kl_drift("*", &recent, &baseline, 0.35).flagged)
     }
 
@@ -1665,6 +1771,16 @@ impl MemoryStore {
                 MemoryPhase::parse(&note.phase)
             };
             let accesses = self.index.accesses(&note.id)?;
+            let mut trust = crate::engine::trust::TrustVector::from_trust_level(note.trust_level);
+            if let Some(recorded) = &note.recorded_at {
+                let elapsed_hours = ((now - unix_seconds(recorded)).max(0.0)) / 3600.0;
+                trust = crate::engine::temporal::apply_temporal_aging(
+                    trust,
+                    elapsed_hours,
+                    note.pinned,
+                );
+            }
+            let _ = trust;
             facts.push(crate::engine::consolidate::ConsolidateFact {
                 id: note.id.clone(),
                 title: note.title.clone(),
@@ -1685,14 +1801,17 @@ impl MemoryStore {
             })
             .map(|note| (note.id.clone(), note.belief_state.clone()))
             .collect();
-        let groups = crate::engine::consolidate::low_activation_groups(&facts, 0.5);
+        let groups = crate::engine::consolidate::low_activation_groups(
+            &facts,
+            crate::engine::consolidate::CONSOLIDATION_ACTIVATION_MAX,
+        );
         let mut semantic_ids = Vec::new();
         for group in &groups {
             let members: Vec<&crate::engine::consolidate::ConsolidateFact> = facts
                 .iter()
                 .filter(|fact| group.contains(&fact.id))
                 .collect();
-            let (title, body) = crate::engine::consolidate::mdl_summary(&members);
+            let (title, body) = crate::engine::consolidate::extractive_snippet_summary(&members);
             let mut req = WriteRequest::new(
                 namespace.unwrap_or_else(|| {
                     notes
@@ -1717,7 +1836,7 @@ impl MemoryStore {
                     .set_belief_state(id, BeliefState::Consolidated.as_str())?;
             }
         }
-        let after_trust = self.namespace_trust_vectors(namespace)?;
+        let after_trust = self.namespace_trust_vectors_excluding(namespace, &semantic_ids)?;
         let pinned_after = self.pinned_hashes(namespace)?;
         let pinned_altered = pinned_before != pinned_after;
         let (gate_ok, _) = consolidation_gate(
@@ -1746,9 +1865,24 @@ impl MemoryStore {
         let drift = if check_drift {
             let labels = self.index.write_label_counts(None, None)?;
             let split = now - 86_400.0;
-            let recent = self.index.write_label_counts(Some(split), None)?;
-            let baseline = self.index.write_label_counts(None, Some(split))?;
+            let recent = self
+                .index
+                .write_label_counts_ns(namespace, Some(split), None)?;
+            let baseline = self
+                .index
+                .write_label_counts_ns(namespace, None, Some(split))?;
             let _ = labels;
+            #[cfg(feature = "psd-drift")]
+            {
+                let mut bins = vec![0.0; crate::engine::psd::PSD_DIM];
+                for (idx, value) in recent.values().enumerate() {
+                    if idx < bins.len() {
+                        bins[idx] = *value as f64;
+                    }
+                }
+                let snap = crate::engine::psd::DensitySnapshot::from_histogram(&bins);
+                let _ = snap.trace();
+            }
             Some(crate::engine::detect_kl_drift(
                 namespace.unwrap_or("*"),
                 &recent,
@@ -1858,8 +1992,19 @@ impl MemoryStore {
     }
 
     fn namespace_trust_vectors(&self, namespace: Option<&str>) -> Result<Vec<TrustVector>> {
+        self.namespace_trust_vectors_excluding(namespace, &[])
+    }
+
+    fn namespace_trust_vectors_excluding(
+        &self,
+        namespace: Option<&str>,
+        exclude: &[String],
+    ) -> Result<Vec<TrustVector>> {
         let mut out = Vec::new();
         for note in self.index.all_notes()? {
+            if exclude.iter().any(|id| id == &note.id) {
+                continue;
+            }
             if namespace
                 .map(|wanted| note.namespace == wanted)
                 .unwrap_or(true)
@@ -1999,7 +2144,14 @@ fn verify_synced_hashes(note: &Note, expected_dag: Option<&str>) -> Result<()> {
         valid_to.as_deref(),
     );
     if let Some(claimed) = note.get_str("dag_hash") {
-        if claimed != computed {
+        if !dag_hash_matches(
+            &claimed,
+            &actual,
+            &parents,
+            &recorded_at,
+            &valid_from,
+            valid_to.as_deref(),
+        ) {
             return Err(Error::Message("synced dag_hash mismatch".to_string()));
         }
     } else {
@@ -2008,7 +2160,16 @@ fn verify_synced_hashes(note: &Note, expected_dag: Option<&str>) -> Result<()> {
         ));
     }
     if let Some(expected) = expected_dag {
-        if expected != computed {
+        if expected != computed
+            && !dag_hash_matches(
+                expected,
+                &actual,
+                &parents,
+                &recorded_at,
+                &valid_from,
+                valid_to.as_deref(),
+            )
+        {
             return Err(Error::Message("synced dag_hash mismatch".to_string()));
         }
     }
@@ -2034,6 +2195,58 @@ fn load_sync_trust(data_dir: &Path) -> Result<HashMap<String, TrustLevel>> {
         out.insert(id, TrustLevel::parse(&trust)?);
     }
     Ok(out)
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct Tombstone {
+    id: String,
+    namespace: String,
+    kind: String,
+    valid_to: String,
+    belief_state: String,
+    trust_level: String,
+}
+
+fn tombstone_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("tombstones.json")
+}
+
+fn load_tombstones(data_dir: &Path) -> Result<Vec<Tombstone>> {
+    let path = tombstone_path(data_dir);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(path)?;
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(serde_json::from_str(&raw)?)
+}
+
+fn append_tombstone(data_dir: &Path, stone: Tombstone) -> Result<()> {
+    let mut stones = load_tombstones(data_dir)?;
+    stones.retain(|item| item.id != stone.id);
+    stones.push(stone);
+    fs::write(
+        tombstone_path(data_dir),
+        serde_json::to_vec_pretty(&stones)?,
+    )?;
+    crate::fsutil::set_private(&tombstone_path(data_dir))?;
+    Ok(())
+}
+
+fn apply_tombstone_overlay(data_dir: &Path, indexed: &mut crate::index::IndexedNote) -> Result<()> {
+    for stone in load_tombstones(data_dir)? {
+        if stone.id != indexed.id {
+            continue;
+        }
+        indexed.valid_to = Some(stone.valid_to.clone());
+        indexed.belief_state = stone.belief_state.clone();
+        if let Ok(trust) = TrustLevel::parse(&stone.trust_level) {
+            indexed.trust_level = trust;
+        }
+    }
+    Ok(())
 }
 
 fn save_sync_trust(data_dir: &Path, overlay: &HashMap<String, TrustLevel>) -> Result<()> {

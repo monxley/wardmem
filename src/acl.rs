@@ -124,6 +124,34 @@ impl TokenStore {
         self.persist()
     }
 
+    pub fn reload(&mut self) -> Result<()> {
+        let opened = Self::open(self.path.clone())?;
+        self.records = opened.records;
+        Ok(())
+    }
+
+    pub fn revoke_client(&mut self, client_id: &str) -> Result<usize> {
+        let before = self.records.len();
+        self.records.retain(|record| record.client_id != client_id);
+        let removed = before.saturating_sub(self.records.len());
+        if removed > 0 {
+            self.persist()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn rotate_client(
+        &mut self,
+        client_id: &str,
+        plaintext: &str,
+        namespaces: Vec<String>,
+        capabilities: Vec<Capability>,
+        expires_at: Option<String>,
+    ) -> Result<()> {
+        self.records.retain(|record| record.client_id != client_id);
+        self.add_token(plaintext, client_id, namespaces, capabilities, expires_at)
+    }
+
     pub fn authenticate(&self, plaintext: &str) -> Result<Principal> {
         let candidate = hash_token(plaintext);
         let mut matched: Option<&TokenRecord> = None;

@@ -77,6 +77,63 @@ pub fn key_path(data_dir: &Path, namespace: &str) -> PathBuf {
     data_dir.join("sync").join(format!("{namespace}.key"))
 }
 
+pub fn author_key_path(data_dir: &Path, namespace: &str) -> PathBuf {
+    data_dir.join("sync").join(format!("{namespace}.author"))
+}
+
+pub fn load_or_create_author(data_dir: &Path, namespace: &str) -> Result<[u8; 32]> {
+    validate_namespace(namespace)?;
+    let dir = data_dir.join("sync");
+    fs::create_dir_all(&dir)?;
+    let path = author_key_path(data_dir, namespace);
+    if path.exists() {
+        let bytes = fs::read(&path)?;
+        if bytes.len() != 32 {
+            return Err(Error::Message("invalid sync author key length".to_string()));
+        }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&bytes);
+        return Ok(key);
+    }
+    let mut key = [0u8; 32];
+    rng::fill(&mut key)?;
+    fs::write(&path, key)?;
+    crate::fsutil::set_private(&path)?;
+    Ok(key)
+}
+
+fn sign_sync_hello(
+    author_sk: &[u8; 32],
+    namespace: &str,
+    nonce: &[u8; 16],
+) -> Result<([u8; 32], [u8; 64])> {
+    use ed25519_dalek::{Signer, SigningKey};
+    let signing = SigningKey::from_bytes(author_sk);
+    let verifying = signing.verifying_key();
+    let mut msg = Vec::from(b"wardmem-sync1-author" as &[u8]);
+    msg.extend_from_slice(namespace.as_bytes());
+    msg.extend_from_slice(nonce);
+    let sig = signing.sign(&msg);
+    Ok((verifying.to_bytes(), sig.to_bytes()))
+}
+
+fn verify_sync_hello(
+    author_pk: &[u8; 32],
+    signature: &[u8; 64],
+    namespace: &str,
+    nonce: &[u8; 16],
+) -> Result<()> {
+    use ed25519_dalek::{Signature, VerifyingKey};
+    let vk = VerifyingKey::from_bytes(author_pk)
+        .map_err(|_| Error::Message("invalid sync author public key".to_string()))?;
+    let sig = Signature::from_bytes(signature);
+    let mut msg = Vec::from(b"wardmem-sync1-author" as &[u8]);
+    msg.extend_from_slice(namespace.as_bytes());
+    msg.extend_from_slice(nonce);
+    vk.verify_strict(&msg, &sig)
+        .map_err(|_| Error::Message("sync author signature rejected".to_string()))
+}
+
 pub fn load_or_create_key(data_dir: &Path, namespace: &str) -> Result<[u8; 32]> {
     validate_namespace(namespace)?;
     let dir = data_dir.join("sync");
@@ -170,6 +227,7 @@ pub async fn listen(
         ));
     }
     let key = load_or_create_key(&data_dir, &namespace)?;
+    let author = load_or_create_author(&data_dir, &namespace)?;
     let listener = TcpListener::bind(bind)
         .await
         .map_err(|err| Error::Message(err.to_string()))?;
@@ -182,7 +240,7 @@ pub async fn listen(
         let store = store.clone();
         let namespace = namespace.clone();
         tokio::spawn(async move {
-            let _ = serve_peer(store, &namespace, key, stream, pq).await;
+            let _ = serve_peer(store, &namespace, key, author, stream, pq).await;
         });
     }
 }
@@ -195,10 +253,11 @@ pub async fn pull(
     pq: bool,
 ) -> Result<SyncReport> {
     let key = load_or_create_key(data_dir, namespace)?;
+    let author = load_or_create_author(data_dir, namespace)?;
     let mut stream = TcpStream::connect(peer)
         .await
         .map_err(|err| Error::Message(err.to_string()))?;
-    let mut session = client_handshake(&mut stream, &key, pq).await?;
+    let mut session = client_handshake(&mut stream, &key, &author, namespace, pq).await?;
     let result = run_client(store, namespace, &mut stream, &mut session).await;
     session_zeroize(session);
     match result {
@@ -256,7 +315,13 @@ fn session_zeroize(session: Session) {
     drop(session);
 }
 
-async fn client_handshake(stream: &mut TcpStream, ns_key: &[u8; 32], pq: bool) -> Result<Session> {
+async fn client_handshake(
+    stream: &mut TcpStream,
+    ns_key: &[u8; 32],
+    author_sk: &[u8; 32],
+    namespace: &str,
+    pq: bool,
+) -> Result<Session> {
     let nonce = rng::random_bytes::<16>()?;
     let mut hello = Vec::from(if pq {
         b"PQSYN" as &[u8]
@@ -264,6 +329,9 @@ async fn client_handshake(stream: &mut TcpStream, ns_key: &[u8; 32], pq: bool) -
         b"SYNC1" as &[u8]
     });
     hello.extend_from_slice(&nonce);
+    let (author_pk, signature) = sign_sync_hello(author_sk, namespace, &nonce)?;
+    hello.extend_from_slice(&author_pk);
+    hello.extend_from_slice(&signature);
     write_raw(stream, &hello).await?;
     if pq {
         let offer = read_raw(stream).await?;
@@ -291,11 +359,12 @@ async fn serve_peer(
     store: Arc<Mutex<MemoryStore>>,
     namespace: &str,
     key: [u8; 32],
+    _author: [u8; 32],
     mut stream: TcpStream,
     pq: bool,
 ) -> Result<()> {
     let hello = read_raw(&mut stream).await?;
-    if hello.len() != 5 + 16 {
+    if hello.len() != 5 + 16 + 32 + 64 {
         return Err(Error::Message("invalid sync hello".to_string()));
     }
     let peer_pq = &hello[..5] == b"PQSYN";
@@ -307,6 +376,13 @@ async fn serve_peer(
             "PQNoise listener rejected non-PQ SYNC1 downgrade".to_string(),
         ));
     }
+    let mut nonce_check = [0u8; 16];
+    nonce_check.copy_from_slice(&hello[5..21]);
+    let mut author_pk = [0u8; 32];
+    author_pk.copy_from_slice(&hello[21..53]);
+    let mut signature = [0u8; 64];
+    signature.copy_from_slice(&hello[53..117]);
+    verify_sync_hello(&author_pk, &signature, namespace, &nonce_check)?;
     let pq_material = if pq && peer_pq {
         let kem = pqnoise::PqKeypair::generate()?;
         let mut x_sk = [0u8; 32];
@@ -333,7 +409,7 @@ async fn serve_peer(
         None
     };
     let mut nonce = [0u8; 16];
-    nonce.copy_from_slice(&hello[5..]);
+    nonce.copy_from_slice(&hello[5..21]);
     let mut session = derive_session(&key, &nonce, false, pq_material);
     run_server(store, namespace, &mut stream, &mut session).await
 }

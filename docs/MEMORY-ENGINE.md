@@ -9,7 +9,7 @@ Every fact stores:
 - **Valid time:** `valid_from`, optional `valid_to`
 - **Transaction time:** `recorded_at`
 - **Causal parents:** `parent_hashes`
-- **Node digest:** `dag_hash = BLAKE3(content_hash || parents || clocks)`
+- **Node digest:** `dag_hash` is BLAKE3 over a domain tag plus length-prefixed `content_hash`, parent list, and both clocks. Historical v0.3 concatenation digests remain accepted on verify/sync.
 
 `as_of` on `memory_search`, `memory_get`, and `memory_history` is a valid-time query, matching v0.1. Optional transaction-time filtering uses `recorded_at`. Supersede and retract close windows in the SQLite index only; the original Markdown bytes stay unchanged.
 
@@ -51,4 +51,8 @@ Base-level activation is \(B_i = \ln \sum_j t_j^{-d}\):
 wardmem consolidate --vault ./vault --data-dir ./data --namespace notes --check-drift
 ```
 
-Consolidation writes compact semantic summaries for redundant low-activation episodic facts. Source notes and the audit chain stay in place. `--check-drift` compares recent vs baseline write-label distributions with KL divergence and flags a sudden shift.
+Consolidation writes extractive summaries for redundant low-activation episodic facts. A single presentation has ACT-R activation `B <= 0`, so the consolidation gate uses that bound rather than `0.5`. Source notes and the audit chain stay in place. `--check-drift` compares recent vs baseline write-label distributions with KL divergence **per namespace** and flags a sudden shift.
+
+## Detection limits
+
+Anomaly scores, KL drift, SimHash Hamming distance, and optional PSD snapshots are classical heuristics over local features. They do not prove that a note is malicious, true, or safe. Thresholds trade false positives against missed detections. Empty namespaces stay on an untrusted prior until the persisted baseline has at least two unflagged samples. Flagged writes are not folded back into the baseline.

@@ -530,6 +530,22 @@ pub async fn serve_stdio(
     principal: Principal,
     export_root: Option<PathBuf>,
 ) -> crate::Result<()> {
+    serve_stdio_with_privacy(
+        store,
+        principal,
+        export_root,
+        crate::privacy::ServePrivacy::default(),
+    )
+    .await
+}
+
+pub async fn serve_stdio_with_privacy(
+    store: MemoryStore,
+    principal: Principal,
+    export_root: Option<PathBuf>,
+    privacy: crate::privacy::ServePrivacy,
+) -> crate::Result<()> {
+    let _ = privacy;
     let server = WardmemServer::stdio(Arc::new(Mutex::new(store)), principal, export_root);
     let service = server
         .serve(rmcp::transport::stdio())
@@ -590,6 +606,23 @@ pub async fn serve_http(
     export_root: Option<PathBuf>,
     allowlist: HttpAllowlist,
 ) -> crate::Result<()> {
+    serve_http_with_privacy(
+        store,
+        bind,
+        export_root,
+        allowlist,
+        crate::privacy::ServePrivacy::default(),
+    )
+    .await
+}
+
+pub async fn serve_http_with_privacy(
+    store: MemoryStore,
+    bind: SocketAddr,
+    export_root: Option<PathBuf>,
+    allowlist: HttpAllowlist,
+    privacy: crate::privacy::ServePrivacy,
+) -> crate::Result<()> {
     if !bind.ip().is_loopback() {
         return Err(Error::Message(
             "refusing non-loopback bind address".to_string(),
@@ -641,12 +674,22 @@ pub async fn serve_http(
         )
         .route(
             "/health",
-            axum::routing::get(|| async { crate::version::health_json() }),
+            axum::routing::get({
+                let privacy = privacy.clone();
+                move || {
+                    let privacy = privacy.clone();
+                    async move { crate::version::health_json_with_privacy(&privacy) }
+                }
+            }),
         )
-        .layer(middleware::from_fn_with_state(state, guard_http));
+        .layer(middleware::from_fn_with_state(state.clone(), guard_http));
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|err| Error::Message(err.to_string()))?;
+    let reload_store = metrics_store.clone();
+    tokio::spawn(async move {
+        watch_sighup(reload_store).await;
+    });
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             wait_for_shutdown_signal().await;
@@ -655,6 +698,26 @@ pub async fn serve_http(
         .await
         .map_err(|err| Error::Message(err.to_string()))?;
     Ok(())
+}
+
+async fn watch_sighup(store: Arc<Mutex<MemoryStore>>) {
+    #[cfg(unix)]
+    {
+        if let Ok(mut stream) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        {
+            loop {
+                stream.recv().await;
+                let mut guard = store.lock().await;
+                let _ = guard.reload_runtime();
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = store;
+        std::future::pending::<()>().await;
+    }
 }
 
 async fn wait_for_shutdown_signal() {

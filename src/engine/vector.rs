@@ -49,8 +49,22 @@ pub fn binary_quantize(text: &str) -> [u8; VECTOR_BYTES] {
         }
     }
     let mut out = [0u8; VECTOR_BYTES];
+    // Unbiased tie-break: acc[i] == 0 uses an independent hash bit instead of
+    // always emitting 1 (which biased 1-token sketches toward ~75% ones).
+    let mut tie = [0u8; VECTOR_BYTES];
+    let mut tie_hasher = blake3::Hasher::new();
+    tie_hasher.update(b"wardmem-simhash-tie-v6");
+    tie_hasher.update(text.as_bytes());
+    tie_hasher.finalize_xof().fill(&mut tie);
     for (i, value) in acc.iter().enumerate() {
-        if *value >= 0 {
+        let bit = if *value > 0 {
+            1
+        } else if *value < 0 {
+            0
+        } else {
+            (tie[i / 8] >> (i % 8)) & 1
+        };
+        if bit == 1 {
             out[i / 8] |= 1 << (i % 8);
         }
     }
@@ -122,5 +136,20 @@ mod tests {
             ones > 40 && ones < 344,
             "sketch bits look degenerate: {ones} ones"
         );
+    }
+
+    #[test]
+    fn one_token_sketch_is_not_ones_biased() {
+        let sketch = binary_quantize("solo");
+        let mut ones = 0usize;
+        for i in 0..VECTOR_BITS {
+            ones += ((sketch[i / 8] >> (i % 8)) & 1) as usize;
+        }
+        let ratio = ones as f64 / VECTOR_BITS as f64;
+        assert!(
+            (0.35..0.65).contains(&ratio),
+            "1-token sketch 1-bit ratio {ratio} is biased"
+        );
+        assert_eq!(hamming_distance(&sketch, &sketch), 0);
     }
 }

@@ -35,27 +35,39 @@ pub fn check_payload(title: &str, body: &str, max_bytes: usize) -> Result<()> {
     Ok(())
 }
 
+const BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Default)]
 pub struct CircuitBreaker {
     rejects: HashMap<String, u32>,
-    open: HashMap<String, bool>,
+    open: HashMap<String, Instant>,
 }
 
 impl CircuitBreaker {
     pub fn record_reject(&mut self, namespace: &str, threshold: u32) {
+        self.expire(namespace);
         let count = self.rejects.entry(namespace.to_string()).or_insert(0);
         *count = count.saturating_add(1);
         if threshold > 0 && *count >= threshold {
-            self.open.insert(namespace.to_string(), true);
+            self.open.insert(namespace.to_string(), Instant::now());
         }
     }
 
-    pub fn is_open(&self, namespace: &str) -> bool {
-        self.open.get(namespace).copied().unwrap_or(false)
+    pub fn is_open(&mut self, namespace: &str) -> bool {
+        self.expire(namespace);
+        self.open.contains_key(namespace)
     }
 
     pub fn reset(&mut self, namespace: &str) {
         self.rejects.remove(namespace);
         self.open.remove(namespace);
+    }
+
+    fn expire(&mut self, namespace: &str) {
+        if let Some(opened) = self.open.get(namespace).copied() {
+            if opened.elapsed() >= BREAKER_COOLDOWN {
+                self.reset(namespace);
+            }
+        }
     }
 }

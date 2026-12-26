@@ -34,11 +34,11 @@ fn agent(ns: &str) -> Principal {
 }
 
 #[test]
-fn version_flag_reports_052() {
+fn version_flag_reports_060() {
     let output = Command::new(bin()).arg("--version").output().unwrap();
     assert!(output.status.success(), "{:?}", output);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("0.5.2"), "{stdout}");
+    assert!(stdout.contains("0.6.0"), "{stdout}");
 }
 
 #[test]

@@ -90,9 +90,20 @@ impl Index {
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        crate::fsutil::set_private(&path)?;
         let mut index = Self { path, conn };
         index.init_schema()?;
+        index.checkpoint_wal()?;
         Ok(index)
+    }
+
+    pub fn checkpoint_wal(&self) -> Result<()> {
+        self.conn.pragma_update(None, "wal_checkpoint", "PASSIVE")?;
+        crate::fsutil::set_private(&self.path)?;
+        crate::fsutil::set_private(&self.path.with_extension("sqlite-wal"))?;
+        crate::fsutil::set_private(&PathBuf::from(format!("{}-wal", self.path.display())))?;
+        crate::fsutil::set_private(&PathBuf::from(format!("{}-shm", self.path.display())))?;
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -169,11 +180,32 @@ impl Index {
             );
             CREATE TABLE IF NOT EXISTS write_labels (
                 ts_unix REAL NOT NULL,
-                label TEXT NOT NULL
+                label TEXT NOT NULL,
+                namespace TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS anomaly_baselines (
+                namespace TEXT PRIMARY KEY,
+                payload TEXT NOT NULL
             );
             "#,
         )?;
         self.migrate_note_columns()?;
+        self.migrate_write_label_namespace()?;
+        Ok(())
+    }
+
+    fn migrate_write_label_namespace(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(write_labels)")?;
+        let cols: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(|c| c.ok())
+            .collect();
+        if !cols.iter().any(|c| c == "namespace") {
+            self.conn.execute(
+                "ALTER TABLE write_labels ADD COLUMN namespace TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -210,7 +242,8 @@ impl Index {
         self.conn.execute_batch(
             "DELETE FROM notes; DELETE FROM notes_fts; DELETE FROM links;
              DELETE FROM vectors; DELETE FROM accesses; DELETE FROM derived;
-             DELETE FROM beliefs; DELETE FROM write_labels;",
+             DELETE FROM beliefs; DELETE FROM write_labels;
+             DELETE FROM anomaly_baselines;",
         )?;
         Ok(())
     }
@@ -280,10 +313,17 @@ impl Index {
         }
         if let Some(recorded) = &note.recorded_at {
             let ts = crate::engine::unix_seconds(recorded);
-            self.conn.execute(
-                "INSERT INTO accesses (id, ts_unix) VALUES (?1, ?2)",
+            let exists: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM accesses WHERE id = ?1 AND ts_unix = ?2",
                 params![note.id, ts],
+                |row| row.get(0),
             )?;
+            if exists == 0 {
+                self.conn.execute(
+                    "INSERT INTO accesses (id, ts_unix) VALUES (?1, ?2)",
+                    params![note.id, ts],
+                )?;
+            }
         }
         self.conn.execute(
             "INSERT INTO notes_fts (id, namespace, title, body, tags) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -528,12 +568,52 @@ impl Index {
         Ok(())
     }
 
-    pub fn record_access(&mut self, id: &str, ts_unix: f64) -> Result<()> {
+    pub fn record_access(&self, id: &str, ts_unix: f64) -> Result<()> {
         self.conn.execute(
             "INSERT INTO accesses (id, ts_unix) VALUES (?1, ?2)",
             params![id, ts_unix],
         )?;
         Ok(())
+    }
+
+    pub fn sketches(&self) -> Result<HashMap<String, [u8; crate::engine::vector::VECTOR_BYTES]>> {
+        let mut stmt = self.conn.prepare("SELECT id, sketch FROM vectors")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, blob) = row?;
+            if blob.len() == crate::engine::vector::VECTOR_BYTES {
+                let mut sketch = [0u8; crate::engine::vector::VECTOR_BYTES];
+                sketch.copy_from_slice(&blob);
+                out.insert(id, sketch);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_baseline(&self, namespace: &str, payload: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO anomaly_baselines (namespace, payload) VALUES (?1, ?2)",
+            params![namespace, payload],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_baselines(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT namespace, payload FROM anomaly_baselines")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (ns, payload) = row?;
+            out.insert(ns, payload);
+        }
+        Ok(out)
     }
 
     pub fn accesses(&self, id: &str) -> Result<Vec<f64>> {
@@ -549,9 +629,18 @@ impl Index {
     }
 
     pub fn record_write_label(&mut self, ts_unix: f64, label: &str) -> Result<()> {
+        self.record_write_label_ns(ts_unix, label, "")
+    }
+
+    pub fn record_write_label_ns(
+        &mut self,
+        ts_unix: f64,
+        label: &str,
+        namespace: &str,
+    ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO write_labels (ts_unix, label) VALUES (?1, ?2)",
-            params![ts_unix, label],
+            "INSERT INTO write_labels (ts_unix, label, namespace) VALUES (?1, ?2, ?3)",
+            params![ts_unix, label, namespace],
         )?;
         Ok(())
     }
@@ -561,16 +650,32 @@ impl Index {
         since_unix: Option<f64>,
         until_unix: Option<f64>,
     ) -> Result<std::collections::HashMap<String, usize>> {
+        self.write_label_counts_ns(None, since_unix, until_unix)
+    }
+
+    pub fn write_label_counts_ns(
+        &self,
+        namespace: Option<&str>,
+        since_unix: Option<f64>,
+        until_unix: Option<f64>,
+    ) -> Result<std::collections::HashMap<String, usize>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT label, ts_unix FROM write_labels")?;
+            .prepare("SELECT label, ts_unix, namespace FROM write_labels")?;
         let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, String>(2).unwrap_or_default(),
+            ))
         })?;
         let mut counts = std::collections::HashMap::new();
         for row in rows {
-            let (label, ts) = row?;
-            if since_unix.map(|s| ts >= s).unwrap_or(true)
+            let (label, ts, ns) = row?;
+            if namespace
+                .map(|wanted| ns == wanted || ns.is_empty())
+                .unwrap_or(true)
+                && since_unix.map(|s| ts >= s).unwrap_or(true)
                 && until_unix.map(|u| ts < u).unwrap_or(true)
             {
                 *counts.entry(label).or_insert(0) += 1;

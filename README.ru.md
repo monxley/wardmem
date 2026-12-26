@@ -10,7 +10,7 @@ Markdown-заметки остаются источником истины. SQLi
 
 ## Статус
 
-**v0.5.2** — исправление loopback HTTP MCP и необязательного stdio-моста через SSH-туннель. v0.5.1 остаётся предыдущим исправлением безопасности поверх v0.5.0. Совместимость с v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1 (ячейки 4096 байт, VOPRF, Noise_NK), v0.3 Memory Engine, v0.4 sync/ops и метриками v0.5 сохранена.
+**v0.6.0** — выпуск корректности, криптографии и эксплуатации поверх v0.5.2. Совместимость с v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1 (ячейки 4096 байт, VOPRF, Noise_NK), v0.3 Memory Engine, v0.4 sync/ops и метриками v0.5 сохранена. Исторические значения `dag_hash` из v0.3–v0.5 по-прежнему принимаются при verify и sync.
 
 - Markdown-заметки с YAML frontmatter и пересобираемым индексом SQLite FTS5
 - Проверки записи на секреты/PII, prompt-injection и Unicode
@@ -24,6 +24,7 @@ Markdown-заметки остаются источником истины. SQLi
 - **v0.5:** верность Бхаттачария и L1 trace distance, каналы доверия из 4 состояний, откат consolidate, карантин аномалий с `anomaly_score`, scoped `memory_verify`, `wardmem audit-leakage`, `wardmem backup --verify`
 - **v0.5.1:** проверяемый sync внутри namespace, локальное понижение trust удалённых заметок, сессии sync с привязкой к PQNoise и нумерованными AEAD-кадрами, UTF-8-безопасные сниппеты, независимые 384-битные скетчи и энтропия смешанного PSD-состояния
 - **v0.5.2:** корректная остановка HTTP MCP по `SIGTERM`/`SIGINT`, ответ `404` на устаревшую сессию после перезапуска и самовосстанавливающийся stdio-мост `contrib/wardmem_bridge.py`
+- **v0.6.0:** устойчивые tombstone для revoke/retract при `reindex`, сверка файловой системы в `verify`, деревья Merkle RFC 6962, `dag_hash` с префиксами длины, нумерованный AEAD PQNoise, несмещённый SimHash, сохраняемые базовые линии аномалий, онлайн-бэкап SQLite, `doctor --json`, отзыв и ротация токенов, перезагрузка по `SIGHUP`
 
 Метки времени используют [`jiff`](https://crates.io/crates/jiff). Прямые и необязательные зависимости от `chrono` удалены, поэтому [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543) больше не совпадает с этим lockfile. В advisory нет исправленного релиза `chrono`.
 
@@ -67,6 +68,8 @@ wardmem verify --vault ./vault --data-dir ./data
 wardmem reindex --vault ./vault --data-dir ./data
 wardmem import-obsidian --src ./obsidian --vault ./vault --data-dir ./data --namespace notes
 wardmem token add --data-dir ./data --client-id local --namespace notes --capability read --capability propose
+wardmem token rotate --data-dir ./data --client-id local --namespace notes --capability read --capability propose
+wardmem token revoke --data-dir ./data --client-id local
 wardmem promote --vault ./vault --data-dir ./data --id <id> --to verified --reason reviewed
 wardmem revoke --vault ./vault --data-dir ./data --id <id> --reason obsolete
 wardmem retract --vault ./vault --data-dir ./data --id <id> --reason poisoned
@@ -86,6 +89,8 @@ wardmem fleet --vault ./vault --data-dir ./data --health --config ./fleet.json
 wardmem --version
 wardmem audit-leakage --vault ./vault --data-dir ./data --threshold 0.02
 wardmem backup --vault ./vault --data-dir ./data --out ./wardmem.wmbak --verify
+wardmem doctor --vault ./vault --data-dir ./data --json
+wardmem verify --vault ./vault --data-dir ./data --json
 ```
 
 `token add` читает токен из `--token-env`, stdin либо генерирует его и печатает один раз. Токены в открытом виде никогда не хранятся.
@@ -779,6 +784,12 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 | Пункт | Объём | Статус |
 |---|---|---|
 | Остановка HTTP MCP и мост через SSH-туннель | Корректный drain по `SIGTERM`/`SIGINT`, `404` на устаревшую сессию после перезапуска, самовосстанавливающийся stdio-мост | Выпущено |
+
+### v0.6.0
+
+| Пункт | Объём | Статус |
+|---|---|---|
+| Корректность, криптография, эксплуатация, математика поиска | Tombstone при reindex, сверка ФС в verify, Merkle RFC 6962, нумерованный PQNoise, несмещённый SimHash, doctor/backup/ACL | Выпущено |
 
 Подробности архитектуры: [`docs/RFC-v0.1.md`](docs/RFC-v0.1.md), [`docs/AMCP-1.md`](docs/AMCP-1.md), [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md).
 

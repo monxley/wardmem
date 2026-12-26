@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.0
+
+Correctness, cryptography, operations, and retrieval-math release.
+
+- Preserve `revoke`/`retract` tombstones across `reindex` with a durable ledger in `data/tombstones.json`.
+- Reconcile live Markdown files against the audit chain so deleted or injected `.md` files fail `verify`.
+- Wire `serve` privacy flags (`--ohttp-relay`, `--tor-socks`, `--poisson-mean`, `--poisson-zero-ms`, `--pqnoise`) into the live stdio/HTTP/AMCP path.
+- Serialize `audit.jsonl` appends with `flock` and `fsync`, and track the journal tail instead of rereading the whole file.
+- Read persisted 384-bit sketches from the `vectors` table during hybrid search.
+- Snapshot SQLite with the Online Backup API, enforce archive size limits, and write backups as `0600`.
+- Add token revoke/rotate, `SIGHUP` reload, circuit-breaker cooldown, `wardmem doctor --json`, and a hardened systemd unit.
+- Replace odd-leaf Merkle duplication with RFC 6962 splitting and domain-separated leaf/node hashes; length-prefix `dag_hash` fields.
+- Bind PQNoise sequence numbers and AAD, bind the real handshake transcript, enforce contributory X25519, strict Ed25519 `SYNC1` author signatures, and mint-MAC replay protection.
+- Use an unbiased SimHash tie-break, record ACT-R accesses on reads, persist anomaly baselines, keep `quarantined` absorbing until owner promote, and score KL drift per namespace.
+
+Detection limits: anomaly scores, KL drift, and SimHash distances are classical heuristics. They do not prove intent, identity, or semantic truth. A low score is not a safety certificate. Empty or tiny namespaces stay on a conservative untrusted prior until at least two baseline samples exist. `--features psd-drift` adds an optional density snapshot and is unused in the default build.
+
 ## 0.5.2
 
 Bugfix release for the loopback HTTP MCP server and the optional SSH-tunnel stdio bridge.

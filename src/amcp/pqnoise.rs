@@ -1,6 +1,6 @@
 //! Hybrid X25519 + ML-KEM-768 handshake (`PQNoise`) for AMCP/2 and delta-sync.
 
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use ml_kem::kem::{Decapsulate, Encapsulate};
 use ml_kem::{
@@ -54,9 +54,22 @@ pub struct SessionKeys {
     pub recv: [u8; 32],
     #[zeroize(skip)]
     pub transcript: [u8; 32],
+    #[zeroize(skip)]
+    pub send_seq: u64,
+    #[zeroize(skip)]
+    pub recv_seq: u64,
 }
 
 pub fn negotiate(ver: u8, suite_id: u16) -> Result<()> {
+    negotiate_transcript(ver, suite_id, &[ver, (suite_id >> 8) as u8, suite_id as u8])
+}
+
+pub fn negotiate_transcript(ver: u8, suite_id: u16, transcript: &[u8]) -> Result<()> {
+    if transcript.is_empty() {
+        return Err(Error::Message(
+            "pqnoise negotiate requires handshake transcript".to_string(),
+        ));
+    }
     match (ver, suite_id) {
         (1, 1) => Ok(()),
         (AMCP_VER_PQ, SUITE_PQNOISE) => Ok(()),
@@ -93,7 +106,7 @@ pub async fn initiator_handshake(
         eph_bytes.zeroize();
         return Err(Error::Message("invalid PQNoise response".to_string()));
     }
-    negotiate(resp[0], u16::from_be_bytes([resp[1], resp[2]]))?;
+    negotiate_transcript(resp[0], u16::from_be_bytes([resp[1], resp[2]]), &resp)?;
     let ct = ciphertext_from_slice(&resp[3..])?;
     let dk = DecapsulationKey768::from_seed(client_kem.seed.into());
     let ss_k = dk.decapsulate(&ct);
@@ -133,7 +146,7 @@ pub async fn responder_handshake(
     if first.len() != INIT_LEN || !is_pqnoise_preamble(first) {
         return Err(Error::Message("invalid PQNoise initiator".to_string()));
     }
-    negotiate(first[4], u16::from_be_bytes([first[5], first[6]]))?;
+    negotiate_transcript(first[4], u16::from_be_bytes([first[5], first[6]]), first)?;
     let mut eph_pk = [0u8; 32];
     eph_pk.copy_from_slice(&first[7..39]);
     let client_ek = EncapsulationKey768::new_from_slice(&first[39..])
@@ -174,38 +187,104 @@ pub async fn responder_handshake(
     ))
 }
 
+fn frame_aad(seq: u64, extra: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(8 + extra.len());
+    aad.extend_from_slice(&seq.to_be_bytes());
+    aad.extend_from_slice(extra);
+    aad
+}
+
+fn nonce_from_seq(seq: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[4..].copy_from_slice(&seq.to_be_bytes());
+    nonce
+}
+
 pub fn seal(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>> {
-    let nonce_bytes = rng::random_bytes::<12>()?;
+    seal_seq(key, plaintext, 0, b"wardmem-pqnoise-v1")
+}
+
+pub fn seal_seq(key: &[u8; 32], plaintext: &[u8], seq: u64, aad_extra: &[u8]) -> Result<Vec<u8>> {
+    let nonce_bytes = nonce_from_seq(seq);
     let cipher = ChaCha20Poly1305::new_from_slice(key)
         .map_err(|_| Error::Message("invalid aead key".to_string()))?;
+    let aad = frame_aad(seq, aad_extra);
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
         .map_err(|_| Error::Message("pqnoise encrypt failed".to_string()))?;
-    let mut out = Vec::with_capacity(12 + ciphertext.len());
-    out.extend_from_slice(&nonce_bytes);
+    let mut out = Vec::with_capacity(8 + ciphertext.len());
+    out.extend_from_slice(&seq.to_be_bytes());
     out.extend_from_slice(&ciphertext);
     Ok(out)
 }
 
 pub fn open(key: &[u8; 32], envelope: &[u8]) -> Result<Vec<u8>> {
-    if envelope.len() < 12 + 16 {
+    open_seq(key, envelope, None, b"wardmem-pqnoise-v1")
+}
+
+pub fn open_seq(
+    key: &[u8; 32],
+    envelope: &[u8],
+    expected_seq: Option<u64>,
+    aad_extra: &[u8],
+) -> Result<Vec<u8>> {
+    if envelope.len() < 8 + 16 {
         return Err(Error::Message("invalid pqnoise envelope".to_string()));
     }
+    let mut seq_bytes = [0u8; 8];
+    seq_bytes.copy_from_slice(&envelope[..8]);
+    let seq = u64::from_be_bytes(seq_bytes);
+    if let Some(expected) = expected_seq {
+        if seq != expected {
+            return Err(Error::Message("pqnoise sequence mismatch".to_string()));
+        }
+    }
+    let nonce_bytes = nonce_from_seq(seq);
     let cipher = ChaCha20Poly1305::new_from_slice(key)
         .map_err(|_| Error::Message("invalid aead key".to_string()))?;
+    let aad = frame_aad(seq, aad_extra);
     cipher
-        .decrypt(Nonce::from_slice(&envelope[..12]), &envelope[12..])
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: &envelope[8..],
+                aad: &aad,
+            },
+        )
         .map_err(|_| Error::Message("pqnoise decrypt failed".to_string()))
 }
 
 pub async fn write_sealed(stream: &mut TcpStream, key: &[u8; 32], plaintext: &[u8]) -> Result<()> {
-    let sealed = seal(key, plaintext)?;
+    write_sealed_seq(stream, key, plaintext, 0).await
+}
+
+pub async fn write_sealed_seq(
+    stream: &mut TcpStream,
+    key: &[u8; 32],
+    plaintext: &[u8],
+    seq: u64,
+) -> Result<()> {
+    let sealed = seal_seq(key, plaintext, seq, b"wardmem-pqnoise-v1")?;
     write_frame(stream, &sealed).await
 }
 
 pub async fn read_sealed(stream: &mut TcpStream, key: &[u8; 32]) -> Result<Vec<u8>> {
+    read_sealed_seq(stream, key, None).await
+}
+
+pub async fn read_sealed_seq(
+    stream: &mut TcpStream,
+    key: &[u8; 32],
+    expected_seq: Option<u64>,
+) -> Result<Vec<u8>> {
     let frame = read_frame(stream).await?;
-    open(key, &frame)
+    open_seq(key, &frame, expected_seq, b"wardmem-pqnoise-v1")
 }
 
 pub fn pq_http_seal(
@@ -259,7 +338,11 @@ pub fn pq_http_open(
     if !is_pqnoise_preamble(envelope) {
         return Err(Error::Message("missing PQNoise preamble".to_string()));
     }
-    negotiate(envelope[4], u16::from_be_bytes([envelope[5], envelope[6]]))?;
+    negotiate_transcript(
+        envelope[4],
+        u16::from_be_bytes([envelope[5], envelope[6]]),
+        envelope,
+    )?;
     let mut eph_pk = [0u8; 32];
     eph_pk.copy_from_slice(&envelope[7..39]);
     let ct = ciphertext_from_slice(&envelope[39..39 + MLKEM768_CT_LEN])?;
@@ -315,12 +398,16 @@ fn derive_session(
             send: k1,
             recv: k2,
             transcript: *transcript,
+            send_seq: 0,
+            recv_seq: 0,
         }
     } else {
         SessionKeys {
             send: k2,
             recv: k1,
             transcript: *transcript,
+            send_seq: 0,
+            recv_seq: 0,
         }
     }
 }
@@ -403,6 +490,8 @@ mod tests {
         assert_eq!(opened, cell);
         let reply = seal(&server_keys.send, b"pong").unwrap();
         assert_eq!(open(&client_keys.recv, &reply).unwrap(), b"pong");
+        let replay = seal_seq(&server_keys.send, b"pong", 1, b"wardmem-pqnoise-v1").unwrap();
+        assert!(open_seq(&client_keys.recv, &replay, Some(0), b"wardmem-pqnoise-v1").is_err());
         drop(client_keys);
         drop(server_keys);
         drop(kem);

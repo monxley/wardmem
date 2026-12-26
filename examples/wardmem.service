@@ -16,11 +16,13 @@ ExecStart=/usr/local/bin/wardmem serve \
   --allowed-origin https://wardmem.example.com
 Restart=on-failure
 RestartSec=2
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/var/lib/wardmem
+MemoryMax=512M
 LockPersonality=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
