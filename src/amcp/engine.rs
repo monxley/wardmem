@@ -56,6 +56,7 @@ pub struct AmcpEngine {
     pub state: Mutex<AmcpState>,
     pub config: AmcpConfig,
     staging_dir: PathBuf,
+    privacy: std::sync::Mutex<crate::privacy::ServePrivacy>,
 }
 
 impl AmcpEngine {
@@ -67,7 +68,19 @@ impl AmcpEngine {
             state: Mutex::new(AmcpState::open(&data_dir)?),
             config,
             staging_dir,
+            privacy: std::sync::Mutex::new(crate::privacy::ServePrivacy::default()),
         })
+    }
+
+    pub fn set_privacy(&self, privacy: crate::privacy::ServePrivacy) {
+        *self.privacy.lock().unwrap_or_else(|e| e.into_inner()) = privacy;
+    }
+
+    pub fn privacy(&self) -> crate::privacy::ServePrivacy {
+        self.privacy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn server_public(&self) -> [u8; 32] {
@@ -270,8 +283,14 @@ impl AmcpEngine {
         let state = self.state.lock().await;
         let secret = StaticSecret::from(state.noise_secret);
         let shared = secret.diffie_hellman(&PublicKey::from(*client_pk));
+        if !shared.was_contributory() {
+            return false;
+        }
         let expected = mint_mac(shared.as_bytes(), request);
-        crate::acl::constant_time_eq(&expected, mac)
+        if !crate::acl::constant_time_eq(&expected, mac) {
+            return false;
+        }
+        state.remember_mint_mac(mac).unwrap_or(false)
     }
 
     async fn handle_spend(&self, request: AmcpRequest) -> AmcpResponse {
@@ -467,9 +486,11 @@ pub fn mint_mac(shared: &[u8], request: &AmcpRequest) -> [u8; 32] {
 
 pub fn dh_shared(client_sk: &[u8; 32], server_pk: &[u8; 32]) -> [u8; 32] {
     let secret = StaticSecret::from(*client_sk);
-    *secret
-        .diffie_hellman(&PublicKey::from(*server_pk))
-        .as_bytes()
+    let shared = secret.diffie_hellman(&PublicKey::from(*server_pk));
+    if !shared.was_contributory() {
+        return [0u8; 32];
+    }
+    *shared.as_bytes()
 }
 
 #[allow(dead_code)]

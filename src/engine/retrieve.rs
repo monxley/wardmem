@@ -131,10 +131,24 @@ pub fn personalized_pagerank(
 }
 
 pub fn vector_ranks(query: &str, docs: &[(String, String)]) -> HashMap<String, usize> {
+    vector_ranks_with_sketches(query, docs, &HashMap::new())
+}
+
+pub fn vector_ranks_with_sketches(
+    query: &str,
+    docs: &[(String, String)],
+    sketches: &HashMap<String, [u8; crate::engine::vector::VECTOR_BYTES]>,
+) -> HashMap<String, usize> {
     let q = binary_quantize(query);
     let mut scored: Vec<(String, u32)> = docs
         .iter()
-        .map(|(id, text)| (id.clone(), hamming_distance(&q, &binary_quantize(text))))
+        .map(|(id, text)| {
+            let sketch = sketches
+                .get(id)
+                .copied()
+                .unwrap_or_else(|| binary_quantize(text));
+            (id.clone(), hamming_distance(&q, &sketch))
+        })
         .collect();
     scored.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     scored
@@ -145,18 +159,32 @@ pub fn vector_ranks(query: &str, docs: &[(String, String)]) -> HashMap<String, u
 }
 
 pub fn vector_recall(query: &str, docs: &[(String, String)], max_distance: u32) -> HashSet<String> {
+    vector_recall_with_sketches(query, docs, max_distance, &HashMap::new())
+}
+
+pub fn vector_recall_with_sketches(
+    query: &str,
+    docs: &[(String, String)],
+    max_distance: u32,
+    sketches: &HashMap<String, [u8; crate::engine::vector::VECTOR_BYTES]>,
+) -> HashSet<String> {
     let q = binary_quantize(query);
     docs.iter()
-        .filter(|(_, text)| {
-            shares_token(query, text)
-                && hamming_distance(&q, &binary_quantize(text)) <= max_distance
+        .filter(|(id, text)| {
+            let sketch = sketches
+                .get(id)
+                .copied()
+                .unwrap_or_else(|| binary_quantize(text));
+            shares_token(query, text) && hamming_distance(&q, &sketch) <= max_distance
         })
         .map(|(id, _)| id.clone())
         .collect()
 }
 
 pub fn default_vector_threshold() -> u32 {
-    (VECTOR_BITS as u32) / 3
+    // After the unbiased SimHash tie-break, Hamming mass concentrates nearer
+    // VECTOR_BITS/2 for unrelated pairs. Keep a slightly tighter gate than v0.5.
+    (VECTOR_BITS as u32) / 4
 }
 
 /// Near-duplicate retrieval filter using Bhattacharyya fidelity.

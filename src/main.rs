@@ -6,10 +6,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use wardmem::acl::Principal;
 use wardmem::import::{import_obsidian, ImportOptions};
-use wardmem::mcp::{
-    generate_token, parse_bind, parse_capability, parse_guard_mode, serve_http, serve_stdio,
-    HttpAllowlist,
-};
+use wardmem::mcp::{generate_token, parse_bind, parse_capability, parse_guard_mode, HttpAllowlist};
 use wardmem::store::{MemoryStore, StoreConfig};
 use wardmem::TrustLevel;
 
@@ -135,12 +132,16 @@ enum Command {
         vault: PathBuf,
         #[arg(long)]
         data_dir: PathBuf,
+        #[arg(long)]
+        json: bool,
     },
     Verify {
         #[arg(long)]
         vault: PathBuf,
         #[arg(long)]
         data_dir: PathBuf,
+        #[arg(long)]
+        json: bool,
     },
     Token {
         #[command(subcommand)]
@@ -241,12 +242,42 @@ enum Command {
         data_dir: PathBuf,
         #[arg(long, default_value_t = 0.02)]
         threshold: f64,
+        #[arg(long)]
+        json: bool,
+    },
+    Doctor {
+        #[arg(long)]
+        vault: PathBuf,
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        json: bool,
     },
 }
 
 #[derive(Subcommand)]
 enum TokenCommand {
     Add {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        client_id: String,
+        #[arg(long = "namespace", required = true)]
+        namespaces: Vec<String>,
+        #[arg(long = "capability", required = true)]
+        capabilities: Vec<String>,
+        #[arg(long)]
+        expires_at: Option<String>,
+        #[arg(long)]
+        token_env: Option<String>,
+    },
+    Revoke {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        client_id: String,
+    },
+    Rotate {
         #[arg(long)]
         data_dir: PathBuf,
         #[arg(long)]
@@ -303,27 +334,36 @@ fn run() -> wardmem::Result<ExitCode> {
             poisson_zero_ms,
             pqnoise,
         } => {
-            let _ = wardmem::amcp::ohttp::OhttpConfig::parse_list(&ohttp_relays)?;
-            if let Some(socks) = tor_socks.as_deref() {
-                let _ = wardmem::amcp::tor::parse_socks5(socks)?;
-            }
-            let _ = wardmem::amcp::poisson::PoissonConfig {
-                mean_cells_per_sec: poisson_mean,
-                deterministic_zero_ms: poisson_zero_ms,
-            };
-            let _ = pqnoise;
+            let privacy = wardmem::privacy::ServePrivacy::parse(
+                &ohttp_relays,
+                tor_socks.as_deref(),
+                poisson_mean,
+                poisson_zero_ms,
+                pqnoise,
+            )?;
             let mut store = open_store(vault, data_dir.clone())?;
             store.set_guard_mode(parse_guard_mode(&guard_mode)?);
             match transport.as_str() {
                 "stdio" => {
                     let principal = stdio_principal(&store, token_env.as_deref())?;
-                    tokio_block(serve_stdio(store, principal, export_root))?;
+                    tokio_block(wardmem::mcp::serve_stdio_with_privacy(
+                        store,
+                        principal,
+                        export_root,
+                        privacy,
+                    ))?;
                     Ok(ExitCode::SUCCESS)
                 }
                 "http" => {
                     let addr: SocketAddr = parse_bind(&bind)?;
                     let allowlist = HttpAllowlist::parse(&allowed_hosts, &allowed_origins)?;
-                    tokio_block(serve_http(store, addr, export_root, allowlist))?;
+                    tokio_block(wardmem::mcp::serve_http_with_privacy(
+                        store,
+                        addr,
+                        export_root,
+                        allowlist,
+                        privacy,
+                    ))?;
                     Ok(ExitCode::SUCCESS)
                 }
                 "amcp" => {
@@ -340,6 +380,7 @@ fn run() -> wardmem::Result<ExitCode> {
                         noise_endpoint: noise_addr.to_string(),
                     };
                     let engine = wardmem::amcp::AmcpEngine::new(store, data_dir, config)?;
+                    engine.set_privacy(privacy);
                     tokio_block(wardmem::amcp::serve_amcp(
                         std::sync::Arc::new(engine),
                         http_addr,
@@ -439,53 +480,112 @@ fn run() -> wardmem::Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Reindex { vault, data_dir } => {
+        Command::Reindex {
+            vault,
+            data_dir,
+            json,
+        } => {
             let mut store = open_store(vault, data_dir)?;
             let count = store.reindex()?;
-            println!("reindexed {count} notes");
+            if json {
+                wardmem::ops::print_json(&wardmem::ops::envelope(
+                    "reindex",
+                    "ok",
+                    serde_json::json!(wardmem::ops::MetricsBlock::default()),
+                    serde_json::json!({ "notes": count }),
+                ));
+            } else {
+                println!("reindexed {count} notes");
+            }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Verify { vault, data_dir } => {
+        Command::Verify {
+            vault,
+            data_dir,
+            json,
+        } => {
             let store = open_store(vault, data_dir)?;
             let report = store.verify()?;
-            if report.ok {
+            if json {
+                wardmem::ops::print_json(&wardmem::ops::envelope(
+                    "verify",
+                    if report.ok { "ok" } else { "fail" },
+                    serde_json::json!(wardmem::ops::MetricsBlock::default()),
+                    serde_json::json!({
+                        "ok": report.ok,
+                        "entries": report.entries,
+                        "head_hash": report.head_hash,
+                        "failure": report.failure.as_ref().map(|f| f.reason.clone()),
+                    }),
+                ));
+            } else if report.ok {
                 println!(
                     "ok entries={} head_hash={}",
                     report.entries, report.head_hash
                 );
-                Ok(ExitCode::SUCCESS)
-            } else if let Some(failure) = report.failure {
+            } else if let Some(failure) = &report.failure {
                 eprintln!("verify failed at seq {}: {}", failure.seq, failure.reason);
-                Ok(ExitCode::from(2))
             } else {
                 eprintln!("verify failed");
+            }
+            if report.ok {
+                Ok(ExitCode::SUCCESS)
+            } else {
                 Ok(ExitCode::from(2))
             }
         }
-        Command::Token {
-            command:
-                TokenCommand::Add {
-                    data_dir,
-                    client_id,
-                    namespaces,
-                    capabilities,
-                    expires_at,
-                    token_env,
-                },
-        } => {
-            std::fs::create_dir_all(&data_dir)?;
-            let mut tokens = wardmem::TokenStore::open(data_dir.join("tokens.json"))?;
-            let (token, generated) = read_or_generate_token(token_env.as_deref())?;
-            let caps = capabilities
-                .iter()
-                .map(|cap| parse_capability(cap))
-                .collect::<wardmem::Result<Vec<_>>>()?;
-            tokens.add_token(&token, &client_id, namespaces, caps, expires_at)?;
-            if generated {
-                println!("{token}");
+        Command::Token { command } => match command {
+            TokenCommand::Add {
+                data_dir,
+                client_id,
+                namespaces,
+                capabilities,
+                expires_at,
+                token_env,
+            } => {
+                std::fs::create_dir_all(&data_dir)?;
+                let mut tokens = wardmem::TokenStore::open(data_dir.join("tokens.json"))?;
+                let (token, generated) = read_or_generate_token(token_env.as_deref())?;
+                let caps = capabilities
+                    .iter()
+                    .map(|cap| parse_capability(cap))
+                    .collect::<wardmem::Result<Vec<_>>>()?;
+                tokens.add_token(&token, &client_id, namespaces, caps, expires_at)?;
+                if generated {
+                    println!("{token}");
+                }
+                Ok(ExitCode::SUCCESS)
             }
-            Ok(ExitCode::SUCCESS)
-        }
+            TokenCommand::Revoke {
+                data_dir,
+                client_id,
+            } => {
+                let mut tokens = wardmem::TokenStore::open(data_dir.join("tokens.json"))?;
+                let removed = tokens.revoke_client(&client_id)?;
+                println!("revoked {removed} token(s) for {client_id}");
+                Ok(ExitCode::SUCCESS)
+            }
+            TokenCommand::Rotate {
+                data_dir,
+                client_id,
+                namespaces,
+                capabilities,
+                expires_at,
+                token_env,
+            } => {
+                let mut tokens = wardmem::TokenStore::open(data_dir.join("tokens.json"))?;
+                let (token, generated) = read_or_generate_token(token_env.as_deref())?;
+                let caps = capabilities
+                    .iter()
+                    .map(|cap| parse_capability(cap))
+                    .collect::<wardmem::Result<Vec<_>>>()?;
+                tokens.rotate_client(&client_id, &token, namespaces, caps, expires_at)?;
+                if generated {
+                    println!("{token}");
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
         Command::Promote {
             vault,
             data_dir,
@@ -646,11 +746,43 @@ fn run() -> wardmem::Result<ExitCode> {
             vault,
             data_dir,
             threshold,
+            json,
         } => {
             let store = open_store(vault, data_dir)?;
             let report = wardmem::ops::audit_leakage(&store, threshold)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            if json {
+                wardmem::ops::print_json(&wardmem::ops::envelope(
+                    "audit-leakage",
+                    if report.passed { "ok" } else { "fail" },
+                    serde_json::json!(wardmem::ops::MetricsBlock::default()),
+                    serde_json::to_value(&report)?,
+                ));
+            } else {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
             if report.passed {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(2))
+            }
+        }
+        Command::Doctor {
+            vault,
+            data_dir,
+            json,
+        } => {
+            let report = wardmem::ops::doctor(&vault, &data_dir)?;
+            if json {
+                wardmem::ops::print_json(&wardmem::ops::envelope(
+                    "doctor",
+                    if report.ok { "ok" } else { "fail" },
+                    serde_json::json!(wardmem::ops::MetricsBlock::default()),
+                    serde_json::to_value(&report)?,
+                ));
+            } else {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            if report.ok {
                 Ok(ExitCode::SUCCESS)
             } else {
                 Ok(ExitCode::from(2))

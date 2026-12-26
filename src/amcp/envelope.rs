@@ -18,6 +18,11 @@ pub fn seal_request(server_pk: &[u8; 32], cell: &[u8]) -> Result<Vec<u8>> {
     let eph = StaticSecret::from(eph_bytes);
     let eph_pk = PublicKey::from(&eph);
     let shared = eph.diffie_hellman(&PublicKey::from(*server_pk));
+    if !shared.was_contributory() {
+        return Err(Error::Message(
+            "non-contributory X25519 shared secret".to_string(),
+        ));
+    }
     let req_key = derive_key(shared.as_bytes(), HTTP_REQ_DST);
     let nonce_bytes = rng::random_bytes::<12>()?;
     let cipher = ChaCha20Poly1305::new_from_slice(&req_key)
@@ -44,6 +49,11 @@ pub fn open_request(server_sk: &[u8; 32], envelope: &[u8]) -> Result<(Vec<u8>, [
     let ciphertext = &envelope[44..];
     let secret = StaticSecret::from(*server_sk);
     let shared = secret.diffie_hellman(&PublicKey::from(eph_pk));
+    if !shared.was_contributory() {
+        return Err(Error::Message(
+            "non-contributory X25519 shared secret".to_string(),
+        ));
+    }
     let req_key = derive_key(shared.as_bytes(), HTTP_REQ_DST);
     let cipher = ChaCha20Poly1305::new_from_slice(&req_key)
         .map_err(|_| Error::Message("invalid aead key".to_string()))?;
@@ -76,6 +86,11 @@ pub fn open_response(server_pk: &[u8; 32], eph_sk: &[u8; 32], envelope: &[u8]) -
     }
     let secret = StaticSecret::from(*eph_sk);
     let shared = secret.diffie_hellman(&PublicKey::from(*server_pk));
+    if !shared.was_contributory() {
+        return Err(Error::Message(
+            "non-contributory X25519 shared secret".to_string(),
+        ));
+    }
     open_response_shared(shared.as_bytes(), envelope)
 }
 
@@ -119,6 +134,11 @@ impl HttpCall {
         let eph = StaticSecret::from(eph_sk);
         let eph_pk = PublicKey::from(&eph);
         let shared = eph.diffie_hellman(&PublicKey::from(*server_pk));
+        if !shared.was_contributory() {
+            return Err(Error::Message(
+                "non-contributory X25519 shared secret".to_string(),
+            ));
+        }
         let req_key = derive_key(shared.as_bytes(), HTTP_REQ_DST);
         let nonce_bytes = rng::random_bytes::<12>()?;
         let cipher = ChaCha20Poly1305::new_from_slice(&req_key)

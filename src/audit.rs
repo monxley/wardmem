@@ -1,10 +1,12 @@
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::fsutil::{set_private, FileLock};
 use crate::hash::{genesis_hash, hash_chain};
 use crate::types::TrustLevel;
 use crate::vault::Note;
@@ -51,9 +53,26 @@ pub struct AuditAppend<'a> {
     pub rule_ids: &'a [String],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
+struct TailState {
+    seq: u64,
+    head_hash: String,
+    offset: u64,
+}
+
+#[derive(Debug)]
 pub struct AuditLog {
     path: PathBuf,
+    tail: Mutex<TailState>,
+}
+
+impl Clone for AuditLog {
+    fn clone(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            tail: Mutex::new(self.tail.lock().map(|g| g.clone()).unwrap_or_default()),
+        }
+    }
 }
 
 impl AuditLog {
@@ -65,39 +84,59 @@ impl AuditLog {
         if !path.exists() {
             fs::write(&path, b"")?;
         }
-        Ok(Self { path })
+        set_private(&path)?;
+        let log = Self {
+            path,
+            tail: Mutex::new(TailState {
+                seq: 0,
+                head_hash: genesis_hash(),
+                offset: 0,
+            }),
+        };
+        log.refresh_tail()?;
+        Ok(log)
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    pub fn read_all(&self) -> Result<Vec<AuditEntry>> {
-        let file = fs::File::open(&self.path)?;
-        let reader = BufReader::new(file);
-        let mut entries = Vec::new();
-        for (idx, line) in reader.lines().enumerate() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let entry: AuditEntry =
-                serde_json::from_str(&line).map_err(|e| Error::AuditCorrupt {
-                    seq: (idx as u64) + 1,
-                    reason: format!("invalid json: {e}"),
-                })?;
-            entries.push(entry);
-        }
-        Ok(entries)
+    fn lock_path(&self) -> PathBuf {
+        self.path.with_extension("jsonl.lock")
     }
 
-    pub fn append(&self, draft: AuditAppend<'_>) -> Result<AuditEntry> {
-        let existing = self.read_all()?;
-        let seq = existing.last().map(|e| e.seq + 1).unwrap_or(1);
-        let prev_hash = existing
+    fn refresh_tail(&self) -> Result<TailState> {
+        let meta = fs::metadata(&self.path)?;
+        let size = meta.len();
+        let mut tail = self.tail.lock().unwrap_or_else(|e| e.into_inner());
+        if tail.offset == size && (tail.seq > 0 || size == 0) {
+            return Ok(tail.clone());
+        }
+        let entries = read_all_unlocked(&self.path)?;
+        tail.seq = entries.last().map(|e| e.seq).unwrap_or(0);
+        tail.head_hash = entries
             .last()
             .map(|e| e.entry_hash.clone())
             .unwrap_or_else(genesis_hash);
+        tail.offset = size;
+        Ok(tail.clone())
+    }
+
+    pub fn read_all(&self) -> Result<Vec<AuditEntry>> {
+        let _lock = FileLock::exclusive(&self.lock_path())?;
+        read_all_unlocked(&self.path)
+    }
+
+    pub fn last_hash(&self) -> Result<String> {
+        let _lock = FileLock::exclusive(&self.lock_path())?;
+        Ok(self.refresh_tail()?.head_hash)
+    }
+
+    pub fn append(&self, draft: AuditAppend<'_>) -> Result<AuditEntry> {
+        let _lock = FileLock::exclusive(&self.lock_path())?;
+        let tail = self.refresh_tail()?;
+        let seq = tail.seq + 1;
+        let prev_hash = tail.head_hash;
 
         let mut entry = AuditEntry {
             seq,
@@ -118,8 +157,33 @@ impl AuditLog {
         serde_json::to_writer(&mut file, &entry)?;
         file.write_all(b"\n")?;
         file.flush()?;
+        file.sync_all()?;
+        set_private(&self.path)?;
+
+        let mut cached = self.tail.lock().unwrap_or_else(|e| e.into_inner());
+        cached.seq = entry.seq;
+        cached.head_hash = entry.entry_hash.clone();
+        cached.offset = file.seek(SeekFrom::End(0)).unwrap_or(cached.offset);
         Ok(entry)
     }
+}
+
+fn read_all_unlocked(path: &Path) -> Result<Vec<AuditEntry>> {
+    let file = fs::File::open(path)?;
+    let reader = BufReader::new(file);
+    let mut entries = Vec::new();
+    for (idx, line) in reader.lines().enumerate() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry: AuditEntry = serde_json::from_str(&line).map_err(|e| Error::AuditCorrupt {
+            seq: (idx as u64) + 1,
+            reason: format!("invalid json: {e}"),
+        })?;
+        entries.push(entry);
+    }
+    Ok(entries)
 }
 
 pub fn canonical_record(entry: &AuditEntry) -> Result<Vec<u8>> {
@@ -195,15 +259,41 @@ pub fn verify_journal(entries: &[AuditEntry]) -> VerifyReport {
     }
 }
 
+fn latest_by_id(entries: &[AuditEntry]) -> std::collections::HashMap<String, &AuditEntry> {
+    let mut latest = std::collections::HashMap::new();
+    for entry in entries {
+        if entry.id.is_empty() {
+            continue;
+        }
+        latest.insert(entry.id.clone(), entry);
+    }
+    latest
+}
+
+fn expects_live_file(op: &str) -> bool {
+    matches!(
+        op,
+        "write" | "supersede" | "sync" | "promote" | "consolidate" | "revoke" | "retract"
+    )
+}
+
 pub fn verify_notes(entries: &[AuditEntry], notes: &[(String, Note)]) -> VerifyReport {
     let journal = verify_journal(entries);
     if !journal.ok {
         return journal;
     }
 
+    let latest = latest_by_id(entries);
+    let mut seen = std::collections::HashSet::new();
+
     for (id, note) in notes {
-        let Some(entry) = entries.iter().rev().find(|e| e.id == *id) else {
-            continue;
+        seen.insert(id.clone());
+        let Some(entry) = latest.get(id) else {
+            return fail(
+                entries,
+                0,
+                format!("injected markdown file for id {id} has no audit record"),
+            );
         };
         match note.content_hash() {
             Ok(actual) => {
@@ -227,6 +317,16 @@ pub fn verify_notes(entries: &[AuditEntry], notes: &[(String, Note)]) -> VerifyR
             Err(err) => {
                 return fail(entries, entry.seq, err.to_string());
             }
+        }
+    }
+
+    for (id, entry) in &latest {
+        if expects_live_file(&entry.op) && !seen.contains(id) {
+            return fail(
+                entries,
+                entry.seq,
+                format!("missing markdown file for audited id {id}"),
+            );
         }
     }
 

@@ -10,7 +10,7 @@ Markdown notes stay the source of truth. SQLite FTS5 is a rebuildable index. Eve
 
 ## Status
 
-**v0.5.2** is a bugfix release for loopback HTTP MCP shutdown and the optional SSH-tunnel stdio bridge. v0.5.1 remains the previous security hotfix on top of v0.5.0. v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1 (`4096`-byte cells, VOPRF, Noise_NK), v0.3 Memory Engine, v0.4 sync/ops, and v0.5 metrics stay backward compatible.
+**v0.6.0** is a correctness, cryptography, and operations release on top of v0.5.2. v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1 (`4096`-byte cells, VOPRF, Noise_NK), v0.3 Memory Engine, v0.4 sync/ops, and v0.5 metrics stay backward compatible. Historical `dag_hash` values written by v0.3–v0.5 remain accepted on verify and sync.
 
 - Markdown notes with YAML frontmatter and a rebuildable SQLite FTS5 index
 - Secret/PII, prompt-injection, and Unicode write guards
@@ -24,6 +24,7 @@ Markdown notes stay the source of truth. SQLite FTS5 is a rebuildable index. Eve
 - **v0.5:** Bhattacharyya fidelity and L1 trace distance, 4-state trust channels, consolidation rollback gate, anomaly quarantine with `anomaly_score`, scoped `memory_verify`, `wardmem audit-leakage`, `wardmem backup --verify`
 - **v0.5.1:** hash-verified namespace-confined sync, local trust downgrade for remote notes, PQNoise-bound sync sessions with sequenced AEAD frames, UTF-8-safe snippets, independent 384-bit sketches, and mixed-state PSD entropy
 - **v0.5.2:** graceful HTTP MCP shutdown on `SIGTERM`/`SIGINT`, stale session `404` after restart, and a self-healing SSH-tunnel stdio bridge in `contrib/wardmem_bridge.py`
+- **v0.6.0:** durable revoke/retract tombstones across `reindex`, filesystem reconciliation in `verify`, RFC 6962 Merkle trees, length-prefixed `dag_hash`, sequenced PQNoise AEAD, unbiased SimHash, persisted anomaly baselines, SQLite online backup, `doctor --json`, token revoke/rotate, and `SIGHUP` reload
 
 Timestamps use [`jiff`](https://crates.io/crates/jiff). Direct and optional `chrono` dependencies were removed so [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543) no longer matches this lockfile. The advisory lists no patched `chrono` release.
 
@@ -67,6 +68,8 @@ wardmem verify --vault ./vault --data-dir ./data
 wardmem reindex --vault ./vault --data-dir ./data
 wardmem import-obsidian --src ./obsidian --vault ./vault --data-dir ./data --namespace notes
 wardmem token add --data-dir ./data --client-id local --namespace notes --capability read --capability propose
+wardmem token rotate --data-dir ./data --client-id local --namespace notes --capability read --capability propose
+wardmem token revoke --data-dir ./data --client-id local
 wardmem promote --vault ./vault --data-dir ./data --id <id> --to verified --reason reviewed
 wardmem revoke --vault ./vault --data-dir ./data --id <id> --reason obsolete
 wardmem retract --vault ./vault --data-dir ./data --id <id> --reason poisoned
@@ -86,6 +89,8 @@ wardmem fleet --vault ./vault --data-dir ./data --health --config ./fleet.json
 wardmem --version
 wardmem audit-leakage --vault ./vault --data-dir ./data --threshold 0.02
 wardmem backup --vault ./vault --data-dir ./data --out ./wardmem.wmbak --verify
+wardmem doctor --vault ./vault --data-dir ./data --json
+wardmem verify --vault ./vault --data-dir ./data --json
 ```
 
 `token add` reads a token from `--token-env`, stdin, or generates one and prints it once. Plaintext tokens are never stored.
@@ -779,6 +784,12 @@ examples/           Caddyfile, systemd unit, wardgate policy, bench
 | Item | Scope | Status |
 |---|---|---|
 | HTTP MCP shutdown and SSH-tunnel bridge | Graceful `SIGTERM`/`SIGINT` drain, stale session `404` after restart, self-healing stdio bridge | Released |
+
+### v0.6.0
+
+| Item | Scope | Status |
+|---|---|---|
+| Correctness, crypto, ops, retrieval math | Tombstone-preserving reindex, verify FS reconciliation, RFC 6962 Merkle, sequenced PQNoise, unbiased SimHash, doctor/backup/ACL hardening | Pending merge |
 
 Architecture details: [`docs/RFC-v0.1.md`](docs/RFC-v0.1.md), [`docs/AMCP-1.md`](docs/AMCP-1.md), [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md).
 
