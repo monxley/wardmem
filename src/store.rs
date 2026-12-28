@@ -55,6 +55,9 @@ impl StoreConfig {
 
 #[derive(Debug, Clone)]
 pub struct WriteRequest {
+    pub author: Option<String>,
+    pub purpose: Option<String>,
+    pub local_time: Option<String>,
     pub namespace: String,
     pub title: String,
     pub body: String,
@@ -94,6 +97,9 @@ impl WriteRequest {
     ) -> Self {
         Self {
             namespace: namespace.into(),
+            author: None,
+            purpose: None,
+            local_time: None,
             title: title.into(),
             body: body.into(),
             tags: Vec::new(),
@@ -274,8 +280,12 @@ impl MemoryStore {
     }
 
     fn write_as(&mut self, principal: &Principal, mut req: WriteRequest) -> Result<WriteResult> {
-        validate_namespace(&req.namespace)?;
-        authorize_namespace(principal, Some(&req.namespace))?;
+        self.check_policy(principal, Some(&req.namespace), Some(req.origin_kind))?;
+        crate::index::validate_attribution(
+            req.author.as_deref(),
+            req.purpose.as_deref(),
+            req.local_time.as_deref(),
+        )?;
         if req.write_verified {
             require(principal, Capability::WriteVerified)?;
         } else if !principal.has(Capability::Propose) && !principal.has(Capability::WriteVerified) {
@@ -293,7 +303,7 @@ impl MemoryStore {
         }
 
         if req.supersedes.is_none() {
-            if let Some(existing) = self.find_idempotent(&req.namespace, &req.title, &req.body)? {
+            if let Some(existing) = self.find_idempotent(&req)? {
                 return Ok(existing);
             }
         }
@@ -321,7 +331,7 @@ impl MemoryStore {
         }
 
         let mut revision = 1u32;
-        let mut supersedes = req.supersedes.clone();
+        let supersedes = req.supersedes.clone();
         if let Some(prev_id) = &req.supersedes {
             let previous = match self.load_note_by_id(prev_id) {
                 Ok(note) => note,
@@ -424,6 +434,15 @@ impl MemoryStore {
         note.set_str("namespace", req.namespace.clone());
         note.set_str("title", req.title.clone());
         note.set_tags(&req.tags);
+        for (key, value) in [
+            ("author", &req.author),
+            ("purpose", &req.purpose),
+            ("local_time", &req.local_time),
+        ] {
+            if let Some(value) = value {
+                note.set_str(key, value.clone());
+            }
+        }
         note.set_str("date", date.clone());
         if let Some(agent) = &req.agent {
             note.set_str("agent", agent.clone());
@@ -555,6 +574,13 @@ impl MemoryStore {
                 BeliefDecision::Accept => {}
                 BeliefDecision::Revise { superseded } => {
                     for prev in superseded {
+                        // Explicit replacements are evaluated at the reader's trust threshold.
+                        if supersedes.as_ref() == Some(&prev)
+                            || belief_state != BeliefState::Active
+                            || req.valid_to.is_some()
+                        {
+                            continue;
+                        }
                         self.index.set_valid_to(&prev, &valid_from)?;
                         if let Ok(ns) = self.ns_indexes.ensure(&req.namespace) {
                             let _ = ns.set_valid_to(&prev, &valid_from);
@@ -630,11 +656,14 @@ impl MemoryStore {
             )?;
         }
         let _ = self.index.checkpoint_wal();
-        if let Some(prev_id) = supersedes.take() {
-            // Index-only valid_to keeps historical Markdown immutable.
-            self.index.set_valid_to(&prev_id, &valid_from)?;
+        if let Some(prev_id) = supersedes.filter(|_| {
+            belief_state == BeliefState::Active
+                && trust != TrustLevel::Quarantined
+                && req.valid_to.is_none()
+        }) {
+            self.index.set_superseded_at(&prev_id, &valid_from)?;
             if let Some(ns) = self.ns_indexes.get_mut(&req.namespace) {
-                ns.set_valid_to(&prev_id, &valid_from)?;
+                ns.set_superseded_at(&prev_id, &valid_from)?;
             }
         }
         if !conflict_peers.is_empty() {
@@ -692,6 +721,169 @@ impl MemoryStore {
         Ok(note)
     }
 
+    fn check_policy(
+        &self,
+        principal: &Principal,
+        namespace: Option<&str>,
+        origin: Option<OriginKind>,
+    ) -> Result<()> {
+        let origins = self.policy.allowed_origin_kinds.get(&principal.client_id);
+        let reason = if namespace.is_some_and(|ns| !principal.allows_namespace(ns)) {
+            "namespace denied"
+        } else if origins
+            .zip(origin)
+            .is_some_and(|(allowed, value)| !allowed.contains(&value))
+        {
+            "origin_kind denied"
+        } else {
+            if let Some(ns) = namespace {
+                validate_namespace(ns)?;
+            }
+            return Ok(());
+        };
+        let mut allowed_namespaces = principal.namespaces.clone();
+        allowed_namespaces.sort();
+        allowed_namespaces.dedup();
+        let mut allowed_origin_kinds = origins.map_or_else(
+            || vec!["*".to_owned()],
+            |values| {
+                values
+                    .iter()
+                    .map(|value| value.as_str().to_owned())
+                    .collect::<Vec<_>>()
+            },
+        );
+        allowed_origin_kinds.sort();
+        allowed_origin_kinds.dedup();
+        Err(Error::UnauthorizedPolicy {
+            reason,
+            allowed_namespaces,
+            allowed_origin_kinds,
+        })
+    }
+
+    pub fn active_rules_digest(
+        &self,
+        principal: &Principal,
+        namespace: &str,
+        min_trust: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<serde_json::Value> {
+        use serde_json::json;
+        use std::cmp::Reverse;
+        require(principal, Capability::Read)?;
+        self.check_policy(principal, Some(namespace), None)?;
+        let min_trust = TrustLevel::parse(min_trust.unwrap_or("agent_draft"))?;
+        let query = SearchQuery {
+            namespace: Some(namespace.to_owned()),
+            min_trust,
+            ..Default::default()
+        };
+        let mut notes = self
+            .index
+            .candidates(&query)?
+            .into_iter()
+            .filter(|n| {
+                n.belief_state == "ACTIVE"
+                    && n.trust_level != TrustLevel::Quarantined
+                    && n.trust_level.meets_min(min_trust)
+            })
+            .map(|n| {
+                let priority = n
+                    .tag_list
+                    .iter()
+                    .filter_map(|t| t.strip_prefix("priority:")?.parse::<i64>().ok())
+                    .max()
+                    .unwrap_or_default();
+                (n, priority)
+            })
+            .collect::<Vec<_>>();
+        notes.sort_by(|(a, pa), (b, pb)| {
+            (
+                Reverse(a.pinned),
+                Reverse(pa),
+                Reverse(&a.recorded_at),
+                &a.id,
+            )
+                .cmp(&(
+                    Reverse(b.pinned),
+                    Reverse(pb),
+                    Reverse(&b.recorded_at),
+                    &b.id,
+                ))
+        });
+        let total_active = notes.len();
+        let mut hasher = blake3::Hasher::new_derive_key("wardmem.active_rules_digest.v1");
+        let mut rules = Vec::new();
+        for (n, priority) in notes.into_iter().take(limit.unwrap_or(50).clamp(1, 200)) {
+            for field in [
+                namespace,
+                &n.id,
+                &n.hash,
+                &priority.to_string(),
+                n.recorded_at.as_deref().unwrap_or_default(),
+                n.trust_level.as_str(),
+            ] {
+                hasher.update(&(field.len() as u64).to_le_bytes());
+                hasher.update(field.as_bytes());
+            }
+            rules.push(json!({
+                "namespace": namespace, "id": n.id, "title": n.title, "body": n.body,
+                "tags": n.tag_list, "priority": priority, "pinned": n.pinned,
+                "recorded_at": n.recorded_at, "trust_level": n.trust_level,
+                "hash": n.hash, "supersedes": n.supersedes,
+                "author": n.author, "purpose": n.purpose, "local_time": n.local_time,
+            }));
+        }
+        Ok(json!({
+            "namespace": namespace,
+            "rules_version": format!("blake3:{}", hasher.finalize().to_hex()),
+            "total_active": total_active, "count": rules.len(), "rules": rules,
+        }))
+    }
+
+    pub fn changes_since(
+        &self,
+        principal: &Principal,
+        cursor: Option<u64>,
+        namespace: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<serde_json::Value> {
+        use serde_json::json;
+        require(principal, Capability::Read)?;
+        self.check_policy(principal, namespace, None)?;
+        let limit = limit.unwrap_or(50).clamp(1, 200);
+        let cursor = cursor.unwrap_or_default();
+        let mut entries = self.audit.visible_after(cursor, limit + 1, |entry| {
+            entry_visible(principal, namespace, &entry.namespace)
+        })?;
+        let has_more = entries.len() > limit;
+        entries.truncate(limit);
+        let next_cursor = entries.last().map_or(cursor, |entry| entry.seq);
+        let mut changes = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let note = self
+                .index
+                .get(&entry.id)?
+                .filter(|n| n.namespace == entry.namespace);
+            let n = note.as_ref();
+            changes.push(json!({
+                "seq": entry.seq, "op": entry.op, "id": entry.id, "namespace": entry.namespace,
+                "title": n.map(|v| &v.title),
+                "recorded_at": n.and_then(|v| v.recorded_at.as_ref()).unwrap_or(&entry.ts),
+                "hash": entry.content_hash, "trust_level": entry.trust_level,
+                "supersedes": n.and_then(|v| v.supersedes.as_ref()),
+                "author": n.and_then(|v| v.author.as_ref()),
+                "purpose": n.and_then(|v| v.purpose.as_ref()),
+                "local_time": n.and_then(|v| v.local_time.as_ref()),
+            }));
+        }
+        Ok(json!({
+            "cursor": cursor, "next_cursor": next_cursor,
+            "has_more": has_more, "changes": changes,
+        }))
+    }
+
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>> {
         self.hybrid_search(query, None, None)
     }
@@ -707,7 +899,7 @@ impl MemoryStore {
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<SearchHit>> {
         require(principal, Capability::Read)?;
-        authorize_namespace(principal, query.namespace.as_deref())?;
+        self.check_policy(principal, query.namespace.as_deref(), None)?;
         if query.include_quarantined && !principal.has(Capability::Promote) {
             return Err(Error::Unauthorized);
         }
@@ -919,8 +1111,14 @@ impl MemoryStore {
         req.expected_hash = note.get_str("hash");
         req.write_verified = to == TrustLevel::Verified;
         req.tags = note.tags();
+        req.author = note.get_str("author");
+        req.purpose = note.get_str("purpose");
+        req.local_time = note.get_str("local_time");
         req.force_trust = Some(to);
-        self.write_as(principal, req)
+        self.write_as(principal, req).map_err(|err| match err {
+            Error::UnauthorizedPolicy { .. } => Error::Unauthorized,
+            other => other,
+        })
     }
 
     pub fn revoke(&mut self, principal: &Principal, id: &str, _reason: &str) -> Result<()> {
@@ -1231,6 +1429,7 @@ impl MemoryStore {
                 continue;
             }
             if note.valid_to.is_some()
+                || note.superseded_at.is_some()
                 || note.belief_state == BeliefState::Retracted.as_str()
                 || note.trust_level == TrustLevel::Quarantined
             {
@@ -1303,10 +1502,14 @@ impl MemoryStore {
             let Some(note) = notes.iter().find(|note| note.id == *id) else {
                 continue;
             };
-            if !fact_visible_as_of(note.valid_from.as_deref(), note.valid_to.as_deref(), &as_of) {
+            // The index has already checked closure and supersession for this query.
+            if !fact_visible_as_of(note.valid_from.as_deref(), None, &as_of) {
                 continue;
             }
-            if !query.include_quarantined && note.trust_level == TrustLevel::Quarantined {
+            if !query.include_quarantined
+                && (note.trust_level == TrustLevel::Quarantined
+                    || note.belief_state == BeliefState::Quarantined.as_str())
+            {
                 continue;
             }
             if !note.trust_level.meets_min(query.min_trust) {
@@ -1344,7 +1547,10 @@ impl MemoryStore {
                     trust_level: note.trust_level,
                     score: item.score,
                     valid_from: note.valid_from.clone(),
-                    valid_to: note.valid_to.clone(),
+                    valid_to: query.result_end(note.valid_to.clone(), note.superseded_at.clone()),
+                    author: note.author.clone(),
+                    purpose: note.purpose.clone(),
+                    local_time: note.local_time.clone(),
                 });
             }
         }
@@ -1356,25 +1562,10 @@ impl MemoryStore {
         query: &SearchQuery,
         allowed_namespaces: Option<&[String]>,
     ) -> Result<Vec<crate::index::IndexedNote>> {
-        let mut notes = Vec::new();
-        if let Some(namespace) = &query.namespace {
-            if let Some(index) = self.ns_indexes.get(namespace) {
-                notes = index.all_notes()?;
-            }
+        let mut notes = self.index.candidates(query)?;
+        if let Some(allowed) = allowed_namespaces {
+            notes.retain(|note| allowed.iter().any(|ns| ns == "*" || ns == &note.namespace));
         }
-        if notes.is_empty() {
-            notes = self.index.all_notes()?;
-        }
-        notes.retain(|note| {
-            query
-                .namespace
-                .as_ref()
-                .map(|ns| note.namespace == *ns)
-                .unwrap_or(true)
-                && allowed_namespaces
-                    .map(|allowed| allowed.iter().any(|ns| ns == "*" || ns == &note.namespace))
-                    .unwrap_or(true)
-        });
         Ok(notes)
     }
 
@@ -1387,7 +1578,10 @@ impl MemoryStore {
         if let Some(indexed) = indexed {
             if !fact_visible_as_of(
                 indexed.valid_from.as_deref(),
-                indexed.valid_to.as_deref(),
+                indexed
+                    .valid_to
+                    .as_deref()
+                    .or(indexed.superseded_at.as_deref()),
                 as_of,
             ) {
                 return Err(Error::NotFound(id.to_string()));
@@ -1405,6 +1599,11 @@ impl MemoryStore {
         limit: usize,
         as_of: Option<&str>,
     ) -> Result<Vec<AuditEntry>> {
+        if let Some(id) = id {
+            require(principal, Capability::Read)?;
+            authorize_namespace(principal, namespace)?;
+            self.indexed_as(principal, id)?;
+        }
         let mut entries = self.history_as_filtered(principal, id, namespace, since_seq, limit)?;
         if let Some(as_of) = as_of {
             let as_of = crate::clock::normalize_timestamp(as_of);
@@ -1495,6 +1694,7 @@ impl MemoryStore {
                 include_quarantined: false,
                 as_of: None,
                 limit: 50,
+                ..Default::default()
             },
         )?;
         let mut candidates = Vec::new();
@@ -1950,18 +2150,17 @@ impl MemoryStore {
         }
     }
 
-    fn find_idempotent(
-        &self,
-        namespace: &str,
-        title: &str,
-        body: &str,
-    ) -> Result<Option<WriteResult>> {
-        let fingerprint = content_fingerprint(namespace, title, body);
-        for note in self.index.all_notes()? {
-            if note.namespace != namespace {
-                continue;
-            }
-            if note.valid_to.is_some() {
+    fn find_idempotent(&self, req: &WriteRequest) -> Result<Option<WriteResult>> {
+        let namespace = &req.namespace;
+        let fingerprint = content_fingerprint(namespace, &req.title, &req.body);
+        for note in self.index.candidates(&SearchQuery {
+            namespace: Some(namespace.clone()),
+            ..Default::default()
+        })? {
+            if note.author != req.author
+                || note.purpose != req.purpose
+                || note.local_time != req.local_time
+            {
                 continue;
             }
             let loaded = self.load_note_by_id(&note.id)?;

@@ -62,6 +62,7 @@ fn reindex_preserves_revoke_and_retract_tombstones() {
             include_quarantined: true,
             as_of: None,
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     let ids: Vec<_> = hits.iter().map(|hit| hit.id.as_str()).collect();

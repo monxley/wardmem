@@ -54,6 +54,7 @@ fn main() {
             include_quarantined: false,
             as_of: None,
             limit: 10,
+            ..Default::default()
         };
         let started = Instant::now();
         let hits = store.search(&query).expect("search");

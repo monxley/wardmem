@@ -9,13 +9,13 @@ use wardmem::vault::{read_note, Note};
 fn frontmatter_roundtrip_preserves_unknown_keys_tags_date_agent_and_wikilinks() {
     let raw = r#"---
 tags:
-  - borisoff
+  - team-a
   - решение
 date: 2026-12-25
 agent: research-agent
 custom_owner_field: keep-me
 id: 01JK3Q9V6M7Y3Z8N2P4R5T6W7X
-namespace: borisoff
+namespace: team-a
 title: Короткий заголовок
 trust_level: agent_draft
 origin_kind: agent
@@ -30,7 +30,7 @@ origin_kind: agent
     assert!(note.has_frontmatter);
     assert_eq!(
         note.tags(),
-        vec!["borisoff".to_string(), "решение".to_string()]
+        vec!["team-a".to_string(), "решение".to_string()]
     );
     assert_eq!(note.get_str("date").as_deref(), Some("2026-12-25"));
     assert_eq!(note.get_str("agent").as_deref(), Some("research-agent"));

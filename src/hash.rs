@@ -24,9 +24,14 @@ pub fn canonical_note_bytes(frontmatter: &Mapping, body: &str) -> Result<Vec<u8>
         .filter(|k| k != "hash" && k != "prev_hash" && k != "dag_hash")
         .collect();
 
+    // These keys used to be custom metadata. Preserve their original hash order.
+    let position = |key: &str| match key {
+        "author" | "purpose" | "local_time" => None,
+        _ => KNOWN_KEYS.iter().position(|k| *k == key),
+    };
     keys.sort_by(|a, b| {
-        let ai = KNOWN_KEYS.iter().position(|k| k == a);
-        let bi = KNOWN_KEYS.iter().position(|k| k == b);
+        let ai = position(a);
+        let bi = position(b);
         match (ai, bi) {
             (Some(i), Some(j)) => i.cmp(&j),
             (Some(_), None) => std::cmp::Ordering::Less,

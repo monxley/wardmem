@@ -384,6 +384,7 @@ impl AmcpEngine {
                 include_quarantined: false,
                 as_of: None,
                 limit,
+                ..Default::default()
             },
             Some(deadline),
         ) {

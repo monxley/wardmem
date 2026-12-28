@@ -30,6 +30,7 @@ fn search(store: &MemoryStore, namespace: &str, query: &str) -> Vec<wardmem::Sea
             include_quarantined: true,
             as_of: None,
             limit: 10,
+            ..Default::default()
         })
         .expect("search")
 }
@@ -58,9 +59,9 @@ fn cyrillic_search_with_odd_ascii_prefix_does_not_panic() {
         "я".repeat(30)
     );
     env.store
-        .write(draft_write("borisoff", "Cyrillic odd prefix", &body))
+        .write(draft_write("team-a", "Cyrillic odd prefix", &body))
         .unwrap();
-    let hits = search(&env.store, "borisoff", "МАРКЕР");
+    let hits = search(&env.store, "team-a", "МАРКЕР");
     assert_eq!(hits.len(), 1);
     assert!(hits[0].snippet.contains("МАРКЕР") || hits[0].snippet.contains("маркер"));
     assert!(std::str::from_utf8(hits[0].snippet.as_bytes()).is_ok());
@@ -80,8 +81,8 @@ fn search_and_pack_survive_emoji_and_length_changing_case_fold() {
         ),
         (
             "Dotted capital",
-            "prefix İstanbul and more trailing context after the match so truncation still happens around a length-changing lowercase.".to_string(),
-            "İstanbul",
+            "prefix İnventory and more trailing context after the match so truncation still happens around a length-changing lowercase.".to_string(),
+            "İnventory",
         ),
         (
             "Sharp s",
@@ -90,19 +91,17 @@ fn search_and_pack_survive_emoji_and_length_changing_case_fold() {
         ),
     ];
     for (title, body, _) in &samples {
-        env.store
-            .write(draft_write("borisoff", title, body))
-            .unwrap();
+        env.store.write(draft_write("team-a", title, body)).unwrap();
     }
     for (title, _, query) in &samples {
-        let hits = search(&env.store, "borisoff", query);
+        let hits = search(&env.store, "team-a", query);
         assert!(
             hits.iter().any(|hit| hit.title == *title),
             "missing search hit for {title} / {query}"
         );
         let packed = env
             .store
-            .pack_as(&Principal::local_owner(), query, Some("borisoff"), 400)
+            .pack_as(&Principal::local_owner(), query, Some("team-a"), 400)
             .unwrap();
         assert!(
             packed.facts.iter().any(|fact| fact.title == *title) || !packed.facts.is_empty(),
@@ -122,11 +121,11 @@ fn pack_as_cyrillic_odd_ascii_prefix_does_not_panic() {
         "я".repeat(20)
     );
     env.store
-        .write(draft_write("borisoff", "Pack cyrillic", &body))
+        .write(draft_write("team-a", "Pack cyrillic", &body))
         .unwrap();
     let packed = env
         .store
-        .pack_as(&Principal::local_owner(), "ПАКЕТ", Some("borisoff"), 400)
+        .pack_as(&Principal::local_owner(), "ПАКЕТ", Some("team-a"), 400)
         .unwrap();
     assert!(!packed.facts.is_empty());
     assert!(packed.facts[0].snippet.contains("ПАКЕТ") || packed.facts[0].snippet.contains("пакет"));
@@ -142,7 +141,7 @@ fn apply_synced_markdown_rejects_tampered_body_and_forged_verified() {
     let mut store_a = open_store(&vault_a, &data_a);
     let written = store_a
         .write(owner_write(
-            "borisoff",
+            "team-a",
             "Verified origin",
             "original verified body",
         ))
@@ -155,7 +154,7 @@ fn apply_synced_markdown_rejects_tampered_body_and_forged_verified() {
     let mut store_b = open_store(&vault_b, &data_b);
     let tampered = markdown.replace("original verified body", "tampered remote body");
     let err = store_b
-        .apply_synced_markdown("borisoff", &written.path, &tampered)
+        .apply_synced_markdown("team-a", &written.path, &tampered)
         .unwrap_err();
     assert!(
         err.to_string().to_lowercase().contains("hash"),
@@ -163,7 +162,7 @@ fn apply_synced_markdown_rejects_tampered_body_and_forged_verified() {
     );
 
     store_b
-        .apply_synced_markdown("borisoff", &written.path, &markdown)
+        .apply_synced_markdown("team-a", &written.path, &markdown)
         .unwrap();
     let indexed = store_b
         .indexed_notes()
@@ -201,13 +200,13 @@ fn apply_synced_markdown_rejects_cross_namespace_and_parent_paths() {
     let data_b = tmp.path().join("data-b");
     let mut store_a = open_store(&vault_a, &data_a);
     let written = store_a
-        .write(draft_write("borisoff", "Planted", "cross namespace body"))
+        .write(draft_write("team-a", "Planted", "cross namespace body"))
         .unwrap();
     let markdown = store_a.note_markdown(&written.id).unwrap();
     let mut store_b = open_store(&vault_b, &data_b);
 
     let cross = store_b
-        .apply_synced_markdown("borisoff", Path::new("other-ns/planted.md"), &markdown)
+        .apply_synced_markdown("team-a", Path::new("other-ns/planted.md"), &markdown)
         .unwrap_err();
     assert!(
         cross.to_string().to_lowercase().contains("namespace")
@@ -217,7 +216,7 @@ fn apply_synced_markdown_rejects_cross_namespace_and_parent_paths() {
     assert!(!vault_b.join("other-ns/planted.md").exists());
 
     let parent = store_b
-        .apply_synced_markdown("borisoff", Path::new("borisoff/../escape.md"), &markdown)
+        .apply_synced_markdown("team-a", Path::new("team-a/../escape.md"), &markdown)
         .unwrap_err();
     assert!(
         parent.to_string().to_lowercase().contains("path")
@@ -226,7 +225,7 @@ fn apply_synced_markdown_rejects_cross_namespace_and_parent_paths() {
     );
 
     let absolute = store_b
-        .apply_synced_markdown("borisoff", Path::new("/tmp/abs.md"), &markdown)
+        .apply_synced_markdown("team-a", Path::new("/tmp/abs.md"), &markdown)
         .unwrap_err();
     assert!(
         absolute.to_string().to_lowercase().contains("path")
@@ -245,22 +244,18 @@ fn apply_synced_markdown_does_not_overwrite_local_note() {
     let data_b = tmp.path().join("data-b");
     let mut store_a = open_store(&vault_a, &data_a);
     let remote = store_a
-        .write(draft_write(
-            "borisoff",
-            "Collision",
-            "remote collision body",
-        ))
+        .write(draft_write("team-a", "Collision", "remote collision body"))
         .unwrap();
     let remote_md = store_a.note_markdown(&remote.id).unwrap();
 
     let mut store_b = open_store(&vault_b, &data_b);
     let local = store_b
-        .write(draft_write("borisoff", "Collision", "local collision body"))
+        .write(draft_write("team-a", "Collision", "local collision body"))
         .unwrap();
     let local_before = std::fs::read_to_string(vault_b.join(&local.path)).unwrap();
 
     store_b
-        .apply_synced_markdown("borisoff", &local.path, &remote_md)
+        .apply_synced_markdown("team-a", &local.path, &remote_md)
         .unwrap();
     let local_after = std::fs::read_to_string(vault_b.join(&local.path)).unwrap();
     assert_eq!(

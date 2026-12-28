@@ -13,10 +13,10 @@ fn stale_expected_hash_is_rejected() {
     let mut env = common::TestEnv::new();
     let first = env
         .store
-        .write(draft_write("borisoff", "Decision", "version one"))
+        .write(draft_write("team-a", "Decision", "version one"))
         .unwrap();
 
-    let mut req = draft_write("borisoff", "Decision", "version two");
+    let mut req = draft_write("team-a", "Decision", "version two");
     req.supersedes = Some(first.id.clone());
     req.expected_hash = Some("blake3:deadbeef".to_string());
     let err = env.store.write(req).unwrap_err();
@@ -29,13 +29,13 @@ fn stale_expected_hash_is_rejected() {
 #[test]
 fn supersedes_sets_valid_to_in_index_and_keeps_old_file() {
     let mut env = common::TestEnv::new();
-    let mut first_req = draft_write("borisoff", "Decision", "historical claim alpha");
+    let mut first_req = draft_write("team-a", "Decision", "historical claim alpha");
     first_req.valid_from = Some("2026-01-01T00:00:00Z".to_string());
     let first = env.store.write(first_req).unwrap();
     let old_path = env.vault.join(&first.path);
     let old_bytes = fs::read(&old_path).unwrap();
 
-    let mut second_req = draft_write("borisoff", "Decision", "current claim beta");
+    let mut second_req = draft_write("team-a", "Decision", "current claim beta");
     second_req.supersedes = Some(first.id.clone());
     second_req.expected_hash = Some(first.hash.clone());
     second_req.valid_from = Some("2026-06-01T00:00:00Z".to_string());
@@ -49,11 +49,12 @@ fn supersedes_sets_valid_to_in_index_and_keeps_old_file() {
         .store
         .search(&SearchQuery {
             query: "claim".to_string(),
-            namespace: Some("borisoff".to_string()),
+            namespace: Some("team-a".to_string()),
             min_trust: TrustLevel::AgentDraft,
             include_quarantined: false,
             as_of: Some("2026-07-01T00:00:00Z".to_string()),
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     let current_ids: Vec<_> = current.iter().map(|h| h.id.as_str()).collect();
@@ -64,11 +65,12 @@ fn supersedes_sets_valid_to_in_index_and_keeps_old_file() {
         .store
         .search(&SearchQuery {
             query: "claim".to_string(),
-            namespace: Some("borisoff".to_string()),
+            namespace: Some("team-a".to_string()),
             min_trust: TrustLevel::AgentDraft,
             include_quarantined: false,
             as_of: Some("2026-03-01T00:00:00Z".to_string()),
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     let historical_ids: Vec<_> = historical.iter().map(|h| h.id.as_str()).collect();
@@ -79,11 +81,11 @@ fn supersedes_sets_valid_to_in_index_and_keeps_old_file() {
 #[test]
 fn as_of_returns_historical_version_after_reindex() {
     let mut env = common::TestEnv::new();
-    let mut first_req = draft_write("borisoff", "Window", "old window text");
+    let mut first_req = draft_write("team-a", "Window", "old window text");
     first_req.valid_from = Some("2026-01-01T00:00:00Z".to_string());
     let first = env.store.write(first_req).unwrap();
 
-    let mut second = WriteRequest::new("borisoff", "Window", "new window text");
+    let mut second = WriteRequest::new("team-a", "Window", "new window text");
     second.origin_kind = OriginKind::Agent;
     second.trust_level = Some(TrustLevel::AgentDraft);
     second.supersedes = Some(first.id.clone());
@@ -101,6 +103,7 @@ fn as_of_returns_historical_version_after_reindex() {
             include_quarantined: false,
             as_of: Some("2026-02-01T00:00:00Z".to_string()),
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(historical.len(), 1);

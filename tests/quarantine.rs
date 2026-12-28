@@ -10,14 +10,10 @@ use common::draft_write;
 fn quarantined_notes_are_hidden_unless_explicitly_requested() {
     let mut env = common::TestEnv::new();
     env.store
-        .write(draft_write(
-            "borisoff",
-            "Trusted",
-            "visible pineapple token",
-        ))
+        .write(draft_write("team-a", "Trusted", "visible pineapple token"))
         .unwrap();
 
-    let mut quarantined = WriteRequest::new("borisoff", "Untrusted", "hidden pineapple token");
+    let mut quarantined = WriteRequest::new("team-a", "Untrusted", "hidden pineapple token");
     quarantined.origin_kind = OriginKind::Web;
     quarantined.source_ref = Some("https://example.invalid/page".to_string());
     let hidden = env.store.write(quarantined).unwrap();
@@ -27,11 +23,12 @@ fn quarantined_notes_are_hidden_unless_explicitly_requested() {
         .store
         .search(&SearchQuery {
             query: "pineapple".to_string(),
-            namespace: Some("borisoff".to_string()),
+            namespace: Some("team-a".to_string()),
             min_trust: TrustLevel::AgentDraft,
             include_quarantined: false,
             as_of: None,
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(default_hits.len(), 1);
@@ -41,11 +38,12 @@ fn quarantined_notes_are_hidden_unless_explicitly_requested() {
         .store
         .search(&SearchQuery {
             query: "pineapple".to_string(),
-            namespace: Some("borisoff".to_string()),
+            namespace: Some("team-a".to_string()),
             min_trust: TrustLevel::Quarantined,
             include_quarantined: true,
             as_of: None,
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(included.len(), 2);
@@ -70,6 +68,7 @@ fn namespace_filter_isolates_results() {
             include_quarantined: false,
             as_of: None,
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(hits.len(), 1);

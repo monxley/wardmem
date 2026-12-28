@@ -93,7 +93,22 @@ impl WardmemServer {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct DigestArgs {
+    namespace: String,
+    min_trust: Option<String>,
+    limit: Option<usize>,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ChangesArgs {
+    namespace: Option<String>,
+    cursor: Option<u64>,
+    limit: Option<usize>,
+}
+#[derive(Debug, Deserialize, JsonSchema)]
 struct SearchArgs {
+    include_superseded: Option<bool>,
+    author: Option<String>,
+    purpose: Option<String>,
     query: String,
     namespace: Option<String>,
     min_trust: Option<String>,
@@ -111,6 +126,9 @@ struct GetArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct WriteArgs {
+    author: Option<String>,
+    purpose: Option<String>,
+    local_time: Option<String>,
     namespace: String,
     title: String,
     body: String,
@@ -170,7 +188,49 @@ struct ExportArgs {
 #[tool_router]
 impl WardmemServer {
     #[tool(
-        description = "Search memory notes with FTS5 BM25 ranking",
+        description = "Return ordered active rules and a version digest. Minimum trust defaults to agent_draft. Limit defaults to 50 (1–200).",
+        annotations(read_only_hint = true)
+    )]
+    async fn active_rules_digest(
+        &self,
+        Parameters(args): Parameters<DigestArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let principal = self.principal_for(&ctx).await?;
+        match self.store.lock().await.active_rules_digest(
+            &principal,
+            &args.namespace,
+            args.min_trust.as_deref(),
+            args.limit,
+        ) {
+            Ok(value) => ok_json(value),
+            Err(err) => tool_store_error(err),
+        }
+    }
+
+    #[tool(
+        description = "List visible audit changes after cursor (default 0). Limit defaults to 50 (1–200).",
+        annotations(read_only_hint = true)
+    )]
+    async fn changes_since(
+        &self,
+        Parameters(args): Parameters<ChangesArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let principal = self.principal_for(&ctx).await?;
+        match self.store.lock().await.changes_since(
+            &principal,
+            args.cursor,
+            args.namespace.as_deref(),
+            args.limit,
+        ) {
+            Ok(value) => ok_json(value),
+            Err(err) => tool_store_error(err),
+        }
+    }
+
+    #[tool(
+        description = "Search current notes by default. Filter by exact author and literal purpose substring. Set include_superseded to include closed versions.",
         annotations(read_only_hint = true)
     )]
     async fn memory_search(
@@ -189,6 +249,9 @@ impl WardmemServer {
             &principal,
             SearchQuery {
                 query: args.query,
+                include_superseded: args.include_superseded,
+                author: args.author,
+                purpose: args.purpose,
                 namespace: args.namespace,
                 min_trust,
                 include_quarantined: args.include_quarantined.unwrap_or(false),
@@ -491,6 +554,9 @@ impl WardmemServer {
         let principal = self.principal_for(&ctx).await?;
         let origin = OriginKind::parse(&args.origin_kind).map_err(mcp_store_error)?;
         let mut req = WriteRequest::new(args.namespace, args.title, args.body);
+        req.author = args.author;
+        req.purpose = args.purpose;
+        req.local_time = args.local_time;
         req.tags = args.tags.unwrap_or_default();
         req.origin_kind = origin;
         req.source_ref = args.source_ref;
@@ -1053,7 +1119,8 @@ fn public_error(err: &Error) -> String {
         | Error::Yaml(_)
         | Error::Json(_)
         | Error::AuditCorrupt { .. } => "internal error".to_string(),
-        Error::InvalidNamespace(_)
+        Error::UnauthorizedPolicy { .. }
+        | Error::InvalidNamespace(_)
         | Error::InvalidTrust(_)
         | Error::InvalidOrigin(_)
         | Error::InvalidHash(_)
@@ -1076,6 +1143,9 @@ fn hits_json(hits: &[crate::index::SearchHit]) -> Vec<Value> {
                 "namespace": hit.namespace,
                 "title": hit.title,
                 "snippet": hit.snippet,
+                "author": hit.author,
+                "purpose": hit.purpose,
+                "local_time": hit.local_time,
                 "trust_level": hit.trust_level.as_str(),
                 "score": hit.score,
                 "valid_from": hit.valid_from,
@@ -1092,6 +1162,9 @@ fn note_json(note: &Note) -> Value {
         "title": note.title(),
         "body": note.body,
         "tags": note.tags(),
+        "author": note.get_str("author"),
+        "purpose": note.get_str("purpose"),
+        "local_time": note.get_str("local_time"),
         "trust_level": note.trust_level().as_str(),
         "origin_kind": note.origin_kind().as_str(),
         "source_agent": note.get_str("source_agent").or_else(|| note.get_str("agent")),

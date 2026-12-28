@@ -122,8 +122,10 @@ fn stdio_tools_cover_search_promote_history_verify_export_and_secrets() {
     let mut client = StdioClient::spawn(&vault, &data, &export_root);
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 14);
     let readonly = [
+        "active_rules_digest",
+        "changes_since",
         "memory_search",
         "memory_get",
         "memory_history",
@@ -145,7 +147,7 @@ fn stdio_tools_cover_search_promote_history_verify_export_and_secrets() {
     let proposed = client.call(
         "memory_propose",
         json!({
-            "namespace": "borisoff",
+            "namespace": "team-a",
             "title": "Web note",
             "body": "quarantine mango token",
             "origin_kind": "web",
@@ -157,7 +159,7 @@ fn stdio_tools_cover_search_promote_history_verify_export_and_secrets() {
 
     let hidden = client.call(
         "memory_search",
-        json!({"query": "mango", "namespace": "borisoff"}),
+        json!({"query": "mango", "namespace": "team-a"}),
     );
     assert!(hidden["hits"].as_array().unwrap().is_empty());
 
@@ -170,7 +172,7 @@ fn stdio_tools_cover_search_promote_history_verify_export_and_secrets() {
 
     let visible = client.call(
         "memory_search",
-        json!({"query": "mango", "namespace": "borisoff"}),
+        json!({"query": "mango", "namespace": "team-a"}),
     );
     assert_eq!(visible["hits"].as_array().unwrap().len(), 1);
 
@@ -181,7 +183,7 @@ fn stdio_tools_cover_search_promote_history_verify_export_and_secrets() {
     assert_eq!(got["origin_kind"], "owner");
     assert!(!got["supersedes_chain"].as_array().unwrap().is_empty());
 
-    let history = client.call("memory_history", json!({"namespace": "borisoff"}));
+    let history = client.call("memory_history", json!({"namespace": "team-a"}));
     let history_text = history.to_string();
     assert!(!history_text.contains("quarantine mango token"));
 
@@ -198,7 +200,7 @@ fn stdio_tools_cover_search_promote_history_verify_export_and_secrets() {
     let rejected = client.call(
         "memory_propose",
         json!({
-            "namespace": "borisoff",
+            "namespace": "team-a",
             "title": "Secret",
             "body": secret,
             "origin_kind": "agent"
@@ -210,14 +212,14 @@ fn stdio_tools_cover_search_promote_history_verify_export_and_secrets() {
 
     let exported = client.call(
         "memory_export_md",
-        json!({"namespace": "borisoff", "out_dir": "notes"}),
+        json!({"namespace": "team-a", "out_dir": "notes"}),
     );
     assert!(exported["files"].as_u64().unwrap() >= 1);
     assert!(export_root.join("notes").exists());
 
     let escaped = client.call(
         "memory_export_md",
-        json!({"namespace": "borisoff", "out_dir": "../outside"}),
+        json!({"namespace": "team-a", "out_dir": "../outside"}),
     );
     let escaped_text = escaped.to_string();
     assert!(escaped_text.contains("path rejected") || escaped_text.contains("unauthorized"));
@@ -455,6 +457,21 @@ fn http_enforces_loopback_auth_headers_and_owner_only_tools() {
     let got = alpha.call("memory_get", json!({"id": foreign_id}));
     assert!(got.to_string().contains("unauthorized"));
     assert!(!got.to_string().contains("foreign kiwi note"));
+    assert_eq!(got["raw"], "unauthorized");
+    for id in [&foreign_id[..], "missing"] {
+        assert_eq!(
+            alpha.call("memory_history", json!({"id":id}))["raw"],
+            "unauthorized"
+        );
+    }
+    for tool in ["active_rules_digest", "changes_since"] {
+        let denial = alpha.call(tool, json!({"namespace":"team-b"}));
+        assert_eq!(denial, alpha.call(tool, json!({"namespace":"beta"})));
+        assert!(denial["raw"]
+            .as_str()
+            .unwrap()
+            .contains("allowed_namespaces"));
+    }
 
     let supersede = alpha.call(
         "memory_propose",
@@ -664,4 +681,43 @@ fn http_restart_rejects_stale_session_and_accepts_fresh_initialize() {
         .args(["-s", "TERM", &restarted.id().to_string()])
         .status();
     let _ = restarted.wait();
+}
+
+#[test]
+fn stdio_attribution_survives_reindex_and_filters_are_literal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut client = StdioClient::spawn(
+        &tmp.path().join("vault"),
+        &tmp.path().join("data"),
+        tmp.path(),
+    );
+    for (tool, author) in [("memory_write", "alice"), ("memory_propose", "bob")] {
+        let args = json!({"namespace":"rules","title":author,"body":"marker","origin_kind":"agent","author":author,"purpose":r"notes: %_\ ---","local_time":"2026-01-01T10:00"});
+        let written = client.call(tool, args.clone());
+        assert!(written["id"].is_string(), "{written}");
+        client.call("memory_reindex", json!({}));
+        let get = client.call("memory_get", json!({"id":written["id"]}));
+        let search = client.call(
+            "memory_search",
+            json!({"namespace":"rules","query":"marker","author":author,"purpose":r"%_\"}),
+        );
+        assert_eq!(search["hits"].as_array().unwrap().len(), 1);
+        let digest = client.call("active_rules_digest", json!({"namespace":"rules"}));
+        let changes = client.call("changes_since", json!({"namespace":"rules"}));
+        for item in [
+            &get,
+            &search["hits"][0],
+            digest["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == written["id"])
+                .unwrap(),
+            changes["changes"].as_array().unwrap().last().unwrap(),
+        ] {
+            for key in ["author", "purpose", "local_time"] {
+                assert_eq!(item[key], args[key]);
+            }
+        }
+    }
 }

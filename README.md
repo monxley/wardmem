@@ -104,6 +104,8 @@ wardmem verify --vault ./vault --data-dir ./data --json
 | Tool | Capability | `readOnlyHint` |
 |---|---|---|
 | `memory_search` | `read` | true |
+| `active_rules_digest` | `read` | true |
+| `changes_since` | `read` | true |
 | `memory_get` | `read` | true |
 | `memory_pack` | `read` | true |
 | `memory_propose` | `propose` | false |
@@ -117,6 +119,14 @@ wardmem verify --vault ./vault --data-dir ./data --json
 | `memory_reindex` | owner, `stdio` only | false |
 
 `memory_search`, `memory_get`, and `memory_history` accept `as_of` for point-in-time reads.
+
+`active_rules_digest` requires a namespace. It returns up to 50 active rules by default, ordered by pin, highest integer `priority:N` tag (default 0), recording time, then ID. The version covers only the returned rules. Minimum trust defaults to `agent_draft`, as in search.
+
+`changes_since` accepts an optional namespace and a cursor (default 0). Pass back `next_cursor` for the same scope. It advances only to the last visible change. Both tools clamp `limit` to 1–200 and default to 50.
+
+Current search hides closed notes and notes replaced by an active rule meeting the requested trust threshold in the same namespace. Use `include_superseded: true` to include older versions. Search matches `author` exactly and `purpose` as a literal substring.
+
+Writes and proposals accept optional `author`, `purpose`, and `local_time` strings of up to 64, 256, and 40 UTF-8 bytes respectively. Control characters are rejected. Supply local time in ISO 8601 format with an optional offset. Attribution never changes the authenticated client ID. To restrict write origins per client, set `"allowed_origin_kinds": {"team-a": ["agent"]}` in `wardmem.json`. Omitted clients retain the default origin policy.
 
 ## Quickstart
 

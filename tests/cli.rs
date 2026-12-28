@@ -27,7 +27,7 @@ fn token_add_hashes_secret_and_cli_promote_revoke_verify_reindex() {
             "--client-id",
             "cli-client",
             "--namespace",
-            "borisoff",
+            "team-a",
             "--capability",
             "read",
             "--capability",
@@ -56,7 +56,7 @@ fn token_add_hashes_secret_and_cli_promote_revoke_verify_reindex() {
         data_dir: data.clone(),
     })
     .unwrap();
-    let mut req = WriteRequest::new("borisoff", "CLI note", "cli promote body");
+    let mut req = WriteRequest::new("team-a", "CLI note", "cli promote body");
     req.origin_kind = OriginKind::Agent;
     req.trust_level = Some(TrustLevel::AgentDraft);
     let written = store.write(req).unwrap();

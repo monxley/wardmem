@@ -104,6 +104,8 @@ wardmem verify --vault ./vault --data-dir ./data --json
 | Инструмент | Возможность | `readOnlyHint` |
 |---|---|---|
 | `memory_search` | `read` | true |
+| `active_rules_digest` | `read` | true |
+| `changes_since` | `read` | true |
 | `memory_get` | `read` | true |
 | `memory_pack` | `read` | true |
 | `memory_propose` | `propose` | false |
@@ -117,6 +119,10 @@ wardmem verify --vault ./vault --data-dir ./data --json
 | `memory_reindex` | владелец, только `stdio` | false |
 
 `memory_search`, `memory_get` и `memory_history` принимают `as_of` для чтения на момент времени.
+
+`active_rules_digest` принимает обязательный `namespace` и возвращает активные правила. Минимальный уровень доверия по умолчанию — `agent_draft`. Версия учитывает только выданные правила. `changes_since` принимает необязательный `namespace` и `cursor` (по умолчанию 0). Для следующей страницы передайте `next_cursor` с тем же фильтром. Оба инструмента возвращают по умолчанию до 50 записей и ограничивают `limit` диапазоном 1–200.
+
+Поиск скрывает закрытые и заменённые записи. Для просмотра старых версий укажите `include_superseded: true`. Фильтр `author` ищет точное совпадение, `purpose` — буквальную подстроку. При записи можно передать `author`, `purpose` и `local_time` (до 64, 256 и 40 байт соответственно). Эти поля не влияют на права доступа.
 
 ## Быстрый старт
 

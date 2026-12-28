@@ -74,7 +74,7 @@ fn import_plain_markdown_and_preserves_unknown_yaml_keys() {
     );
     write_file(
         &src.join("yaml.md"),
-        "---\ntags:\n  - borisoff\ndate: 2026-12-25\nagent: research-agent\ncustom_owner_field: keep-me\n---\n\n# YAML title\n\nbody with [[Wiki|alias]]\n",
+        "---\ntags:\n  - team-a\ndate: 2026-12-25\nagent: research-agent\ncustom_owner_field: keep-me\n---\n\n# YAML title\n\nbody with [[Wiki|alias]]\n",
     );
     let before = hash_tree(&src);
 
@@ -104,6 +104,7 @@ fn import_plain_markdown_and_preserves_unknown_yaml_keys() {
             include_quarantined: false,
             as_of: None,
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(hits.len(), 1);
@@ -116,7 +117,7 @@ fn import_plain_markdown_and_preserves_unknown_yaml_keys() {
         yaml_note.get_str("agent").as_deref(),
         Some("research-agent")
     );
-    assert_eq!(yaml_note.tags(), vec!["borisoff".to_string()]);
+    assert_eq!(yaml_note.tags(), vec!["team-a".to_string()]);
     assert_eq!(yaml_note.trust_level(), TrustLevel::AgentDraft);
     assert_eq!(yaml_note.origin_kind().as_str(), "imported");
     assert!(yaml_note.body.contains("[[Wiki|alias]]"));
@@ -129,6 +130,7 @@ fn import_plain_markdown_and_preserves_unknown_yaml_keys() {
             include_quarantined: false,
             as_of: None,
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(plain_hits.len(), 1);
@@ -181,6 +183,7 @@ fn import_rejects_secrets_without_echoing_values() {
             include_quarantined: true,
             as_of: None,
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(leaked.len(), 1);
@@ -248,6 +251,7 @@ fn import_skips_hidden_dirs_and_rejects_escaping_symlinks() {
             include_quarantined: true,
             as_of: None,
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(mango.len(), 1);
@@ -259,6 +263,7 @@ fn import_skips_hidden_dirs_and_rejects_escaping_symlinks() {
             include_quarantined: true,
             as_of: None,
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     assert!(papaya.is_empty());
@@ -361,6 +366,7 @@ fn import_redact_masks_secrets_without_echoing_them() {
             include_quarantined: true,
             as_of: None,
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(hits.len(), 1);

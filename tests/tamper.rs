@@ -9,7 +9,7 @@ fn verify_detects_single_byte_note_modification() {
     let mut env = common::TestEnv::new();
     let written = env
         .store
-        .write(draft_write("borisoff", "Tamper note", "original body text"))
+        .write(draft_write("team-a", "Tamper note", "original body text"))
         .unwrap();
     let report = env.store.verify().unwrap();
     assert!(report.ok, "{report:?}");
@@ -35,13 +35,13 @@ fn verify_detects_single_byte_note_modification() {
 fn verify_detects_reordered_audit_lines() {
     let mut env = common::TestEnv::new();
     env.store
-        .write(draft_write("borisoff", "One", "alpha token"))
+        .write(draft_write("team-a", "One", "alpha token"))
         .unwrap();
     env.store
-        .write(draft_write("borisoff", "Two", "beta token"))
+        .write(draft_write("team-a", "Two", "beta token"))
         .unwrap();
     env.store
-        .write(draft_write("borisoff", "Three", "gamma token"))
+        .write(draft_write("team-a", "Three", "gamma token"))
         .unwrap();
 
     let audit = env.data.join("audit.jsonl");
@@ -60,13 +60,13 @@ fn verify_detects_reordered_audit_lines() {
 fn verify_detects_deleted_audit_line() {
     let mut env = common::TestEnv::new();
     env.store
-        .write(draft_write("borisoff", "One", "alpha token"))
+        .write(draft_write("team-a", "One", "alpha token"))
         .unwrap();
     env.store
-        .write(draft_write("borisoff", "Two", "beta token"))
+        .write(draft_write("team-a", "Two", "beta token"))
         .unwrap();
     env.store
-        .write(draft_write("borisoff", "Three", "gamma token"))
+        .write(draft_write("team-a", "Three", "gamma token"))
         .unwrap();
 
     let audit = env.data.join("audit.jsonl");

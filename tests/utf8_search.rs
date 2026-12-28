@@ -9,11 +9,12 @@ fn search(env: &common::TestEnv, query: &str) -> Vec<wardmem::SearchHit> {
     env.store
         .search(&SearchQuery {
             query: query.to_string(),
-            namespace: Some("borisoff".to_string()),
+            namespace: Some("team-a".to_string()),
             min_trust: TrustLevel::AgentDraft,
             include_quarantined: false,
             as_of: None,
             limit: 10,
+            ..Default::default()
         })
         .expect("search")
 }
@@ -29,7 +30,7 @@ fn cyrillic_search_and_snippets_do_not_panic() {
         ),
         (
             "Язык владельца",
-            "Служебная шапка. Язык общения и часовой пояс владельца задаются явно: русский и Europe/Moscow. Дополнительный хвост нужен чтобы сниппет не захватил всю запись.",
+            "Служебная шапка. Язык общения и часовой пояс владельца задаются явно: русский и местное время. Дополнительный хвост нужен чтобы сниппет не захватил всю запись.",
             "Язык общения и часовой пояс владельца",
         ),
         (
@@ -41,7 +42,7 @@ fn cyrillic_search_and_snippets_do_not_panic() {
 
     for (title, body, _) in notes {
         env.store
-            .write(draft_write("borisoff", title, body))
+            .write(draft_write("team-a", title, body))
             .unwrap_or_else(|err| panic!("write `{title}` failed: {err}"));
     }
 
@@ -70,13 +71,13 @@ fn cyrillic_search_and_snippets_do_not_panic() {
 }
 
 #[test]
-fn x_status_url_can_be_stored_and_found() {
+fn status_url_can_be_stored_and_found() {
     let mut env = common::TestEnv::new();
-    let body = "See https://x.com/DavydBorisovA/status/2120600378601254955 for the thread.";
+    let body = "See https://example.org/reader/status/1234567890123456789 for the thread.";
     env.store
-        .write(draft_write("borisoff", "X post", body))
+        .write(draft_write("team-a", "Post", body))
         .expect("long status IDs must not trip WM-PII-PHONE");
-    let hits = search(&env, "DavydBorisovA");
+    let hits = search(&env, "reader");
     assert_eq!(hits.len(), 1);
-    assert!(hits[0].snippet.contains("DavydBorisovA") || hits[0].snippet.contains("https"));
+    assert!(hits[0].snippet.contains("reader") || hits[0].snippet.contains("https"));
 }

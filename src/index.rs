@@ -10,12 +10,16 @@ use crate::vault::{extract_wikilinks, Note};
 
 #[derive(Debug, Clone)]
 pub struct IndexedNote {
+    pub author: Option<String>,
+    pub purpose: Option<String>,
+    pub local_time: Option<String>,
     pub id: String,
     pub namespace: String,
     pub path: String,
     pub title: String,
     pub body: String,
     pub tags: String,
+    pub tag_list: Vec<String>,
     pub trust_level: TrustLevel,
     pub origin_kind: String,
     pub source_agent: Option<String>,
@@ -37,10 +41,14 @@ pub struct IndexedNote {
     pub derived_from: Vec<String>,
     pub phase: String,
     pub pinned: bool,
+    pub superseded_at: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SearchQuery {
+    pub include_superseded: Option<bool>,
+    pub author: Option<String>,
+    pub purpose: Option<String>,
     pub query: String,
     pub namespace: Option<String>,
     pub min_trust: TrustLevel,
@@ -49,9 +57,26 @@ pub struct SearchQuery {
     pub limit: usize,
 }
 
+impl SearchQuery {
+    pub(crate) fn result_end(
+        &self,
+        closed: Option<String>,
+        historical: Option<String>,
+    ) -> Option<String> {
+        if self.as_of.is_some() || self.include_superseded.unwrap_or(false) {
+            closed.or(historical)
+        } else {
+            closed
+        }
+    }
+}
+
 impl Default for SearchQuery {
     fn default() -> Self {
         Self {
+            include_superseded: None,
+            author: None,
+            purpose: None,
             query: String::new(),
             namespace: None,
             min_trust: TrustLevel::AgentDraft,
@@ -64,6 +89,9 @@ impl Default for SearchQuery {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchHit {
+    pub author: Option<String>,
+    pub purpose: Option<String>,
+    pub local_time: Option<String>,
     pub id: String,
     pub namespace: String,
     pub title: String,
@@ -146,7 +174,12 @@ impl Index {
                 taint INTEGER NOT NULL DEFAULT 0,
                 derived_from TEXT,
                 phase TEXT,
-                pinned INTEGER NOT NULL DEFAULT 0
+                pinned INTEGER NOT NULL DEFAULT 0,
+                author TEXT,
+                purpose TEXT,
+                local_time TEXT,
+                superseded_at TEXT,
+                tag_list TEXT
             );
             CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
                 id UNINDEXED,
@@ -190,6 +223,10 @@ impl Index {
             "#,
         )?;
         self.migrate_note_columns()?;
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS notes_successor ON notes(namespace,supersedes)",
+            [],
+        )?;
         self.migrate_write_label_namespace()?;
         Ok(())
     }
@@ -216,6 +253,11 @@ impl Index {
             .filter_map(|c| c.ok())
             .collect();
         let extras = [
+            ("author", "TEXT"),
+            ("tag_list", "TEXT"),
+            ("purpose", "TEXT"),
+            ("local_time", "TEXT"),
+            ("superseded_at", "TEXT"),
             ("recorded_at", "TEXT"),
             ("parent_hashes", "TEXT"),
             ("dag_hash", "TEXT"),
@@ -266,9 +308,10 @@ impl Index {
                 id, namespace, path, title, body, tags, trust_level, origin_kind,
                 source_agent, source_ref, hash, supersedes, valid_from, valid_to, revision,
                 recorded_at, parent_hashes, dag_hash, entity, attribute, authority,
-                belief_state, source_kind, taint, derived_from, phase, pinned
+                belief_state, source_kind, taint, derived_from, phase, pinned,
+                author, purpose, local_time, tag_list
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                      ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
+                      ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)
             "#,
             params![
                 note.id,
@@ -298,6 +341,10 @@ impl Index {
                 encode_list(&note.derived_from),
                 note.phase,
                 if note.pinned { 1 } else { 0 },
+                note.author,
+                note.purpose,
+                note.local_time,
+                encode_list(&note.tag_list),
             ],
         )?;
         let sketch = crate::engine::binary_quantize(&format!("{} {}", note.title, note.body));
@@ -338,6 +385,15 @@ impl Index {
         Ok(())
     }
 
+    // Derived historical boundaries must never become unconditional revocations.
+    pub(crate) fn set_superseded_at(&self, id: &str, ts: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE notes SET superseded_at=?1 WHERE id=?2 AND (superseded_at IS NULL OR superseded_at>?1)",
+            params![normalize_timestamp(ts),id],
+        )?;
+        Ok(())
+    }
+
     pub fn set_valid_to(&mut self, id: &str, valid_to: &str) -> Result<()> {
         self.conn.execute(
             "UPDATE notes SET valid_to = ?1 WHERE id = ?2",
@@ -353,7 +409,8 @@ impl Index {
                 SELECT id, namespace, path, title, body, tags, trust_level, origin_kind,
                        source_agent, source_ref, hash, supersedes, valid_from, valid_to, revision,
                        recorded_at, parent_hashes, dag_hash, entity, attribute, authority,
-                       belief_state, source_kind, taint, derived_from, phase, pinned
+                       belief_state, source_kind, taint, derived_from, phase, pinned,
+                author, purpose, local_time, tag_list, superseded_at
                 FROM notes WHERE id = ?1
                 "#,
                 params![id],
@@ -364,16 +421,51 @@ impl Index {
     }
 
     pub fn all_notes(&self) -> Result<Vec<IndexedNote>> {
-        let mut stmt = self.conn.prepare(
+        self.select_notes("", [])
+    }
+
+    pub(crate) fn candidates(&self, query: &SearchQuery) -> Result<Vec<IndexedNote>> {
+        let mut filter = String::from(
+            " WHERE (?1 IS NULL OR n.namespace=?1)
+              AND (?2 IS NULL OR n.author=?2)
+              AND (?3 IS NULL OR instr(n.purpose,?3)>0)",
+        );
+        if !query.include_superseded.unwrap_or(false) {
+            filter.push_str(" AND (n.valid_to IS NULL OR (?5 IS NOT NULL AND n.valid_to > ?5))");
+            filter.push_str(NO_SUCCESSOR);
+            return self.select_notes(
+                &filter,
+                params![
+                    query.namespace,
+                    query.author,
+                    query.purpose,
+                    trust_rank(query.min_trust),
+                    query.as_of.as_deref().map(normalize_timestamp)
+                ],
+            );
+        }
+        self.select_notes(
+            &filter,
+            params![query.namespace, query.author, query.purpose],
+        )
+    }
+
+    fn select_notes(
+        &self,
+        filter: &str,
+        bindings: impl rusqlite::Params,
+    ) -> Result<Vec<IndexedNote>> {
+        let mut stmt = self.conn.prepare(&format!(
             r#"
             SELECT id, namespace, path, title, body, tags, trust_level, origin_kind,
                    source_agent, source_ref, hash, supersedes, valid_from, valid_to, revision,
                    recorded_at, parent_hashes, dag_hash, entity, attribute, authority,
-                   belief_state, source_kind, taint, derived_from, phase, pinned
-            FROM notes
-            "#,
-        )?;
-        let rows = stmt.query_map([], row_to_note)?;
+                   belief_state, source_kind, taint, derived_from, phase, pinned,
+                author, purpose, local_time, tag_list, superseded_at
+            FROM notes n {filter}
+            "#
+        ))?;
+        let rows = stmt.query_map(bindings, row_to_note)?;
         let mut notes = Vec::new();
         for row in rows {
             notes.push(row?);
@@ -405,7 +497,12 @@ impl Index {
                 ));
                 continue;
             }
-            self.set_valid_to(prev_id, valid_from)?;
+            if note.belief_state == "ACTIVE"
+                && note.trust_level != TrustLevel::Quarantined
+                && note.valid_to.is_none()
+            {
+                self.set_superseded_at(prev_id, valid_from)?;
+            }
         }
         Ok(warnings)
     }
@@ -428,6 +525,7 @@ impl Index {
         allowed_namespaces: Option<&[String]>,
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<SearchHit>> {
+        validate_attribution(query.author.as_deref(), query.purpose.as_deref(), None)?;
         let fts = fts_query(&query.query);
         if fts.is_empty() {
             return Ok(Vec::new());
@@ -452,13 +550,16 @@ impl Index {
         let mut sql = String::from(
             r#"
             SELECT n.id, n.namespace, n.title, n.body, n.trust_level, n.valid_from, n.valid_to,
-                   bm25(notes_fts) AS score
+                   bm25(notes_fts) AS score, n.author, n.purpose, n.local_time, n.superseded_at
             FROM notes_fts
             JOIN notes n ON n.id = notes_fts.id
             WHERE notes_fts MATCH ?1
               AND (n.valid_from IS NULL OR n.valid_from <= ?2)
-              AND (n.valid_to IS NULL OR n.valid_to > ?2)
-              AND (?3 = 1 OR n.trust_level != 'quarantined')
+              AND (?6 OR n.valid_to IS NULL OR (?5 IS NOT NULL AND n.valid_to > ?5))
+              AND (?7 IS NULL OR n.author=?7)
+              AND (?8 IS NULL OR instr(n.purpose,?8)>0)
+              AND (?3 = 1 OR (n.trust_level != 'quarantined' AND COALESCE(n.belief_state,'ACTIVE') != 'QUARANTINED'))
+              AND COALESCE(n.belief_state,'ACTIVE') != 'RETRACTED'
               AND (
                     CASE n.trust_level
                         WHEN 'verified' THEN 2
@@ -468,7 +569,10 @@ impl Index {
                   ) >= ?4
             "#,
         );
-        let mut next_idx = 5;
+        if !query.include_superseded.unwrap_or(false) {
+            sql.push_str(NO_SUCCESSOR);
+        }
+        let mut next_idx = 9;
         if query.namespace.is_some() {
             sql.push_str(&format!(" AND n.namespace = ?{next_idx}"));
             next_idx += 1;
@@ -508,6 +612,10 @@ impl Index {
                 as_of.into(),
                 include_quarantined.into(),
                 min_rank.into(),
+                query.as_of.as_deref().map(normalize_timestamp).into(),
+                i64::from(query.include_superseded.unwrap_or(false)).into(),
+                query.author.clone().into(),
+                query.purpose.clone().into(),
             ];
             if let Some(ns) = &query.namespace {
                 values.push(ns.clone().into());
@@ -535,7 +643,10 @@ impl Index {
                             trust_level,
                             score: row.get(7)?,
                             valid_from: row.get(5)?,
-                            valid_to: row.get(6)?,
+                            valid_to: query.result_end(row.get(6)?, row.get(11)?),
+                            author: row.get(8)?,
+                            purpose: row.get(9)?,
+                            local_time: row.get(10)?,
                         });
                     }
                     Ok(None) => break,
@@ -884,7 +995,12 @@ pub fn indexed_from_note(
         path: relative_path.to_string(),
         title: note.title(),
         body: note.body.clone(),
+        author: note.get_str("author"),
+        purpose: note.get_str("purpose"),
+        local_time: note.get_str("local_time"),
+        superseded_at: None,
         tags: note.tags().join(" "),
+        tag_list: note.tags(),
         trust_level: note.trust_level(),
         origin_kind: note.origin_kind().as_str().to_string(),
         source_agent: note
@@ -940,6 +1056,18 @@ fn row_to_note(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedNote> {
         title: row.get(3)?,
         body: row.get(4)?,
         tags: row.get(5)?,
+        superseded_at: row.get(31)?,
+        tag_list: match row.get::<_, Option<String>>(30)? {
+            Some(raw) => decode_list(Some(raw)),
+            None => row
+                .get::<_, String>(5)?
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+        },
+        author: row.get(27)?,
+        purpose: row.get(28)?,
+        local_time: row.get(29)?,
         trust_level: TrustLevel::parse(&trust_raw).unwrap_or(TrustLevel::Quarantined),
         origin_kind: row.get(7)?,
         source_agent: row.get(8)?,
@@ -983,6 +1111,32 @@ fn encode_list(values: &[String]) -> String {
 fn decode_list(raw: Option<String>) -> Vec<String> {
     raw.and_then(|value| serde_json::from_str(&value).ok())
         .unwrap_or_default()
+}
+
+// Both full-text and vector retrieval use the same trust-scoped anti-join.
+const NO_SUCCESSOR: &str = " AND NOT EXISTS (
+    SELECT 1 FROM notes b WHERE b.namespace=n.namespace AND b.supersedes=n.id
+    AND (?5 IS NULL OR b.valid_from IS NULL OR b.valid_from<=?5)
+    AND b.id<>n.id AND COALESCE(b.belief_state,'ACTIVE')='ACTIVE' AND b.valid_to IS NULL
+    AND (b.trust_level='verified' OR (b.trust_level='agent_draft' AND ?4<=1)))";
+
+pub(crate) fn validate_attribution(
+    author: Option<&str>,
+    purpose: Option<&str>,
+    local_time: Option<&str>,
+) -> Result<()> {
+    for (name, value, max) in [
+        ("author", author, 64),
+        ("purpose", purpose, 256),
+        ("local_time", local_time, 40),
+    ] {
+        if value.is_some_and(|s| s.len() > max || s.chars().any(char::is_control)) {
+            return Err(crate::Error::Message(format!(
+                "{name} must be at most {max} bytes with no control characters"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn trust_rank(level: TrustLevel) -> i64 {
@@ -1148,6 +1302,25 @@ pub fn remove_db_files(path: &Path) -> Result<()> {
 mod tests {
     use super::snippet;
 
+    #[test]
+    fn attribution_limits_count_bytes_and_reject_controls() {
+        use super::validate_attribution as validate;
+        assert!(validate(
+            Some(&"é".repeat(32)),
+            Some(&"x".repeat(256)),
+            Some(&"x".repeat(40))
+        )
+        .is_ok());
+        assert!(validate(Some(&"é".repeat(33)), None, None).is_err());
+        assert!(validate(None, Some(&"x".repeat(257)), None).is_err());
+        assert!(validate(None, None, Some(&"x".repeat(41))).is_err());
+        for text in ["\n---", "\0", "\r", "\t", "\u{7f}", "\u{85}"] {
+            assert!(validate(Some(text), None, None).is_err());
+            assert!(validate(None, Some(text), None).is_err());
+            assert!(validate(None, None, Some(text)).is_err());
+        }
+    }
+
     fn assert_snippet_from_body(body: &str, query: &str) -> String {
         let snippet = snippet(body, query);
         let flat_body = body.replace('\n', " ");
@@ -1174,7 +1347,7 @@ mod tests {
                 "Единая точка общения запрет переключения",
             ),
             (
-                "Язык общения и часовой пояс владельца: русский, Europe/Moscow, без автопереключения.",
+                "Язык общения и часовой пояс владельца: русский, местное время, без автопереключения.",
                 "Язык общения и часовой пояс владельца",
             ),
             (
@@ -1198,9 +1371,9 @@ mod tests {
 
     #[test]
     fn snippet_maps_case_folding_that_changes_utf8_length() {
-        let body = "prefix İstanbul and more trailing context after the match so truncation still happens around a length-changing lowercase.";
-        let snippet = snippet(body, "İstanbul");
-        assert!(snippet.contains("İstanbul") || snippet.to_lowercase().contains("i"));
+        let body = "prefix İnventory and more trailing context after the match so truncation still happens around a length-changing lowercase.";
+        let snippet = snippet(body, "İnventory");
+        assert!(snippet.contains("İnventory") || snippet.to_lowercase().contains("i"));
         let flat = body.replace('\n', " ");
         assert!(flat.contains(&snippet));
     }

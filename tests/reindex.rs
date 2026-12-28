@@ -14,14 +14,14 @@ fn deleting_sqlite_and_reindex_yields_identical_search_results() {
     let mut env = common::TestEnv::new();
     env.store
         .write(draft_write(
-            "borisoff",
+            "team-a",
             "Memory note",
             "shared vault memory for agents",
         ))
         .unwrap();
     env.store
         .write(draft_write(
-            "borisoff",
+            "team-a",
             "Other note",
             "shared vault index rebuild",
         ))
@@ -29,11 +29,12 @@ fn deleting_sqlite_and_reindex_yields_identical_search_results() {
 
     let query = SearchQuery {
         query: "vault".to_string(),
-        namespace: Some("borisoff".to_string()),
+        namespace: Some("team-a".to_string()),
         min_trust: TrustLevel::AgentDraft,
         include_quarantined: false,
         as_of: None,
         limit: 10,
+        ..Default::default()
     };
     let before = env.store.search(&query).unwrap();
     assert!(!before.is_empty());
@@ -103,6 +104,7 @@ fn reindex_does_not_close_valid_to_across_namespaces() {
             include_quarantined: false,
             as_of: Some("2026-07-01T00:00:00Z".to_string()),
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(hits.len(), 1);
@@ -172,6 +174,7 @@ fn reindex_closes_valid_to_for_same_namespace_supersedes() {
             include_quarantined: false,
             as_of: Some("2026-07-01T00:00:00Z".to_string()),
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     let current_ids: Vec<_> = current.iter().map(|hit| hit.id.as_str()).collect();
@@ -186,6 +189,7 @@ fn reindex_closes_valid_to_for_same_namespace_supersedes() {
             include_quarantined: false,
             as_of: Some("2026-03-01T00:00:00Z".to_string()),
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(historical.len(), 1);

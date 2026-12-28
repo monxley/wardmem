@@ -10,6 +10,9 @@ use crate::guard::anomaly::DEFAULT_ANOMALY_THRESHOLD;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyConfig {
+    /// Optional per-client write restrictions. Omission allows every origin.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub allowed_origin_kinds: std::collections::BTreeMap<String, Vec<crate::OriginKind>>,
     #[serde(default)]
     pub quarantine_first_namespaces: Vec<String>,
     #[serde(default = "default_fidelity")]
@@ -50,6 +53,7 @@ fn default_breaker() -> u32 {
 impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
+            allowed_origin_kinds: Default::default(),
             quarantine_first_namespaces: Vec::new(),
             consolidation_fidelity_min: default_fidelity(),
             anomaly_threshold: default_anomaly(),

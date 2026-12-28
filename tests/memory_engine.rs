@@ -16,11 +16,12 @@ fn search(env: &common::TestEnv, query: &str, as_of: Option<&str>) -> Vec<wardme
     env.store
         .search(&SearchQuery {
             query: query.to_string(),
-            namespace: Some("borisoff".to_string()),
+            namespace: Some("team-a".to_string()),
             min_trust: TrustLevel::AgentDraft,
             include_quarantined: false,
             as_of: as_of.map(ToOwned::to_owned),
             limit: 10,
+            ..Default::default()
         })
         .unwrap()
 }
@@ -28,7 +29,7 @@ fn search(env: &common::TestEnv, query: &str, as_of: Option<&str>) -> Vec<wardme
 #[test]
 fn writes_carry_bitemporal_clocks_and_blake3_dag_parents() {
     let mut env = common::TestEnv::new();
-    let mut first = draft_write("borisoff", "Clock", "first temporal fact");
+    let mut first = draft_write("team-a", "Clock", "first temporal fact");
     first.valid_from = Some("2026-01-01T00:00:00Z".to_string());
     let written = env.store.write(first).unwrap();
     let note = env.store.get(&written.id).unwrap();
@@ -39,7 +40,7 @@ fn writes_carry_bitemporal_clocks_and_blake3_dag_parents() {
         Some("2026-01-01T00:00:00Z")
     );
 
-    let mut second = draft_write("borisoff", "Clock", "second temporal fact");
+    let mut second = draft_write("team-a", "Clock", "second temporal fact");
     second.supersedes = Some(written.id.clone());
     second.expected_hash = Some(written.hash.clone());
     second.valid_from = Some("2026-06-01T00:00:00Z".to_string());
@@ -55,13 +56,13 @@ fn writes_carry_bitemporal_clocks_and_blake3_dag_parents() {
 #[test]
 fn as_of_search_get_and_history_do_not_mutate_historical_files() {
     let mut env = common::TestEnv::new();
-    let mut first = draft_write("borisoff", "Window", "historical orchard claim");
+    let mut first = draft_write("team-a", "Window", "historical orchard claim");
     first.valid_from = Some("2026-01-01T00:00:00Z".to_string());
     let old = env.store.write(first).unwrap();
     let old_path = env.vault.join(&old.path);
     let old_bytes = fs::read(&old_path).unwrap();
 
-    let mut second = draft_write("borisoff", "Window", "current orchard claim");
+    let mut second = draft_write("team-a", "Window", "current orchard claim");
     second.supersedes = Some(old.id.clone());
     second.expected_hash = Some(old.hash.clone());
     second.valid_from = Some("2026-06-01T00:00:00Z".to_string());
@@ -88,7 +89,7 @@ fn as_of_search_get_and_history_do_not_mutate_historical_files() {
         .history_as_of(
             &owner,
             None,
-            Some("borisoff"),
+            Some("team-a"),
             None,
             50,
             Some("2099-01-01T00:00:00Z"),
@@ -100,13 +101,13 @@ fn as_of_search_get_and_history_do_not_mutate_historical_files() {
 #[test]
 fn equal_authority_disagreement_marks_conflict_without_overwrite() {
     let mut env = common::TestEnv::new();
-    let mut first = draft_write("borisoff", "Color", "blue");
+    let mut first = draft_write("team-a", "Color", "blue");
     first.entity = Some("widget".to_string());
     first.attribute = Some("color".to_string());
     first.authority = Some(Authority::SingleAgent);
     let a = env.store.write(first).unwrap();
 
-    let mut second = draft_write("borisoff", "Color", "green");
+    let mut second = draft_write("team-a", "Color", "green");
     second.entity = Some("widget".to_string());
     second.attribute = Some("color".to_string());
     second.authority = Some(Authority::SingleAgent);
@@ -124,7 +125,7 @@ fn equal_authority_disagreement_marks_conflict_without_overwrite() {
         "expected CONFLICT, got {conflicts:?}"
     );
     let owner = wardmem::acl::Principal::local_owner();
-    let report = env.store.verify_as(&owner, Some("borisoff")).unwrap();
+    let report = env.store.verify_as(&owner, Some("team-a")).unwrap();
     assert!(report.ok);
     assert!(!env.store.conflicts().unwrap().is_empty());
 }
@@ -132,13 +133,13 @@ fn equal_authority_disagreement_marks_conflict_without_overwrite() {
 #[test]
 fn higher_authority_revises_lower_authority() {
     let mut env = common::TestEnv::new();
-    let mut first = draft_write("borisoff", "Plan", "ship friday");
+    let mut first = draft_write("team-a", "Plan", "ship friday");
     first.entity = Some("release".to_string());
     first.attribute = Some("plan".to_string());
     first.authority = Some(Authority::SingleAgent);
     let low = env.store.write(first).unwrap();
 
-    let mut second = draft_write("borisoff", "Plan", "ship monday");
+    let mut second = draft_write("team-a", "Plan", "ship monday");
     second.entity = Some("release".to_string());
     second.attribute = Some("plan".to_string());
     second.authority = Some(Authority::UserVerified);
@@ -148,11 +149,12 @@ fn higher_authority_revises_lower_authority() {
         .store
         .search(&SearchQuery {
             query: "monday".to_string(),
-            namespace: Some("borisoff".to_string()),
+            namespace: Some("team-a".to_string()),
             min_trust: TrustLevel::AgentDraft,
             include_quarantined: false,
             as_of: None,
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     assert!(indexed.iter().any(|hit| hit.title == "Plan"));
@@ -166,16 +168,16 @@ fn higher_authority_revises_lower_authority() {
 #[test]
 fn retract_tombstones_transitive_derived_descendants() {
     let mut env = common::TestEnv::new();
-    let mut root = draft_write("borisoff", "Source", "untrusted web claim tokenxyz");
+    let mut root = draft_write("team-a", "Source", "untrusted web claim tokenxyz");
     root.origin_kind = OriginKind::Web;
     root.taint = Some(true);
     let root = env.store.write(root).unwrap();
 
-    let mut child = draft_write("borisoff", "Derived", "derived from web tokenxyz");
+    let mut child = draft_write("team-a", "Derived", "derived from web tokenxyz");
     child.derived_from = vec![root.id.clone()];
     let child = env.store.write(child).unwrap();
 
-    let mut grand = draft_write("borisoff", "Grand", "second hop tokenxyz");
+    let mut grand = draft_write("team-a", "Grand", "second hop tokenxyz");
     grand.derived_from = vec![child.id.clone()];
     let grand = env.store.write(grand).unwrap();
 
@@ -192,11 +194,12 @@ fn retract_tombstones_transitive_derived_descendants() {
         .store
         .search(&SearchQuery {
             query: "tokenxyz".to_string(),
-            namespace: Some("borisoff".to_string()),
+            namespace: Some("team-a".to_string()),
             min_trust: TrustLevel::Quarantined,
             include_quarantined: true,
             as_of: None,
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     assert!(
@@ -210,14 +213,14 @@ fn hybrid_search_and_pack_respect_budget_and_amcp_cell() {
     let mut env = common::TestEnv::new();
     env.store
         .write(draft_write(
-            "borisoff",
+            "team-a",
             "Hybrid",
             "hybrid retrieval vault token for packing",
         ))
         .unwrap();
     env.store
         .write(draft_write(
-            "borisoff",
+            "team-a",
             "Hybrid copy",
             "hybrid retrieval vault token for packing again",
         ))
@@ -228,16 +231,16 @@ fn hybrid_search_and_pack_respect_budget_and_amcp_cell() {
     let owner = wardmem::acl::Principal::local_owner();
     let packed = env
         .store
-        .pack_as(&owner, "hybrid", Some("borisoff"), 32)
+        .pack_as(&owner, "hybrid", Some("team-a"), 32)
         .unwrap();
     assert!(packed.used_tokens <= 32);
     assert!(!packed.facts.is_empty());
     assert_eq!(packed_amcp_bytes(&packed).unwrap(), 4096);
     assert!(compact_budget_fits_cell(&packed));
 
-    let ns_path = namespace_index_path(&env.data, "borisoff");
+    let ns_path = namespace_index_path(&env.data, "team-a");
     assert!(ns_path.exists(), "per-namespace index missing: {ns_path:?}");
-    assert!(env.data.join("ns/borisoff/index.sqlite").exists());
+    assert!(env.data.join("ns/team-a/index.sqlite").exists());
 }
 
 #[test]
@@ -248,13 +251,13 @@ fn pinned_activation_does_not_decay_like_episodic_facts() {
     assert!(pinned > episodic);
 
     let mut env = common::TestEnv::new();
-    let mut pinned_req = draft_write("borisoff", "Rule", "always use loopback bind");
+    let mut pinned_req = draft_write("team-a", "Rule", "always use loopback bind");
     pinned_req.pinned = true;
     pinned_req.phase = Some(MemoryPhase::Pinned);
     let pinned_note = env.store.write(pinned_req).unwrap();
     let episodic_note = env
         .store
-        .write(draft_write("borisoff", "Episode", "temporary scratch fact"))
+        .write(draft_write("team-a", "Episode", "temporary scratch fact"))
         .unwrap();
     let pinned_act = env.store.note_activation(&pinned_note.id).unwrap();
     let episodic_act = env.store.note_activation(&episodic_note.id).unwrap();
@@ -268,7 +271,7 @@ fn consolidate_keeps_audit_history_and_kl_drift_flags_shift() {
     for i in 0..3 {
         env.store
             .write(draft_write(
-                "borisoff",
+                "team-a",
                 "Standup",
                 &format!("daily standup notes about vault memory {i}"),
             ))
@@ -278,18 +281,18 @@ fn consolidate_keeps_audit_history_and_kl_drift_flags_shift() {
         .store
         .history_as(
             &wardmem::acl::Principal::local_owner(),
-            Some("borisoff"),
+            Some("team-a"),
             None,
             200,
         )
         .unwrap();
-    let (report, _) = env.store.consolidate(Some("borisoff"), false).unwrap();
+    let (report, _) = env.store.consolidate(Some("team-a"), false).unwrap();
     assert!(report.retained_audit);
     let after = env
         .store
         .history_as(
             &wardmem::acl::Principal::local_owner(),
-            Some("borisoff"),
+            Some("team-a"),
             None,
             200,
         )
@@ -300,7 +303,7 @@ fn consolidate_keeps_audit_history_and_kl_drift_flags_shift() {
     baseline.insert("agent".to_string(), 30);
     let mut recent = HashMap::new();
     recent.insert("web".to_string(), 15);
-    let drift = detect_kl_drift("borisoff", &recent, &baseline, 0.3);
+    let drift = detect_kl_drift("team-a", &recent, &baseline, 0.3);
     assert!(drift.flagged);
 
     let packed = pack_facts(
@@ -335,6 +338,7 @@ fn namespace_indexes_are_filesystem_isolated() {
             include_quarantined: false,
             as_of: None,
             limit: 10,
+            ..Default::default()
         })
         .unwrap();
     assert!(hits.iter().all(|hit| hit.namespace == "alpha"));
@@ -342,7 +346,7 @@ fn namespace_indexes_are_filesystem_isolated() {
 
 #[test]
 fn write_request_accepts_engine_fields() {
-    let mut req = WriteRequest::new("borisoff", "T", "body");
+    let mut req = WriteRequest::new("team-a", "T", "body");
     req.entity = Some("e".into());
     req.attribute = Some("a".into());
     req.derived_from = vec!["parent".into()];

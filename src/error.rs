@@ -49,6 +49,13 @@ pub enum Error {
     #[error("unauthorized")]
     Unauthorized,
 
+    #[error("unauthorized: {reason}; allowed_namespaces={allowed_namespaces:?}; allowed_origin_kinds={allowed_origin_kinds:?}")]
+    UnauthorizedPolicy {
+        reason: &'static str,
+        allowed_namespaces: Vec<String>,
+        allowed_origin_kinds: Vec<String>,
+    },
+
     #[error("write rejected by guard: {}", rule_ids.join(","))]
     GuardRejected { rule_ids: Vec<String> },
 

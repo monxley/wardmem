@@ -127,6 +127,28 @@ impl AuditLog {
         read_all_unlocked(&self.path)
     }
 
+    pub(crate) fn visible_after(
+        &self,
+        cursor: u64,
+        limit: usize,
+        visible: impl Fn(&AuditEntry) -> bool,
+    ) -> Result<Vec<AuditEntry>> {
+        let _lock = FileLock::exclusive(&self.lock_path())?;
+        let page = read_filtered(&self.path, limit, |entry| {
+            entry.seq > cursor && visible(entry)
+        })?;
+        // The append-only journal is already ordered by sequence.
+        for pair in page.windows(2) {
+            if pair[0].seq >= pair[1].seq {
+                return Err(Error::AuditCorrupt {
+                    seq: pair[1].seq,
+                    reason: "non-increasing sequence".into(),
+                });
+            }
+        }
+        Ok(page)
+    }
+
     pub fn last_hash(&self) -> Result<String> {
         let _lock = FileLock::exclusive(&self.lock_path())?;
         Ok(self.refresh_tail()?.head_hash)
@@ -169,6 +191,14 @@ impl AuditLog {
 }
 
 fn read_all_unlocked(path: &Path) -> Result<Vec<AuditEntry>> {
+    read_filtered(path, usize::MAX, |_| true)
+}
+
+fn read_filtered(
+    path: &Path,
+    limit: usize,
+    include: impl Fn(&AuditEntry) -> bool,
+) -> Result<Vec<AuditEntry>> {
     let file = fs::File::open(path)?;
     let reader = BufReader::new(file);
     let mut entries = Vec::new();
@@ -181,7 +211,12 @@ fn read_all_unlocked(path: &Path) -> Result<Vec<AuditEntry>> {
             seq: (idx as u64) + 1,
             reason: format!("invalid json: {e}"),
         })?;
-        entries.push(entry);
+        if include(&entry) {
+            entries.push(entry);
+            if entries.len() == limit {
+                break;
+            }
+        }
     }
     Ok(entries)
 }
