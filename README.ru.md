@@ -15,11 +15,45 @@
 ## Установка
 
 ```bash
-# из исходников (Rust 1.89+)
-cargo install --git https://github.com/monxley/wardmem --locked
-# после публикации crate:
-# cargo install wardmem --locked
+cargo install wardmem --locked
 ```
+
+Готовые бинарники лежат в [GitHub Releases](https://github.com/monxley/wardmem/releases). Перед установкой сверьте файл с `SHA256SUMS`:
+
+```bash
+# Linux x86_64 (при необходимости: wardmem-linux-x86_64-musl или wardmem-linux-aarch64)
+tag=v0.6.1
+asset=wardmem-linux-x86_64
+curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/${asset}"
+curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/SHA256SUMS"
+grep "  ${asset}\$" SHA256SUMS | sha256sum -c -
+chmod +x "$asset"
+sudo install -m 0755 "$asset" /usr/local/bin/wardmem
+```
+
+```bash
+# macOS arm64 (на Intel: wardmem-macos-x86_64)
+tag=v0.6.1
+asset=wardmem-macos-arm64
+curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/${asset}"
+curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/SHA256SUMS"
+grep "  ${asset}\$" SHA256SUMS | shasum -a 256 -c -
+chmod +x "$asset"
+sudo install -m 0755 "$asset" /usr/local/bin/wardmem
+```
+
+```powershell
+# Windows x86_64
+$tag = "v0.6.1"
+$asset = "wardmem-windows-x86_64.exe"
+Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/$tag/$asset" -OutFile $asset
+Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/$tag/SHA256SUMS" -OutFile SHA256SUMS
+$expected = ((Select-String -Path SHA256SUMS -Pattern "$asset$").Line -split '\s+')[0]
+$actual = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLower()
+if ($actual -ne $expected) { throw "SHA256 mismatch for $asset" }
+```
+
+Из git (Rust 1.89+): `cargo install --git https://github.com/monxley/wardmem --locked`.
 
 `wardmem --version` печатает `wardmem 0.6.1`.
 
@@ -317,8 +351,8 @@ cargo run --locked --example bench -- 10000
 - Владельческая stdio-сессия может сохранить заметку, которая совпала с эвристикой инъекции. Запись проходит с предупреждением вроде `SG-INJ-001`.
 - Оценки аномалий, KL drift и расстояния SimHash — классические эвристики. Пустые или крошечные namespace остаются на консервативном недоверенном prior, пока нет хотя бы двух базовых образцов.
 - Опубликованные smoke-цифры в [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) включают запись 10 000 заметок за 116015 мс на машине того прогона. Поиск в той же таблице оставался заметно ниже 1 мс. Это измерения одного запуска.
-- Crate ещё не опубликован на crates.io. Пока ставьте из git.
-- У релиза GitHub `v0.6.1` сейчас нет готовых бинарников.
+- После публикации на crates.io ставьте через `cargo install wardmem --locked`; иначе используйте бинарник из GitHub Releases или установку из git.
+- Релиз GitHub `v0.6.1` содержит готовые бинарники из раздела «Установка».
 
 ## Структура
 

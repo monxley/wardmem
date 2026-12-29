@@ -1,0 +1,226 @@
+name: Release
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to attach binaries to (example v0.6.1)
+        required: true
+        type: string
+      build_ref:
+        description: Git ref to checkout and build (defaults to the tag)
+        required: false
+        type: string
+        default: ""
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      build_ref: ${{ steps.meta.outputs.build_ref }}
+      expected_version: ${{ steps.meta.outputs.expected_version }}
+    steps:
+      - name: Resolve and validate tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_BUILD_REF: ${{ github.event.inputs.build_ref }}
+          REF_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="${INPUT_TAG}"
+            build_ref="${INPUT_BUILD_REF}"
+          else
+            tag="${REF_NAME}"
+            build_ref="${REF_NAME}"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: ${tag}"
+            exit 1
+          fi
+          if [ -z "$build_ref" ]; then
+            build_ref="$tag"
+          fi
+          if [[ ! "$build_ref" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "Invalid build_ref: ${build_ref}"
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if ! gh release view "$tag" --repo "$REPO" >/dev/null; then
+              echo "No existing GitHub release for ${tag}. Create the release first; this dispatch only uploads assets and does not create or move tags."
+              exit 1
+            fi
+          fi
+          expected_version="${tag#v}"
+          {
+            echo "tag=${tag}"
+            echo "build_ref=${build_ref}"
+            echo "expected_version=${expected_version}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Using release tag ${tag} and build_ref ${build_ref}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.meta.outputs.build_ref }}
+          persist-credentials: false
+      - name: Guard Cargo.toml version matches tag
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          BUILD_REF: ${{ steps.meta.outputs.build_ref }}
+          EXPECTED_VERSION: ${{ steps.meta.outputs.expected_version }}
+        run: |
+          set -euo pipefail
+          version="$(awk '
+            $0 == "[package]" { in_package=1; next }
+            /^\[/ { in_package=0 }
+            in_package && $1 == "version" {
+              gsub(/"/, "", $3)
+              print $3
+              exit
+            }
+          ' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "Could not read package version from Cargo.toml at ${BUILD_REF}"
+            exit 1
+          fi
+          if [ "$version" != "$EXPECTED_VERSION" ]; then
+            echo "Cargo.toml version ${version} at build_ref ${BUILD_REF} does not match tag ${TAG} (expected ${EXPECTED_VERSION})"
+            exit 1
+          fi
+          echo "Cargo.toml version ${version} matches tag ${TAG}"
+
+  build:
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            artifact: wardmem-linux-x86_64
+            bin: wardmem
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            artifact: wardmem-linux-x86_64-musl
+            bin: wardmem
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            artifact: wardmem-linux-aarch64
+            bin: wardmem
+          - os: macos-15
+            target: aarch64-apple-darwin
+            artifact: wardmem-macos-arm64
+            bin: wardmem
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            artifact: wardmem-macos-x86_64
+            bin: wardmem
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            artifact: wardmem-windows-x86_64.exe
+            bin: wardmem.exe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.build_ref }}
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal
+          rustup default 1.89.0
+          rustup target add ${{ matrix.target }}
+      - name: Install musl toolchain
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Stage artifact
+        env:
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.expected_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            chmod +x "dist/${{ matrix.artifact }}"
+            strip "dist/${{ matrix.artifact }}" || true
+          fi
+          reported="$("dist/${{ matrix.artifact }}" --version)"
+          echo "$reported"
+          if [[ "$reported" != *"${EXPECTED_VERSION}"* ]]; then
+            echo "Binary version '${reported}' does not report ${EXPECTED_VERSION}"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 7
+
+  upload:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          assets=(
+            wardmem-linux-x86_64
+            wardmem-linux-x86_64-musl
+            wardmem-linux-aarch64
+            wardmem-macos-arm64
+            wardmem-macos-x86_64
+            wardmem-windows-x86_64.exe
+          )
+          for asset in "${assets[@]}"; do
+            if [ ! -f "$asset" ]; then
+              echo "Missing release asset: ${asset}"
+              exit 1
+            fi
+          done
+          sha256sum "${assets[@]}" | tee SHA256SUMS
+      - name: Upload assets to existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if ! gh release view "$TAG" --repo "$REPO" >/dev/null; then
+              echo "No existing GitHub release for ${TAG}. Refusing to create or move a tag."
+              exit 1
+            fi
+          elif ! gh release view "$TAG" --repo "$REPO" >/dev/null; then
+            gh release create "$TAG" --repo "$REPO" --verify-tag --title "wardmem ${TAG}" --generate-notes
+          fi
+          gh release upload "$TAG" --repo "$REPO" --clobber \
+            dist/wardmem-linux-x86_64 \
+            dist/wardmem-linux-x86_64-musl \
+            dist/wardmem-linux-aarch64 \
+            dist/wardmem-macos-arm64 \
+            dist/wardmem-macos-x86_64 \
+            dist/wardmem-windows-x86_64.exe \
+            dist/SHA256SUMS
