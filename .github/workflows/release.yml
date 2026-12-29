@@ -118,7 +118,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             artifact: wardmem-linux-aarch64
             bin: wardmem
-          - os: macos-15
+          - os: macos-26
             target: aarch64-apple-darwin
             artifact: wardmem-macos-arm64
             bin: wardmem
