@@ -1,11 +1,12 @@
 [package]
 name = "wardmem"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
 description = "Security-first, local-first shared memory for AI agents"
 repository = "https://github.com/monxley/wardmem"
+homepage = "https://github.com/monxley/wardmem"
 readme = "README.md"
 keywords = ["mcp", "memory", "obsidian", "sqlite", "audit"]
 categories = ["command-line-utilities", "database"]

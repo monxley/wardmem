@@ -47,7 +47,7 @@ import time
 import urllib.error
 import urllib.request
 
-BRIDGE_VERSION = "0.6.0"
+BRIDGE_VERSION = "0.6.1"
 DEFAULT_PROFILE = "default"
 PROFILE_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 

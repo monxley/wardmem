@@ -1,0 +1,59 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.monxley/wardmem",
+  "title": "wardmem",
+  "description": "Security-first, local-first shared memory for AI agents: Markdown, trust levels, quarantine.",
+  "repository": {
+    "url": "https://github.com/monxley/wardmem",
+    "source": "github",
+    "id": "1513283679"
+  },
+  "websiteUrl": "https://github.com/monxley/wardmem",
+  "version": "0.6.1",
+  "packages": [
+    {
+      "registryType": "cargo",
+      "registryBaseUrl": "https://crates.io",
+      "identifier": "wardmem",
+      "version": "0.6.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
+        },
+        {
+          "type": "named",
+          "name": "--vault",
+          "value": "{vault}",
+          "variables": {
+            "vault": {
+              "description": "Directory that stores Markdown notes",
+              "isRequired": true,
+              "format": "filepath"
+            }
+          }
+        },
+        {
+          "type": "named",
+          "name": "--data-dir",
+          "value": "{data_dir}",
+          "variables": {
+            "data_dir": {
+              "description": "Directory for the SQLite index, audit log, and tokens",
+              "isRequired": true,
+              "format": "filepath"
+            }
+          }
+        },
+        {
+          "type": "named",
+          "name": "--transport",
+          "value": "stdio"
+        }
+      ]
+    }
+  ]
+}

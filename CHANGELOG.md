@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.1
+
+Rule-retrieval, change-tracking, and policy-ergonomics release on top of v0.6.0.
+
+- Add `active_rules_digest` MCP tool and CLI/engine support for compact, up-to-date active rule digests.
+- Add `changes_since` incremental feed to poll newly written, promoted, superseded, or revoked entries since a timestamp or cursor.
+- Filter superseded entries out of default search results while keeping full history accessible on demand.
+- Add actionable policy hints on permission denials without leaking foreign namespaces.
+- Enforce structured attribution (`author`, timestamp, and purpose) across writes and proposals.
+
+The crate version is `0.6.1`, matching the `v0.6.1` git tag. `wardmem --version` reports `wardmem 0.6.1`.
+
 ## 0.6.0
 
 Correctness, cryptography, operations, and retrieval-math release.
