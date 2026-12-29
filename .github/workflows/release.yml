@@ -9,6 +9,11 @@ on:
         description: Existing release tag to attach binaries to (example v0.6.1)
         required: true
         type: string
+      build_ref:
+        description: Git ref to checkout and build (defaults to the tag)
+        required: false
+        type: string
+        default: ""
 permissions:
   contents: read
 defaults:
@@ -19,12 +24,15 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      build_ref: ${{ steps.meta.outputs.build_ref }}
+      expected_version: ${{ steps.meta.outputs.expected_version }}
     steps:
       - name: Resolve and validate tag
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_BUILD_REF: ${{ github.event.inputs.build_ref }}
           REF_NAME: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -32,11 +40,20 @@ jobs:
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             tag="${INPUT_TAG}"
+            build_ref="${INPUT_BUILD_REF}"
           else
             tag="${REF_NAME}"
+            build_ref="${REF_NAME}"
           fi
           if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
             echo "Invalid release tag: ${tag}"
+            exit 1
+          fi
+          if [ -z "$build_ref" ]; then
+            build_ref="$tag"
+          fi
+          if [[ ! "$build_ref" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "Invalid build_ref: ${build_ref}"
             exit 1
           fi
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
@@ -45,8 +62,42 @@ jobs:
               exit 1
             fi
           fi
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "Using release tag ${tag}"
+          expected_version="${tag#v}"
+          {
+            echo "tag=${tag}"
+            echo "build_ref=${build_ref}"
+            echo "expected_version=${expected_version}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Using release tag ${tag} and build_ref ${build_ref}"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.meta.outputs.build_ref }}
+          persist-credentials: false
+      - name: Guard Cargo.toml version matches tag
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          BUILD_REF: ${{ steps.meta.outputs.build_ref }}
+          EXPECTED_VERSION: ${{ steps.meta.outputs.expected_version }}
+        run: |
+          set -euo pipefail
+          version="$(awk '
+            $0 == "[package]" { in_package=1; next }
+            /^\[/ { in_package=0 }
+            in_package && $1 == "version" {
+              gsub(/"/, "", $3)
+              print $3
+              exit
+            }
+          ' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "Could not read package version from Cargo.toml at ${BUILD_REF}"
+            exit 1
+          fi
+          if [ "$version" != "$EXPECTED_VERSION" ]; then
+            echo "Cargo.toml version ${version} at build_ref ${BUILD_REF} does not match tag ${TAG} (expected ${EXPECTED_VERSION})"
+            exit 1
+          fi
+          echo "Cargo.toml version ${version} matches tag ${TAG}"
 
   build:
     needs: prepare
@@ -82,7 +133,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          ref: ${{ needs.prepare.outputs.build_ref }}
           persist-credentials: false
       - name: Install Rust toolchain
         run: |
@@ -97,15 +148,21 @@ jobs:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: cargo build --locked --release --target ${{ matrix.target }}
       - name: Stage artifact
+        env:
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.expected_version }}
         run: |
+          set -euo pipefail
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.artifact }}"
           if [ "${{ runner.os }}" != "Windows" ]; then
             chmod +x "dist/${{ matrix.artifact }}"
             strip "dist/${{ matrix.artifact }}" || true
-            "dist/${{ matrix.artifact }}" --version
-          else
-            "dist/${{ matrix.artifact }}" --version
+          fi
+          reported="$("dist/${{ matrix.artifact }}" --version)"
+          echo "$reported"
+          if [[ "$reported" != *"${EXPECTED_VERSION}"* ]]; then
+            echo "Binary version '${reported}' does not report ${EXPECTED_VERSION}"
+            exit 1
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
