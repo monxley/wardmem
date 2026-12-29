@@ -10,6 +10,14 @@ homepage = "https://github.com/monxley/wardmem"
 readme = "README.md"
 keywords = ["mcp", "memory", "obsidian", "sqlite", "audit"]
 categories = ["command-line-utilities", "database"]
+exclude = [
+    ".github/",
+    "docs/assets/",
+    "contrib/",
+    "server.json",
+    "README.ru.md",
+    "rust-toolchain.toml",
+]
 
 [dependencies]
 axum = "0.8.9"

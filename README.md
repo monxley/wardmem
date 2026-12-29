@@ -15,11 +15,45 @@ The recording is a live run of the `wardmem 0.6.1` release binary over MCP stdio
 ## Install
 
 ```bash
-# from source (Rust 1.89+)
-cargo install --git https://github.com/monxley/wardmem --locked
-# after the crate is published:
-# cargo install wardmem --locked
+cargo install wardmem --locked
 ```
+
+Prebuilt binaries are on [GitHub Releases](https://github.com/monxley/wardmem/releases). Verify the download against `SHA256SUMS` before installing:
+
+```bash
+# Linux x86_64 (use wardmem-linux-x86_64-musl or wardmem-linux-aarch64 as needed)
+tag=v0.6.1
+asset=wardmem-linux-x86_64
+curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/${asset}"
+curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/SHA256SUMS"
+grep "  ${asset}\$" SHA256SUMS | sha256sum -c -
+chmod +x "$asset"
+sudo install -m 0755 "$asset" /usr/local/bin/wardmem
+```
+
+```bash
+# macOS arm64 (use wardmem-macos-x86_64 on Intel)
+tag=v0.6.1
+asset=wardmem-macos-arm64
+curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/${asset}"
+curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/SHA256SUMS"
+grep "  ${asset}\$" SHA256SUMS | shasum -a 256 -c -
+chmod +x "$asset"
+sudo install -m 0755 "$asset" /usr/local/bin/wardmem
+```
+
+```powershell
+# Windows x86_64
+$tag = "v0.6.1"
+$asset = "wardmem-windows-x86_64.exe"
+Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/$tag/$asset" -OutFile $asset
+Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/$tag/SHA256SUMS" -OutFile SHA256SUMS
+$expected = ((Select-String -Path SHA256SUMS -Pattern "$asset$").Line -split '\s+')[0]
+$actual = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLower()
+if ($actual -ne $expected) { throw "SHA256 mismatch for $asset" }
+```
+
+From git (Rust 1.89+): `cargo install --git https://github.com/monxley/wardmem --locked`.
 
 `wardmem --version` reports `wardmem 0.6.1`.
 
@@ -359,8 +393,8 @@ cargo run --locked --example bench -- 10000
 - An owner stdio session can store a note that matches an injection heuristic. The write succeeds with a warning such as `SG-INJ-001`.
 - Anomaly scores, KL drift, and SimHash distances are classical heuristics. Empty or tiny namespaces stay on a conservative untrusted prior until at least two baseline samples exist.
 - Published smoke numbers in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) include a 10,000-note write of 116015 ms on the machine used for that run. Search stayed well under 1 ms in the same table. Treat those figures as one-run measurements.
-- The crate is not yet published on crates.io. Install from git until that publish happens.
-- GitHub release `v0.6.1` currently has no prebuilt binaries.
+- Install with `cargo install wardmem --locked` after the crate is on crates.io, or use a GitHub Releases binary / git install.
+- GitHub release `v0.6.1` ships prebuilt binaries listed in the Install section.
 
 ## Layout
 
