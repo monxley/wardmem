@@ -25,7 +25,7 @@ jobs:
       - run: cargo test --locked --all-features
       - run: cargo test --locked --features psd-drift
       - run: cargo install cargo-hack --locked
-      - run: cargo hack --locked --each-feature --all-targets test
+      - run: cargo hack test --locked --each-feature --all-targets
       - name: Default build must not pull PQNoise or AMCP crypto crates
         run: |
           set -euo pipefail
