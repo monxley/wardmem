@@ -31,7 +31,7 @@ cargo install wardmem --locked
 
 `cargo install wardmem --locked` builds **core** only: local vault, stdio and loopback HTTP MCP, roles/ACL, quarantine, audit log, and FTS search. GitHub Release binaries are built with `--all-features`. From git (Rust 1.89+): `cargo install --git https://github.com/monxley/wardmem --locked`.
 
-`wardmem --version` reports `wardmem 0.8.0`.
+`wardmem --version` reports `wardmem 0.8.1`.
 
 Point your MCP client (Cline or any client that uses an `mcpServers` block) at stdio:
 
@@ -116,7 +116,7 @@ A loopback HTTP deployment with Bearer tokens and roles needs **core only**. Add
 
 ### Other install notes
 
-macOS: use `wardmem-macos-arm64` or `wardmem-macos-x86_64` and `shasum -a 256 -c -`. Windows: download `wardmem-windows-x86_64.exe` and compare `(Get-FileHash …).Hash` with `SHA256SUMS`. `wardmem --version` reports `wardmem 0.8.0`.
+macOS: use `wardmem-macos-arm64` or `wardmem-macos-x86_64` and `shasum -a 256 -c -`. Windows: download `wardmem-windows-x86_64.exe` and compare `(Get-FileHash …).Hash` with `SHA256SUMS`. `wardmem --version` reports `wardmem 0.8.1`.
 
 ## Why wardmem
 

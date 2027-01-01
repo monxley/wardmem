@@ -854,12 +854,61 @@ impl MemoryStore {
     }
 
     pub fn get(&self, id: &str) -> Result<Note> {
-        self.load_note_by_id(id)
+        let mut note = self.load_note_by_id(id)?;
+        self.redact_note_for_read(&mut note);
+        Ok(note)
+    }
+
+    fn rule_json_for_read(
+        &self,
+        namespace: &str,
+        note: &crate::index::IndexedNote,
+        priority: i64,
+    ) -> serde_json::Value {
+        let mut value = crate::digest::rule_json(namespace, note, priority);
+        if self.guard_mode == GuardMode::Redact {
+            if let Some(body) = value.get("body").and_then(|v| v.as_str()) {
+                value["body"] = serde_json::json!(crate::guard::secrets::redact_secrets(body));
+            }
+            if let Some(title) = value.get("title").and_then(|v| v.as_str()) {
+                value["title"] = serde_json::json!(crate::guard::secrets::redact_secrets(title));
+            }
+        }
+        value
+    }
+
+    fn redact_note_for_read(&self, note: &mut Note) {
+        if self.guard_mode != GuardMode::Redact {
+            return;
+        }
+        note.body = crate::guard::secrets::redact_secrets(&note.body);
+        let title = crate::guard::secrets::redact_secrets(&note.title());
+        note.set_str("title", title);
+    }
+
+    fn redact_delta_for_read(&self, value: &mut serde_json::Value) {
+        if self.guard_mode != GuardMode::Redact {
+            return;
+        }
+        for key in ["added", "changed", "rules"] {
+            if let Some(items) = value.get_mut(key).and_then(|v| v.as_array_mut()) {
+                for item in items {
+                    if let Some(body) = item.get("body").and_then(|v| v.as_str()) {
+                        item["body"] =
+                            serde_json::json!(crate::guard::secrets::redact_secrets(body));
+                    }
+                    if let Some(title) = item.get("title").and_then(|v| v.as_str()) {
+                        item["title"] =
+                            serde_json::json!(crate::guard::secrets::redact_secrets(title));
+                    }
+                }
+            }
+        }
     }
 
     pub fn get_as(&self, principal: &Principal, id: &str) -> Result<Note> {
         self.check_read_limit(principal)?;
-        let note = self.load_note_by_id(id).map_err(|_| Error::Unauthorized)?;
+        let mut note = self.load_note_by_id(id).map_err(|_| Error::Unauthorized)?;
         let namespace = note.namespace().unwrap_or_default();
         if !principal.allows_namespace(&namespace) {
             return Err(Error::Unauthorized);
@@ -867,6 +916,7 @@ impl MemoryStore {
         if note.trust_level() == TrustLevel::Quarantined && !principal.has(Capability::Promote) {
             return Err(Error::Unauthorized);
         }
+        self.redact_note_for_read(&mut note);
         let _ = self.index.record_access(id, record_now_unix());
         if let Some(ns) = note.namespace() {
             if let Some(index) = self.ns_indexes.get(&ns) {
@@ -923,7 +973,6 @@ impl MemoryStore {
         namespace: &str,
         min_trust: Option<&str>,
     ) -> Result<(String, usize, Vec<serde_json::Value>)> {
-        use serde_json::json;
         use std::cmp::Reverse;
         self.check_read_limit(principal)?;
         self.check_policy(principal, Some(namespace), None)?;
@@ -963,33 +1012,31 @@ impl MemoryStore {
                 ))
         });
         let total_active = notes.len();
-        let mut hasher = blake3::Hasher::new_derive_key("wardmem.active_rules_digest.v1");
-        let mut rules = Vec::new();
-        for (n, priority) in notes {
-            for field in [
-                namespace,
-                &n.id,
-                &n.hash,
-                &priority.to_string(),
-                n.recorded_at.as_deref().unwrap_or_default(),
-                n.trust_level.as_str(),
-            ] {
-                hasher.update(&(field.len() as u64).to_le_bytes());
-                hasher.update(field.as_bytes());
-            }
-            rules.push(json!({
-                "namespace": namespace, "id": n.id, "title": n.title, "body": n.body,
-                "tags": n.tag_list, "priority": priority, "pinned": n.pinned,
-                "recorded_at": n.recorded_at, "trust_level": n.trust_level,
-                "hash": n.hash, "supersedes": n.supersedes,
-                "author": n.author, "purpose": n.purpose, "local_time": n.local_time,
-            }));
-        }
-        Ok((
-            format!("blake3:{}", hasher.finalize().to_hex()),
-            total_active,
-            rules,
-        ))
+        let rules_version = crate::digest::hash_slice(
+            namespace,
+            min_trust_raw,
+            crate::digest::DIGEST_VERSION_LIMIT,
+            "full",
+            &notes,
+        );
+        self.remember_snapshot(
+            &rules_version,
+            crate::digest::VersionSnapshot {
+                namespace: namespace.to_owned(),
+                min_trust: min_trust_raw.to_owned(),
+                limit: crate::digest::DIGEST_VERSION_LIMIT,
+                mode: "full".into(),
+                members: notes
+                    .iter()
+                    .map(|(n, priority)| crate::digest::RuleMember::from_note(n, *priority))
+                    .collect(),
+            },
+        )?;
+        let rules = notes
+            .iter()
+            .map(|(n, priority)| self.rule_json_for_read(namespace, n, *priority))
+            .collect::<Vec<_>>();
+        Ok((rules_version, total_active, rules))
     }
 
     pub fn active_rules_digest_with(
@@ -1040,15 +1087,20 @@ impl MemoryStore {
         });
         let total_active = notes.len();
         let slice_limit = request.limit.unwrap_or(50).clamp(1, 200);
-        let slice: Vec<_> = notes.into_iter().take(slice_limit).collect();
+        let slice = notes;
         let _ = request.cursor;
 
         if request.mode == Some("core") {
             return self.hard_rules_core(principal, namespace, min_trust, min_trust_raw, &request);
         }
 
-        let rules_version =
-            crate::digest::hash_slice(namespace, min_trust_raw, slice_limit, "full", &slice);
+        let rules_version = crate::digest::hash_slice(
+            namespace,
+            min_trust_raw,
+            crate::digest::DIGEST_VERSION_LIMIT,
+            "full",
+            &slice,
+        );
 
         if request
             .if_version
@@ -1066,7 +1118,7 @@ impl MemoryStore {
             crate::digest::VersionSnapshot {
                 namespace: namespace.to_owned(),
                 min_trust: min_trust_raw.to_owned(),
-                limit: slice_limit,
+                limit: crate::digest::DIGEST_VERSION_LIMIT,
                 mode: "full".into(),
                 members: slice
                     .iter()
@@ -1082,7 +1134,6 @@ impl MemoryStore {
                 &rules_version,
                 DeltaSlice {
                     min_trust: min_trust_raw,
-                    limit: slice_limit,
                     total_active,
                     notes: &slice,
                     mode: "full",
@@ -1092,7 +1143,8 @@ impl MemoryStore {
 
         let rules = slice
             .iter()
-            .map(|(n, priority)| crate::digest::rule_json(namespace, n, *priority))
+            .take(slice_limit)
+            .map(|(n, priority)| self.rule_json_for_read(namespace, n, *priority))
             .collect::<Vec<_>>();
         Ok(json!({
             "namespace": namespace,
@@ -1233,31 +1285,26 @@ impl MemoryStore {
             let rules = slice
                 .notes
                 .iter()
-                .map(|(n, priority)| crate::digest::rule_json(namespace, n, *priority))
+                .map(|(n, priority)| self.rule_json_for_read(namespace, n, *priority))
                 .collect::<Vec<_>>();
-            return Ok(crate::digest::full_resync(
-                namespace,
-                rules_version,
-                slice.total_active,
-                rules,
-            ));
+            let mut value =
+                crate::digest::full_resync(namespace, rules_version, slice.total_active, rules);
+            self.redact_delta_for_read(&mut value);
+            return Ok(value);
         };
         if previous.namespace != namespace
             || previous.min_trust != slice.min_trust
-            || previous.limit != slice.limit
             || previous.mode != slice.mode
         {
             let rules = slice
                 .notes
                 .iter()
-                .map(|(n, priority)| crate::digest::rule_json(namespace, n, *priority))
+                .map(|(n, priority)| self.rule_json_for_read(namespace, n, *priority))
                 .collect::<Vec<_>>();
-            return Ok(crate::digest::full_resync(
-                namespace,
-                rules_version,
-                slice.total_active,
-                rules,
-            ));
+            let mut value =
+                crate::digest::full_resync(namespace, rules_version, slice.total_active, rules);
+            self.redact_delta_for_read(&mut value);
+            return Ok(value);
         }
         let mut removals = HashMap::new();
         let current_ids: std::collections::HashSet<&str> =
@@ -1273,14 +1320,16 @@ impl MemoryStore {
                 crate::digest::classify_removal(note.as_ref(), successor),
             );
         }
-        Ok(crate::digest::build_delta(
+        let mut value = crate::digest::build_delta(
             namespace,
             since_version,
             rules_version,
             &previous,
             slice.notes,
             &removals,
-        ))
+        );
+        self.redact_delta_for_read(&mut value);
+        Ok(value)
     }
 
     fn check_read_limit(&self, principal: &Principal) -> Result<()> {
@@ -1428,13 +1477,35 @@ impl MemoryStore {
                 continue;
             }
             let txid = dir.file_name().and_then(|name| name.to_str()).unwrap_or("");
-            let Some(_lock) =
-                crate::fsutil::FileLock::try_exclusive(&staging.join(format!("{txid}.lock")))?
-            else {
+            let lock_path = staging.join(format!("{txid}.lock"));
+            let Some(_lock) = crate::fsutil::FileLock::try_exclusive(&lock_path)? else {
                 continue;
             };
             let _ = self.recover_staging_dir(&dir);
             let _ = fs::remove_dir_all(&dir);
+            let _ = self.index.clear_split_tx(txid);
+            drop(_lock);
+            let _ = fs::remove_file(&lock_path);
+        }
+        if let Ok(entries) = fs::read_dir(&staging) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("lock") {
+                    continue;
+                }
+                let Some(txid) = path.file_stem().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if staging.join(txid).exists() {
+                    continue;
+                }
+                let Some(_lock) = crate::fsutil::FileLock::try_exclusive(&path)? else {
+                    continue;
+                };
+                let _ = self.index.clear_split_tx(txid);
+                drop(_lock);
+                let _ = fs::remove_file(&path);
+            }
         }
         Ok(())
     }
@@ -1489,7 +1560,13 @@ impl MemoryStore {
                 && index_path.as_deref() == Some(recorded_path.as_str())
                 && computed == recorded_hash;
             if !dest_ok {
-                let _ = fs::remove_file(&staged_path);
+                // A committed split whose staged bytes no longer match the
+                // recorded hash is evidence of tampering. Keep the file for
+                // inspection and let verify report it.
+                let quarantine = self.config.vault_root.join(".staging").join("quarantine");
+                let _ = fs::create_dir_all(&quarantine);
+                let quarantined = quarantine.join(format!("{txid}-{staged}"));
+                let _ = fs::rename(&staged_path, &quarantined);
                 continue;
             }
             let dest_path = resolve_in_vault(&self.config.vault_root, Path::new(&recorded_path))?;
@@ -1893,6 +1970,23 @@ impl MemoryStore {
                 });
             }
         }
+        let quarantine = self.config.vault_root.join(".staging").join("quarantine");
+        if quarantine.is_dir() {
+            let held = fs::read_dir(&quarantine)
+                .map(|entries| entries.flatten().count())
+                .unwrap_or(0);
+            if held > 0 {
+                return Ok(crate::audit::VerifyReport {
+                    ok: false,
+                    entries: entries.len() as u64,
+                    head_hash: crate::audit::verify_journal(&entries).head_hash,
+                    failure: Some(crate::audit::VerifyFailure {
+                        seq: 0,
+                        reason: format!("staging quarantine holds {held} tampered split file(s)"),
+                    }),
+                });
+            }
+        }
         let mut report = verify_notes(&entries, &notes);
         if report.ok {
             let warnings = cross_namespace_supersede_warnings(&notes, |_| true, true);
@@ -2188,8 +2282,19 @@ impl MemoryStore {
                 hits.push(SearchHit {
                     id: note.id.clone(),
                     namespace: note.namespace.clone(),
-                    title: note.title.clone(),
-                    snippet: snippet_from_note(&note.body, &query.query),
+                    snippet: snippet_from_note(
+                        &if self.guard_mode == GuardMode::Redact {
+                            crate::guard::secrets::redact_secrets(&note.body)
+                        } else {
+                            note.body.clone()
+                        },
+                        &query.query,
+                    ),
+                    title: if self.guard_mode == GuardMode::Redact {
+                        crate::guard::secrets::redact_secrets(&note.title)
+                    } else {
+                        note.title.clone()
+                    },
                     trust_level: note.trust_level,
                     score: item.score,
                     valid_from: note.valid_from.clone(),
@@ -2497,6 +2602,7 @@ impl MemoryStore {
             .or_else(|| original.get_str("purpose"));
         let original_taint = original.get_bool("taint");
         let mut planned = Vec::new();
+        let mut observations = Vec::new();
         for (idx, fact) in facts.iter().enumerate() {
             let mut title = format!("{} ({})", original.title(), idx + 1);
             let mut body = fact.clone();
@@ -2537,6 +2643,9 @@ impl MemoryStore {
                 scored.belief,
                 scored.taint,
             ));
+            if let Some(features) = scored.observation {
+                observations.push(features);
+            }
         }
         let mut successor_title = format!("{} (split)", original.title());
         let mut successor_body = format!(
@@ -2575,6 +2684,9 @@ impl MemoryStore {
             return Err(Error::Message(
                 "split_note refused because the successor would be quarantined".into(),
             ));
+        }
+        if let Some(features) = successor_scored.observation {
+            observations.push(features);
         }
 
         let txid = Ulid::generate().to_string();
@@ -2697,6 +2809,20 @@ impl MemoryStore {
         }
         let _ = fs::remove_dir_all(&staging_dir);
         self.index.clear_split_tx(&txid)?;
+        let _ = fs::remove_file(staging_root.join(format!("{txid}.lock")));
+        for features in observations {
+            self.baselines
+                .entry(namespace.clone())
+                .or_default()
+                .observe(&features);
+        }
+        if let Ok(payload) = serde_json::to_string(
+            self.baselines
+                .get(&namespace)
+                .unwrap_or(&NamespaceBaseline::default()),
+        ) {
+            let _ = self.index.save_baseline(&namespace, &payload);
+        }
         self.flush_audit_outbox()?;
         let still = self.load_note_by_id(id)?;
         if still.body != original_body {
@@ -3689,7 +3815,6 @@ struct StagedNote {
 
 struct DeltaSlice<'a> {
     min_trust: &'a str,
-    limit: usize,
     total_active: usize,
     notes: &'a [(crate::index::IndexedNote, i64)],
     mode: &'a str,

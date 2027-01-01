@@ -34,7 +34,9 @@ tokenizer.
    - store the new `rules_version`
 6. If the server returns `full_resync: true`, replace the cache with `rules`.
    That happens when the stored version is unknown (first run after upgrade,
-   snapshot eviction, or a different `limit` / `min_trust`).
+   snapshot eviction, or a different `min_trust`). The version covers the whole
+   matching slice, so a normal digest, a summary digest, and a delta response
+   issue the same `rules_version`.
 
 Old clients that omit the new parameters still receive the legacy digest:
 `namespace`, `rules_version`, `total_active`, `count`, and `rules` with bodies.

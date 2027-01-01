@@ -31,6 +31,22 @@ pub fn doctor(vault: &Path, data_dir: &Path) -> Result<DoctorReport> {
         check_mode("tokens.json", &data_dir.join("tokens.json")),
     ];
 
+    // Doctor is a diagnostic. It must not create a missing vault or data
+    // directory: the first run would otherwise fail the existence checks and
+    // the second run would look healthy only because doctor wrote the folders.
+    if !vault.exists() || !data_dir.exists() {
+        checks.push(DoctorCheck {
+            name: "open".to_string(),
+            ok: false,
+            detail: "vault or data directory is missing; create them or start wardmem serve before running doctor".to_string(),
+        });
+        return Ok(DoctorReport {
+            ok: false,
+            version: crate::version::VERSION.to_string(),
+            checks,
+        });
+    }
+
     match MemoryStore::open(StoreConfig {
         vault_root: vault.to_path_buf(),
         data_dir: data_dir.to_path_buf(),

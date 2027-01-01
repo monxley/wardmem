@@ -31,7 +31,7 @@ cargo install wardmem --locked
 
 `cargo install wardmem --locked` собирает только **core**: локальное хранилище, MCP через stdio и loopback HTTP, роли/ACL, карантин, журнал аудита и поиск FTS. Бинарники GitHub Release собираются с `--all-features`. Из git (Rust 1.89+): `cargo install --git https://github.com/monxley/wardmem --locked`.
 
-`wardmem --version` печатает `wardmem 0.8.0`.
+`wardmem --version` печатает `wardmem 0.8.1`.
 
 Укажите MCP-клиенту (Cline или любому клиенту с блоком `mcpServers`) stdio:
 
@@ -116,7 +116,7 @@ cargo build --locked --all-features
 
 ### Другие заметки об установке
 
-macOS: `wardmem-macos-arm64` или `wardmem-macos-x86_64` и `shasum -a 256 -c -`. Windows: `wardmem-windows-x86_64.exe`, сверка `(Get-FileHash …).Hash` с `SHA256SUMS`. `wardmem --version` печатает `wardmem 0.8.0`.
+macOS: `wardmem-macos-arm64` или `wardmem-macos-x86_64` и `shasum -a 256 -c -`. Windows: `wardmem-windows-x86_64.exe`, сверка `(Get-FileHash …).Hash` с `SHA256SUMS`. `wardmem --version` печатает `wardmem 0.8.1`.
 
 ## Зачем wardmem
 
