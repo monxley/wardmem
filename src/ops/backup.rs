@@ -270,6 +270,9 @@ fn collect_tree(root: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) -> 
             continue;
         }
         let path = entry.path();
+        if path.components().any(|part| part.as_os_str() == ".staging") {
+            continue;
+        }
         if prefix == "data" && is_sqlite_path(path) && !path.starts_with(root) {
             continue;
         }
@@ -293,6 +296,9 @@ fn collect_nonsqlite(root: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>
             continue;
         }
         let path = entry.path();
+        if path.components().any(|part| part.as_os_str() == ".staging") {
+            continue;
+        }
         if is_sqlite_path(path) {
             continue;
         }

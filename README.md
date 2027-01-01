@@ -9,21 +9,14 @@
 [![Release](https://img.shields.io/github/v/release/monxley/wardmem)](https://github.com/monxley/wardmem/releases/latest)
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/monxley/wardmem)
 
-![wardmem demo: write, search, secret rejected, owner injection stored with a warning, untrusted note quarantined, audit chain verified](docs/assets/wardmem-demo.gif)
+## Minimal setup in 2 minutes
 
-The recording is a live run of the `wardmem 0.6.1` release binary over MCP stdio. An owner paste that matches an injection heuristic is stored as `verified` with warning `SG-INJ-001`. The same class of untrusted write is quarantined when the origin is `web`.
-
-## Install
+Install a release binary and check it against `SHA256SUMS`, or build the default **core** feature set with Cargo.
 
 ```bash
-cargo install wardmem --locked
-```
-
-Prebuilt binaries are on [GitHub Releases](https://github.com/monxley/wardmem/releases). Verify the download against `SHA256SUMS` before installing:
-
-```bash
-# Linux x86_64 (use wardmem-linux-x86_64-musl or wardmem-linux-aarch64 as needed)
-tag=v0.7.0
+# Linux x86_64. Other assets: wardmem-linux-x86_64-musl, wardmem-linux-aarch64,
+# wardmem-macos-arm64, wardmem-macos-x86_64, wardmem-windows-x86_64.exe
+tag=v0.8.0
 asset=wardmem-linux-x86_64
 curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/${asset}"
 curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/SHA256SUMS"
@@ -33,34 +26,14 @@ sudo install -m 0755 "$asset" /usr/local/bin/wardmem
 ```
 
 ```bash
-# macOS arm64 (use wardmem-macos-x86_64 on Intel)
-tag=v0.7.0
-asset=wardmem-macos-arm64
-curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/${asset}"
-curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/SHA256SUMS"
-grep "  ${asset}\$" SHA256SUMS | shasum -a 256 -c -
-chmod +x "$asset"
-sudo install -m 0755 "$asset" /usr/local/bin/wardmem
+cargo install wardmem --locked
 ```
 
-```powershell
-# Windows x86_64
-$tag = "v0.7.0"
-$asset = "wardmem-windows-x86_64.exe"
-Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/$tag/$asset" -OutFile $asset
-Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/$tag/SHA256SUMS" -OutFile SHA256SUMS
-$expected = ((Select-String -Path SHA256SUMS -Pattern "$asset$").Line -split '\s+')[0]
-$actual = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLower()
-if ($actual -ne $expected) { throw "SHA256 mismatch for $asset" }
-```
+`cargo install wardmem --locked` builds **core** only: local vault, stdio and loopback HTTP MCP, roles/ACL, quarantine, audit log, and FTS search. GitHub Release binaries are built with `--all-features`. From git (Rust 1.89+): `cargo install --git https://github.com/monxley/wardmem --locked`.
 
-From git (Rust 1.89+): `cargo install --git https://github.com/monxley/wardmem --locked`.
+`wardmem --version` reports `wardmem 0.8.0`.
 
-`wardmem --version` reports `wardmem 0.7.1`.
-
-## Connect your MCP client
-
-Without a token, stdio starts as **Agent**. Cline can read and propose only in `default`. Set the namespace list with repeated `--stdio-namespace` or `WARDMEM_STDIO_NAMESPACES`. Use `memory_propose` for writes. Notes await review (`PROPOSED`) or enter quarantine (`QUARANTINED`).
+Point your MCP client (Cline or any client that uses an `mcpServers` block) at stdio:
 
 ```json
 {
@@ -78,7 +51,9 @@ Without a token, stdio starts as **Agent**. Cline can read and propose only in `
 }
 ```
 
-Put that `mcpServers` block in your MCP client's server settings. Use absolute paths. If the client cannot find `wardmem`, set `command` to the full binary path (`~/.cargo/bin/wardmem` after `cargo install`).
+Use absolute paths. If the client cannot find `wardmem`, set `command` to the full binary path (`~/.cargo/bin/wardmem` after `cargo install`). The server creates missing vault and data directories.
+
+Without a token, stdio starts as **Agent** on namespace `default`. Agent can read and `memory_propose`; proposed notes wait for review. Widen the namespace list with repeated `--stdio-namespace notes`. Opt into Owner with `--owner` only for a trusted local administrator; that session prints a warning on stderr. Role details: [`docs/ROLES.md`](docs/ROLES.md).
 
 ## Verified v0.7.0 behaviour
 
@@ -96,17 +71,52 @@ No-token Agent session: a read on `default` works, `memory_propose` returns `bel
 
 `WARDMEM_STDIO_ROLE=owner` and `WARDMEM_STDIO_ROLE=orchestrator` both exit 1 with a clear error. Owner and Orchestrator require CLI flags.
 
-## Try it in one minute
-
 ```bash
 mkdir -p "$HOME/.wardmem/vault" "$HOME/.wardmem/data"
-# add the mcpServers config above, then ask the agent:
-# "remember that the release is tagged only after CI is green"
-ls "$HOME/.wardmem/vault"/notes
 wardmem verify --vault "$HOME/.wardmem/vault" --data-dir "$HOME/.wardmem/data"
 ```
 
-A successful verify prints `ok entries=… head_hash=blake3:…`. Notes are ordinary Markdown files with YAML frontmatter.
+A successful verify prints `ok entries=… head_hash=blake3:…`.
+
+![wardmem demo: write, search, secret rejected, owner injection stored with a warning, untrusted note quarantined, audit chain verified](docs/assets/wardmem-demo.gif)
+
+The recording is a live MCP stdio demo: write, search, secret rejection, an owner injection stored with a warning, an untrusted note quarantined, and the audit chain verified. An owner paste that matches an injection heuristic is stored as `verified` with warning `SG-INJ-001`. The same class of untrusted write is quarantined when the origin is `web`.
+
+## Advanced
+
+Optional Cargo features stay in the tree. A core build returns a clear error if you invoke a command that was not compiled in.
+
+| Feature | What it enables | Extra crates |
+|---|---|---|
+| `core` (default) | Local vault, stdio + loopback HTTP MCP, roles/ACL, quarantine, BLAKE3 audit, FTS5 | none beyond the core server |
+| `sync` | E2EE namespace delta-sync (`wardmem sync`, `wardmem fleet`) | `chacha20poly1305`, `ciborium`, `ed25519-dalek` |
+| `privacy` | Tor SOCKS5, OHTTP relay lists, Poisson multiplexer | in-tree; no extra crates |
+| `advanced` | AMCP/1 and PQNoise / ML-KEM-768 (`--transport amcp`, `--pqnoise`, `invite`, `bridge`, `quarantine-reset`) | `ml-kem`, `snow`, `curve25519-dalek`, `sha2`, `x25519-dalek`, plus shared sync crypto crates |
+| `psd-drift` | Optional density snapshot | none |
+
+**BREAKING:** cryptography and networking moved behind Cargo features. `cargo install wardmem` now installs `core` only, without sync, AMCP, Tor/OHTTP or ML-KEM/Noise. To restore the previous behaviour, use `cargo install wardmem --features sync,privacy,advanced` or `--all-features`. Commands and flags of missing features exit with an error; there is no silent downgrade.
+
+| Command or flag | Feature |
+|---|---|
+| `wardmem sync`, `wardmem fleet` | `sync` |
+| `--ohttp-relay`, `--tor-socks`, `--poisson-mean`, `--poisson-zero-ms` | `privacy` |
+| `--transport amcp`, `invite`, `connect`, `bridge`, `delegate`, `quarantine-reset`, `--pqnoise` | `advanced` |
+
+```bash
+cargo install wardmem --locked --features sync
+cargo install wardmem --locked --features sync,privacy,advanced
+cargo build --locked --all-features
+```
+
+A loopback HTTP deployment with Bearer tokens and roles needs **core only**. Add `sync` only if that host replicates namespaces. Tor, OHTTP, the multiplexer, AMCP, and PQNoise are unused on that path.
+
+- Roles and token migration: [`docs/ROLES.md`](docs/ROLES.md)
+- Audit chain: `wardmem verify --vault ./vault --data-dir ./data`
+- Sync, privacy, and PQNoise examples stay in the sections below.
+
+### Other install notes
+
+macOS: use `wardmem-macos-arm64` or `wardmem-macos-x86_64` and `shasum -a 256 -c -`. Windows: download `wardmem-windows-x86_64.exe` and compare `(Get-FileHash …).Hash` with `SHA256SUMS`. `wardmem --version` reports `wardmem 0.8.0`.
 
 ## Why wardmem
 
@@ -130,6 +140,8 @@ A successful verify prints `ok entries=… head_hash=blake3:…`. Notes are ordi
 wardmem keeps agent memory as plain files on the local machine, records who wrote what, and holds untrusted writes until an Owner or Orchestrator promotes them.
 
 ## Status
+
+**v0.8.0** splits the default install to **core** and adds digest delta sync, a hard-rule core, a budgeted `memory_pack`, and `split_note`. `changes_since` cursors are opaque audit entry hashes. See [`docs/TOKEN_ECONOMY.md`](docs/TOKEN_ECONOMY.md).
 
 **v0.7.1** caps MCP tool results and pages large lists so hosts that drop oversized payloads still deliver rules. Agents must follow `next_cursor` until it is absent. An empty or absent result is not proof that no rules exist. See [paging for agents](docs/MCP-PAGING.md).
 
@@ -155,6 +167,11 @@ cargo fmt --check
 cargo clippy --locked -- -D warnings
 cargo clippy --all-targets --locked -- -D warnings
 cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --locked --no-default-features --features core
+cargo test --locked --features sync
+cargo test --locked --features privacy
+cargo test --locked --features advanced
+cargo test --locked --all-features
 cargo test --locked --features psd-drift
 ```
 
@@ -228,12 +245,13 @@ For a trusted Owner session, append `--owner` to `args`. The server warns on std
 | `memory_verify` | `read` except `external_agent` | true |
 | `memory_export_md` | owner, `stdio` only | false |
 | `memory_reindex` | owner, `stdio` only | false |
+| `split_note` | `write_verified` | false |
 
 `memory_search`, `memory_get`, and `memory_history` accept `as_of` for point-in-time reads.
 
-`active_rules_digest` requires a namespace. It returns active rules ordered by pin, highest integer `priority:N` tag (default 0), recording time, then ID. `rules_version` covers the whole matching slice. Minimum trust defaults to `agent_draft`, as in search. Each page holds at most 50 rules by default (`limit` 1–200) and never exceeds the MCP result-size cap. Follow `next_cursor` until it is absent.
+`active_rules_digest` requires a namespace. It returns active rules ordered by pin, highest integer `priority:N` tag (default 0), recording time, then ID. `rules_version` covers the whole matching slice. Minimum trust defaults to `agent_draft`, as in search. Each page holds at most 50 rules by default (`limit` 1–200) and never exceeds the MCP result-size cap. Follow `next_cursor` until it is absent. Optional `if_version` returns `not_modified` when the slice is unchanged. Optional `since_version` returns added or changed bodies plus superseded, retracted, and revoked ids. `mode: "core"` returns the hard-rule core. See [`docs/TOKEN_ECONOMY.md`](docs/TOKEN_ECONOMY.md).
 
-`changes_since` accepts an optional namespace and a cursor (default 0). Pass back `next_cursor` for the same scope. It advances only to the last visible change. Both tools clamp `limit` to 1–200 and default to 50. The size cap can return fewer items than `limit`; keep paging while `has_more` is true or `next_cursor` is present.
+`changes_since` accepts an optional namespace and an opaque cursor (the previous `next_cursor`, an audit entry hash). Pass back `next_cursor` for the same scope. It advances only to the last visible change. A missing, invisible, or forged cursor returns `full_resync_required`. Both tools clamp `limit` to 1–200 and default to 50. The size cap can return fewer items than `limit`; keep paging while `has_more` is true or `next_cursor` is present.
 
 Paging details for agents: [`docs/MCP-PAGING.md`](docs/MCP-PAGING.md).
 
@@ -283,7 +301,7 @@ Override the directory with `--config-dir` or `WARDMEM_CONFIG_DIR`, and the prof
 
 ## Earlier live transcripts
 
-The header GIF is the v0.6.1 demo. Older throwaway-stand transcripts remain in `docs/assets/`:
+The header GIF is the stdio demo above. Older throwaway-stand transcripts remain in `docs/assets/`:
 
 - v0.5.0: [`docs/assets/wardmem-v050-live-demo.txt`](docs/assets/wardmem-v050-live-demo.txt)
 - v0.4.0: [`docs/assets/wardmem-v040-live-demo.txt`](docs/assets/wardmem-v040-live-demo.txt)
@@ -398,6 +416,7 @@ Policy lives in `data/wardmem.json`:
 
 - **v0.2 AMCP/1:** anonymous unlinkable MCP. See [`docs/AMCP-1.md`](docs/AMCP-1.md)
 - **v0.3 Memory Engine:** bi-temporal BLAKE3 Merkle-DAG, hybrid retrieval, `memory_pack`. See [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md)
+- **Token economy:** delta sync, hard-rule core, and budgeted pack. See [`docs/TOKEN_ECONOMY.md`](docs/TOKEN_ECONOMY.md)
 - **v0.4–v0.6:** E2EE sync, PQNoise, migrate/fleet/metrics, tombstone-preserving reindex, RFC 6962 Merkle trees. See [`CHANGELOG.md`](CHANGELOG.md)
 - Remote HTTPS only behind a TLS reverse proxy: [`docs/REMOTE_HTTPS.md`](docs/REMOTE_HTTPS.md)
 
@@ -416,8 +435,8 @@ cargo run --locked --example bench -- 10000
 - An owner stdio session can store a note that matches an injection heuristic. The write succeeds with a warning such as `SG-INJ-001`.
 - Anomaly scores, KL drift, and SimHash distances are classical heuristics. Empty or tiny namespaces stay on a conservative untrusted prior until at least two baseline samples exist.
 - Published smoke numbers in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) include a 10,000-note write of 116015 ms on the machine used for that run. Search stayed well under 1 ms in the same table. Treat those figures as one-run measurements.
-- Install with `cargo install wardmem --locked` after the crate is on crates.io, or use a GitHub Releases binary / git install.
-- The Install commands target the `v0.7.0` release assets.
+- `cargo install wardmem --locked` builds the default `core` feature set. Release binaries ship with `--all-features`.
+- The install commands target the `v0.8.0` release assets.
 
 ## Layout
 

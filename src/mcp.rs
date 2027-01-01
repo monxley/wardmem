@@ -155,13 +155,16 @@ struct DigestArgs {
     namespace: String,
     min_trust: Option<String>,
     limit: Option<usize>,
+    if_version: Option<String>,
+    since_version: Option<String>,
+    mode: Option<String>,
     cursor: Option<String>,
     fields: Option<String>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ChangesArgs {
     namespace: Option<String>,
-    cursor: Option<u64>,
+    cursor: Option<String>,
     limit: Option<usize>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -201,6 +204,7 @@ struct WriteArgs {
     source_ref: Option<String>,
     supersedes: Option<String>,
     expected_hash: Option<String>,
+    summary: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -240,6 +244,14 @@ struct PackArgs {
     cursor: Option<String>,
     fields: Option<String>,
     limit: Option<usize>,
+    tags: Option<Vec<String>>,
+    role: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SplitArgs {
+    id: String,
+    purpose: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -256,7 +268,7 @@ struct ExportArgs {
 #[tool_router]
 impl WardmemServer {
     #[tool(
-        description = "Return ordered active rules and a version digest for the whole matching slice. Results are paged to stay under the MCP result-size cap. Follow next_cursor until it is absent. An empty or absent result is not proof that no rules exist. Pass fields=summary to list id, title, tags, priority, hash, and trust without bodies, then fetch bodies with memory_get. If stale_cursor is true, restart from the first page. Minimum trust defaults to agent_draft. Limit is the maximum rules per page (default 50, 1-200).",
+        description = "Return ordered active rules and a version digest for the whole matching slice. Results are paged to stay under the MCP result-size cap. Follow next_cursor until it is absent. An empty or absent result is not proof that no rules exist. Pass fields=summary to list id, title, tags, priority, hash, and trust without bodies, then fetch bodies with memory_get. If stale_cursor is true, restart from the first page. Minimum trust defaults to agent_draft. Limit is the maximum rules per page (default 50, 1-200). Optional if_version returns not_modified; since_version returns a membership delta; mode=core returns the hard-rule core.",
         annotations(read_only_hint = true)
     )]
     async fn active_rules_digest(
@@ -267,13 +279,49 @@ impl WardmemServer {
         let principal = self.principal_for(&ctx).await?;
         let cap = self.result_cap();
         let request_id = request_id_json(&ctx.id);
+        if args.if_version.is_some() || args.since_version.is_some() || args.mode.is_some() {
+            let mut value = match self.store.lock().await.active_rules_digest_with(
+                &principal,
+                crate::digest::DigestRequest {
+                    namespace: &args.namespace,
+                    min_trust: args.min_trust.as_deref(),
+                    limit: args.limit,
+                    if_version: args.if_version.as_deref(),
+                    since_version: args.since_version.as_deref(),
+                    mode: args.mode.as_deref(),
+                    cursor: args.cursor.as_deref(),
+                },
+            ) {
+                Ok(value) => value,
+                Err(err) => {
+                    return self.tool_error_with_hint(&principal, Some(&args.namespace), err)
+                }
+            };
+            self.attach_stdio_hint(&principal, &args.namespace, &mut value);
+            let page_limit = args.limit.unwrap_or(50).clamp(1, 200);
+            match page_digest_payload(value, args.cursor.as_deref(), page_limit, cap, &request_id) {
+                Ok(page) => return self.ok_capped(page, &ctx),
+                Err(PageCursorError::Stale) => {
+                    return self.ok_capped(
+                        stale_cursor_payload(
+                            None,
+                            "rules changed since this cursor was issued; restart from the first page",
+                        ),
+                        &ctx,
+                    );
+                }
+                Err(PageCursorError::Invalid) => {
+                    return tool_store_error(Error::Message("invalid cursor".to_string()));
+                }
+            }
+        }
         let snapshot = {
             let store = self.store.lock().await;
             store.active_rules_snapshot(&principal, &args.namespace, args.min_trust.as_deref())
         };
         let (rules_version, total_active, mut rules) = match snapshot {
             Ok(value) => value,
-            Err(err) => return tool_store_error(err),
+            Err(err) => return self.tool_error_with_hint(&principal, Some(&args.namespace), err),
         };
         if summary_fields_requested(args.fields.as_deref()) {
             rules = rules.iter().map(compact_rule).collect();
@@ -322,11 +370,13 @@ impl WardmemServer {
                 request_id: &request_id,
             },
         );
+        let mut page = page;
+        self.attach_stdio_hint(&principal, &args.namespace, &mut page);
         self.ok_capped(page, &ctx)
     }
 
     #[tool(
-        description = "List visible audit changes after cursor (default 0). Results are paged to stay under the MCP result-size cap. Follow next_cursor until has_more is false. An empty or absent result is not proof that no changes exist. Limit defaults to 50 (1-200).",
+        description = "List visible audit changes after an opaque cursor (the previous next_cursor, an audit entry hash). Results are paged to stay under the MCP result-size cap. Follow next_cursor until has_more is false. An empty or absent result is not proof that no changes exist. A missing, invisible, or forged cursor returns full_resync_required. Limit defaults to 50 (1-200).",
         annotations(read_only_hint = true)
     )]
     async fn changes_since(
@@ -340,7 +390,7 @@ impl WardmemServer {
             let store = self.store.lock().await;
             store.changes_since(
                 &principal,
-                args.cursor,
+                args.cursor.as_deref(),
                 args.namespace.as_deref(),
                 args.limit,
             )
@@ -351,7 +401,7 @@ impl WardmemServer {
                 cap_changes_page(&mut value, cap, &request_id);
                 self.ok_capped(value, &ctx)
             }
-            Err(err) => tool_store_error(err),
+            Err(err) => self.tool_error_with_hint(&principal, args.namespace.as_deref(), err),
         }
     }
 
@@ -760,11 +810,13 @@ impl WardmemServer {
         let page_limit = args.limit.unwrap_or(50).clamp(1, 200);
         let request_id = request_id_json(&ctx.id);
         let store = self.store.lock().await;
-        match store.pack_as(
+        match store.pack_as_filtered(
             &principal,
             &args.query,
             args.namespace.as_deref(),
             args.budget_tokens,
+            args.tags.as_deref(),
+            args.role.as_deref(),
         ) {
             Ok(packed) => {
                 let mut facts = Vec::new();
@@ -830,6 +882,29 @@ impl WardmemServer {
                 );
                 self.ok_capped(page, &ctx)
             }
+            Err(err) => self.tool_error_with_hint(&principal, args.namespace.as_deref(), err),
+        }
+    }
+
+    #[tool(
+        description = "Split a long note into atomic facts linked by derived_from, then supersede the original with an index note. Existing history is not mutated.",
+        annotations(read_only_hint = false)
+    )]
+    async fn split_note(
+        &self,
+        Parameters(args): Parameters<SplitArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let principal = self.principal_for(&ctx).await?;
+        let mut store = self.store.lock().await;
+        match store.split_note(&principal, &args.id, args.purpose.as_deref()) {
+            Ok(value) => {
+                let cap = self.result_cap();
+                let request_id = request_id_json(&ctx.id);
+                let mut value = value;
+                enforce_cap(&mut value, cap, &request_id);
+                self.ok_capped(value, &ctx)
+            }
             Err(err) => tool_store_error(err),
         }
     }
@@ -887,6 +962,7 @@ impl WardmemServer {
         req.source_ref = args.source_ref;
         req.supersedes = args.supersedes;
         req.expected_hash = args.expected_hash;
+        req.summary = args.summary;
         let mut store = self.store.lock().await;
         let result = if verified {
             store.write_verified(&principal, req)
@@ -1464,9 +1540,64 @@ fn tool_store_error(err: Error) -> Result<CallToolResult, McpError> {
     )]))
 }
 
+impl WardmemServer {
+    fn default_stdio_agent(&self, principal: &Principal) -> bool {
+        self.transport == TransportKind::Stdio
+            && principal.role == Role::Agent
+            && principal.namespaces == ["default"]
+    }
+
+    fn stdio_namespace_hint(
+        &self,
+        principal: &Principal,
+        namespace: Option<&str>,
+    ) -> Option<String> {
+        if !self.default_stdio_agent(principal) {
+            return None;
+        }
+        let ns = namespace.unwrap_or("<ns>");
+        Some(format!(
+            "This stdio Agent can see only the default namespace. Use `--stdio-namespace {ns}` or connect with a token."
+        ))
+    }
+
+    fn attach_stdio_hint(&self, principal: &Principal, namespace: &str, value: &mut Value) {
+        let empty = value
+            .get("count")
+            .and_then(Value::as_u64)
+            .is_some_and(|count| count == 0)
+            || value
+                .get("rules")
+                .and_then(Value::as_array)
+                .is_some_and(|rules| rules.is_empty());
+        if empty {
+            if let Some(hint) = self.stdio_namespace_hint(principal, Some(namespace)) {
+                value["hint"] = json!(hint);
+            }
+        }
+    }
+
+    fn tool_error_with_hint(
+        &self,
+        principal: &Principal,
+        namespace: Option<&str>,
+        err: Error,
+    ) -> Result<CallToolResult, McpError> {
+        let mut message = public_error(&err);
+        if matches!(err, Error::UnauthorizedPolicy { .. } | Error::Unauthorized) {
+            if let Some(hint) = self.stdio_namespace_hint(principal, namespace) {
+                message = format!("{message}. {hint}");
+            }
+        }
+        Ok(CallToolResult::error(vec![ContentBlock::text(message)]))
+    }
+}
+
 fn public_error(err: &Error) -> String {
     match err {
-        Error::Unauthorized | Error::NotFound(_) => "unauthorized".to_string(),
+        Error::Unauthorized | Error::UnauthorizedPolicy { .. } | Error::NotFound(_) => {
+            "unauthorized".to_string()
+        }
         Error::GuardRejected { rule_ids } => {
             format!("write rejected by guard: {}", rule_ids.join(","))
         }
@@ -1476,8 +1607,7 @@ fn public_error(err: &Error) -> String {
         | Error::Yaml(_)
         | Error::Json(_)
         | Error::AuditCorrupt { .. } => "internal error".to_string(),
-        Error::UnauthorizedPolicy { .. }
-        | Error::InvalidNamespace(_)
+        Error::InvalidNamespace(_)
         | Error::InvalidTrust(_)
         | Error::InvalidOrigin(_)
         | Error::InvalidHash(_)
@@ -1496,6 +1626,136 @@ fn ok_json(value: Value) -> Result<CallToolResult, McpError> {
 enum PageCursorError {
     Invalid,
     Stale,
+}
+
+fn page_digest_payload(
+    mut value: Value,
+    cursor: Option<&str>,
+    limit: usize,
+    cap: usize,
+    request_id: &Value,
+) -> Result<Value, PageCursorError> {
+    if value.get("not_modified") == Some(&json!(true)) {
+        enforce_cap(&mut value, cap, request_id);
+        return Ok(value);
+    }
+    let version = value
+        .get("rules_version")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if let Some(rules) = value.get("rules").and_then(Value::as_array).cloned() {
+        let offset = parse_page_cursor(
+            cursor,
+            "active_rules_digest",
+            Some(&version),
+            None,
+            rules.len(),
+        )?;
+        let mut envelope = value.as_object().cloned().unwrap_or_default();
+        envelope.remove("rules");
+        envelope.remove("count");
+        return Ok(page_list(
+            envelope,
+            &rules,
+            PageSpec {
+                list_key: "rules",
+                offset,
+                max_items: limit,
+                cap,
+                tool: "active_rules_digest",
+                version: Some(&version),
+                fingerprint: None,
+                request_id,
+            },
+        ));
+    }
+    let mut items = Vec::new();
+    for key in ["superseded", "retracted", "revoked", "removed"] {
+        if let Some(ids) = value.get(key).and_then(Value::as_array) {
+            for id in ids {
+                items.push(json!({"list": key, "id": id}));
+            }
+        }
+    }
+    for key in ["added", "changed"] {
+        if let Some(rules) = value.get(key).and_then(Value::as_array) {
+            for rule in rules {
+                let mut item = rule.clone();
+                item["list"] = json!(key);
+                items.push(item);
+            }
+        }
+    }
+    if items.is_empty() {
+        enforce_cap(&mut value, cap, request_id);
+        return Ok(value);
+    }
+    let offset = parse_page_cursor(
+        cursor,
+        "active_rules_digest_delta",
+        Some(&version),
+        None,
+        items.len(),
+    )?;
+    let mut envelope = value.as_object().cloned().unwrap_or_default();
+    for key in [
+        "added",
+        "changed",
+        "superseded",
+        "retracted",
+        "revoked",
+        "removed",
+    ] {
+        envelope.insert(key.into(), json!([]));
+    }
+    let page = page_list(
+        envelope,
+        &items,
+        PageSpec {
+            list_key: "items",
+            offset,
+            max_items: limit,
+            cap,
+            tool: "active_rules_digest_delta",
+            version: Some(&version),
+            fingerprint: None,
+            request_id,
+        },
+    );
+    let mut page = page;
+    let taken = page
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(obj) = page.as_object_mut() {
+        obj.remove("items");
+        for item in taken {
+            let list = item
+                .get("list")
+                .and_then(Value::as_str)
+                .unwrap_or("added")
+                .to_string();
+            let mut item = item;
+            if let Some(map) = item.as_object_mut() {
+                map.remove("list");
+            }
+            let entry = if matches!(
+                list.as_str(),
+                "superseded" | "retracted" | "revoked" | "removed"
+            ) {
+                item.get("id").cloned().unwrap_or(item)
+            } else {
+                item
+            };
+            if let Some(arr) = obj.get_mut(&list).and_then(Value::as_array_mut) {
+                arr.push(entry);
+            }
+        }
+    }
+    enforce_cap(&mut page, cap, request_id);
+    Ok(page)
 }
 
 fn parse_page_cursor(
@@ -1551,7 +1811,11 @@ fn cap_changes_page(value: &mut Value, cap: usize, request_id: &Value) {
         }
         return;
     }
-    let original_cursor = value.get("cursor").and_then(Value::as_u64).unwrap_or(0);
+    let original_cursor = value
+        .get("cursor")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let mut kept = Vec::new();
     for change in &changes {
         let mut candidate = kept.clone();
@@ -1562,8 +1826,8 @@ fn cap_changes_page(value: &mut Value, cap: usize, request_id: &Value) {
         probe["has_more"] = json!(true);
         let next = candidate
             .last()
-            .and_then(|item| item.get("seq").and_then(Value::as_u64))
-            .unwrap_or(original_cursor);
+            .and_then(|item| item.get("cursor").and_then(Value::as_str))
+            .unwrap_or(original_cursor.as_str());
         probe["next_cursor"] = json!(next);
         probe["count"] = json!(candidate.len());
         if crate::mcp_page::wire_response_bytes(&probe, request_id) <= cap {
@@ -1581,9 +1845,9 @@ fn cap_changes_page(value: &mut Value, cap: usize, request_id: &Value) {
                     shrunk["title"] = json!(chars[..mid].iter().collect::<String>());
                     probe["changes"] = json!([shrunk.clone()]);
                     probe["next_cursor"] = json!(shrunk
-                        .get("seq")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(original_cursor));
+                        .get("cursor")
+                        .and_then(Value::as_str)
+                        .unwrap_or(original_cursor.as_str()));
                     if crate::mcp_page::wire_response_bytes(&probe, request_id) <= cap {
                         lo = mid;
                     } else {
@@ -1605,8 +1869,8 @@ fn cap_changes_page(value: &mut Value, cap: usize, request_id: &Value) {
         value["has_more"] = json!(true);
         let next = kept
             .last()
-            .and_then(|change| change.get("seq").and_then(Value::as_u64))
-            .unwrap_or(original_cursor);
+            .and_then(|change| change.get("cursor").and_then(Value::as_str))
+            .unwrap_or(original_cursor.as_str());
         value["next_cursor"] = json!(next);
     } else if value.get("truncated").is_none() {
         value["truncated"] = json!(value.get("has_more") == Some(&json!(true)));
@@ -1666,6 +1930,9 @@ fn frontmatter_json(note: &Note) -> Value {
     let mut map = serde_json::Map::new();
     for (key, value) in note.raw.iter() {
         if let Some(key) = key.as_str() {
+            if key == "prev_hash" {
+                continue;
+            }
             map.insert(key.to_string(), yaml_to_json(value));
         }
     }

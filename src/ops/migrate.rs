@@ -89,7 +89,13 @@ fn has_markdown(root: &Path) -> bool {
     WalkDir::new(root)
         .into_iter()
         .filter_map(|e| e.ok())
-        .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md"))
+        .any(|e| {
+            e.path().extension().and_then(|s| s.to_str()) == Some("md")
+                && !e
+                    .path()
+                    .components()
+                    .any(|part| part.as_os_str() == ".staging")
+        })
 }
 
 pub fn migrate_store(
@@ -168,7 +174,13 @@ pub fn migrate_store(
         notes = WalkDir::new(vault)
             .into_iter()
             .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md"))
+            .filter(|e| {
+                e.path().extension().and_then(|s| s.to_str()) == Some("md")
+                    && !e
+                        .path()
+                        .components()
+                        .any(|part| part.as_os_str() == ".staging")
+            })
             .count();
     }
 

@@ -11,8 +11,8 @@ use crate::clock::{now_rfc3339, today_utc};
 use crate::engine::trust::{apply_verify, consolidation_gate, TrustVector};
 use crate::engine::{
     activation, belief_key, dag_hash, dag_hash_matches, derived_closure, fact_visible_as_of,
-    hybrid_fuse, pack_facts, parse_parent_hashes, record_now_unix, resolve_belief, unix_seconds,
-    AuthorityWrite, BeliefDecision, HybridCandidate,
+    hybrid_fuse, pack_budgeted, parse_parent_hashes, record_now_unix, resolve_belief, unix_seconds,
+    AuthorityWrite, BeliefDecision, HybridCandidate, PackCandidate,
 };
 use crate::error::{Error, Result};
 use crate::guard::anomaly::{supersedes_anomalies, EntryFeatures, NamespaceBaseline};
@@ -82,6 +82,7 @@ pub struct WriteRequest {
     pub derived_from: Vec<String>,
     pub phase: Option<MemoryPhase>,
     pub pinned: bool,
+    pub summary: Option<String>,
     pub client_id: String,
     pub extra: yaml_serde::Mapping,
     pub write_verified: bool,
@@ -123,6 +124,7 @@ impl WriteRequest {
             derived_from: Vec::new(),
             phase: None,
             pinned: false,
+            summary: None,
             client_id: "local".to_string(),
             extra: yaml_serde::Mapping::new(),
             write_verified: false,
@@ -165,6 +167,12 @@ pub struct MemoryStore {
     breaker: CircuitBreaker,
     baselines: HashMap<String, NamespaceBaseline>,
     sync_trust: HashMap<String, TrustLevel>,
+    #[cfg(feature = "test-hooks")]
+    split_fail_after_atom: Option<usize>,
+    #[cfg(feature = "test-hooks")]
+    audit_fail_flush: bool,
+    #[cfg(feature = "test-hooks")]
+    split_crash_after_commit: bool,
 }
 
 impl MemoryStore {
@@ -187,7 +195,8 @@ impl MemoryStore {
                 }
             }
         }
-        Ok(Self {
+        migrate_legacy_snapshots(&config.data_dir)?;
+        let store = Self {
             config,
             audit,
             index,
@@ -200,7 +209,31 @@ impl MemoryStore {
             breaker: CircuitBreaker::default(),
             baselines,
             sync_trust,
-        })
+            #[cfg(feature = "test-hooks")]
+            split_fail_after_atom: None,
+            #[cfg(feature = "test-hooks")]
+            audit_fail_flush: false,
+            #[cfg(feature = "test-hooks")]
+            split_crash_after_commit: false,
+        };
+        store.recover_staging()?;
+        store.flush_audit_outbox()?;
+        Ok(store)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn set_split_fail_after_atom(&mut self, value: Option<usize>) {
+        self.split_fail_after_atom = value;
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn set_audit_fail_flush(&mut self, value: bool) {
+        self.audit_fail_flush = value;
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn set_split_crash_after_commit(&mut self, value: bool) {
+        self.split_crash_after_commit = value;
     }
 
     pub fn reload_runtime(&mut self) -> Result<()> {
@@ -287,43 +320,34 @@ impl MemoryStore {
         self.write_as(principal, req)
     }
 
-    fn write_as(&mut self, principal: &Principal, mut req: WriteRequest) -> Result<WriteResult> {
-        self.check_policy(principal, Some(&req.namespace), Some(req.origin_kind))?;
-        crate::index::validate_attribution(
-            req.author.as_deref(),
-            req.purpose.as_deref(),
-            req.local_time.as_deref(),
-        )?;
-        if req
-            .source_ref
-            .as_deref()
-            .is_some_and(|value| value.len() > 512)
-        {
+    fn admit_write(&mut self, req: AdmitWrite<'_>) -> Result<crate::guard::GuardReport> {
+        let AdmitWrite {
+            principal,
+            namespace,
+            title,
+            body,
+            author,
+            purpose,
+            local_time,
+            source_ref,
+        } = req;
+        crate::index::validate_attribution(author, purpose, local_time)?;
+        if source_ref.is_some_and(|value| value.len() > 512) {
             return Err(Error::Message(
                 "source_ref must be at most 512 bytes".to_string(),
             ));
         }
-        if req.author.as_deref().is_some_and(|value| value.len() > 512) {
+        if author.is_some_and(|value| value.len() > 512) {
             return Err(Error::Message(
                 "author must be at most 512 bytes".to_string(),
             ));
         }
-        if req
-            .purpose
-            .as_deref()
-            .is_some_and(|value| value.len() > 512)
-        {
+        if purpose.is_some_and(|value| value.len() > 512) {
             return Err(Error::Message(
                 "purpose must be at most 512 bytes".to_string(),
             ));
         }
-        if req.write_verified {
-            require(principal, Capability::WriteVerified)?;
-        } else if !principal.has(Capability::Propose) && !principal.has(Capability::WriteVerified) {
-            return Err(Error::Unauthorized);
-        }
-        req.client_id = principal.client_id.clone();
-        check_payload(&req.title, &req.body, self.policy.max_payload_bytes)?;
+        check_payload(title, body, self.policy.max_payload_bytes)?;
         let mut limit = self.policy.rate_limit_per_minute;
         if principal.role == Role::ExternalAgent {
             let external = self.policy.external_agent_rate_limit_per_minute;
@@ -332,14 +356,13 @@ impl MemoryStore {
             }
         }
         self.limiter.check(&principal.client_id, limit)?;
-        if self.breaker.is_open(&req.namespace) && !principal_is_owner(principal) {
+        if self.breaker.is_open(namespace) && !principal_is_owner(principal) {
             crate::metrics::global().inc_acl_denied();
             self.breaker
-                .record_reject(&req.namespace, self.policy.circuit_breaker_threshold);
+                .record_reject(namespace, self.policy.circuit_breaker_threshold);
             return Err(Error::Unauthorized);
         }
-
-        let mut report = scan_text(&format!("{}\n{}", req.title, req.body), self.guard_mode);
+        let mut report = scan_text(&format!("{title}\n{body}"), self.guard_mode);
         if report.has_secrets() {
             if self.guard_mode == GuardMode::Reject {
                 let rule_ids = report.secret_rule_ids();
@@ -348,7 +371,7 @@ impl MemoryStore {
                     ts: &now,
                     op: "reject_secret",
                     id: "",
-                    namespace: &req.namespace,
+                    namespace,
                     client_id: &principal.client_id,
                     trust_level: TrustLevel::Quarantined,
                     content_hash: "",
@@ -356,10 +379,110 @@ impl MemoryStore {
                 });
                 return Err(Error::GuardRejected { rule_ids });
             }
-            req.body = crate::guard::secrets::redact_secrets(&req.body);
-            req.title = crate::guard::secrets::redact_secrets(&req.title);
-            report = scan_text(&format!("{}\n{}", req.title, req.body), self.guard_mode);
+            *body = crate::guard::secrets::redact_secrets(body);
+            *title = crate::guard::secrets::redact_secrets(title);
+            report = scan_text(&format!("{title}\n{body}"), self.guard_mode);
         }
+        Ok(report)
+    }
+
+    fn score_write(&mut self, req: ScoreWrite<'_>) -> ScoredWrite {
+        let ScoreWrite {
+            principal,
+            origin,
+            namespace,
+            title,
+            body,
+            tags,
+            write_verified,
+            force_trust,
+            taint,
+            entity,
+        } = req;
+        let injection = scan_text(&format!("{title}\n{body}"), self.guard_mode).has_heuristics();
+        let mut trust = if let Some(forced) = force_trust {
+            forced
+        } else {
+            assign_trust(origin, principal, write_verified, injection)
+        };
+        let owner = principal_is_owner(principal);
+        let mut anomaly_score = None;
+        let mut observation = None;
+        let score_anomaly = !owner && (!write_verified || origin != OriginKind::Owner);
+        let taint_flag = taint.unwrap_or_else(|| taint_for_origin(origin));
+        if score_anomaly {
+            let baseline = self.baselines.get(namespace).cloned().unwrap_or_default();
+            let features = EntryFeatures::from_note(
+                title,
+                body,
+                tags,
+                origin,
+                entity,
+                taint_flag,
+                &baseline.entities,
+            );
+            let scored = crate::guard::anomaly::score_entry(
+                &features,
+                &baseline,
+                self.policy.anomaly_threshold,
+            );
+            anomaly_score = Some(scored.score);
+            if scored.flagged {
+                trust = TrustLevel::Quarantined;
+                crate::metrics::global().inc_anomaly_reject();
+                self.breaker
+                    .record_reject(namespace, self.policy.circuit_breaker_threshold);
+            } else {
+                observation = Some(features);
+            }
+        }
+        let quarantine_first = self.policy.quarantine_first(namespace)
+            && !owner
+            && !principal.has(Capability::Promote);
+        let belief = if trust == TrustLevel::Quarantined {
+            BeliefState::Quarantined
+        } else if principal.role == Role::Agent || quarantine_first {
+            BeliefState::Proposed
+        } else {
+            BeliefState::Active
+        };
+        ScoredWrite {
+            trust,
+            belief,
+            anomaly_score,
+            observation,
+            taint: taint_flag,
+        }
+    }
+
+    fn write_as(&mut self, principal: &Principal, mut req: WriteRequest) -> Result<WriteResult> {
+        self.check_policy(principal, Some(&req.namespace), Some(req.origin_kind))?;
+        crate::index::validate_attribution(
+            req.author.as_deref(),
+            req.purpose.as_deref(),
+            req.local_time.as_deref(),
+        )?;
+        if req.write_verified {
+            require(principal, Capability::WriteVerified)?;
+        } else if !principal.has(Capability::Propose) && !principal.has(Capability::WriteVerified) {
+            return Err(Error::Unauthorized);
+        }
+        req.client_id = principal.client_id.clone();
+        let namespace = req.namespace.clone();
+        let author = req.author.clone();
+        let purpose = req.purpose.clone();
+        let local_time = req.local_time.clone();
+        let source_ref = req.source_ref.clone();
+        let report = self.admit_write(AdmitWrite {
+            principal,
+            namespace: &namespace,
+            title: &mut req.title,
+            body: &mut req.body,
+            author: author.as_deref(),
+            purpose: purpose.as_deref(),
+            local_time: local_time.as_deref(),
+            source_ref: source_ref.as_deref(),
+        })?;
 
         let mut revision = 1u32;
         let supersedes = req.supersedes.clone();
@@ -396,59 +519,23 @@ impl MemoryStore {
             });
         }
 
-        let injection = report.has_heuristics();
-        let mut trust = if let Some(forced) = req.force_trust {
-            forced
-        } else {
-            assign_trust(req.origin_kind, principal, req.write_verified, injection)
-        };
+        let scored = self.score_write(ScoreWrite {
+            principal,
+            origin: req.origin_kind,
+            namespace: &req.namespace,
+            title: &req.title,
+            body: &req.body,
+            tags: &req.tags,
+            write_verified: req.write_verified,
+            force_trust: req.force_trust,
+            taint: req.taint,
+            entity: req.entity.as_deref(),
+        });
+        let trust = scored.trust;
         let owner = principal_is_owner(principal);
-        let mut anomaly_score = None;
-        let mut observation = None;
-        let score_anomaly = !owner && (!req.write_verified || req.origin_kind != OriginKind::Owner);
-        if score_anomaly {
-            let baseline = self
-                .baselines
-                .get(&req.namespace)
-                .cloned()
-                .unwrap_or_default();
-            let taint_flag = req
-                .taint
-                .unwrap_or_else(|| taint_for_origin(req.origin_kind));
-            let features = EntryFeatures::from_note(
-                &req.title,
-                &req.body,
-                &req.tags,
-                req.origin_kind,
-                req.entity.as_deref(),
-                taint_flag,
-                &baseline.entities,
-            );
-            let scored = crate::guard::anomaly::score_entry(
-                &features,
-                &baseline,
-                self.policy.anomaly_threshold,
-            );
-            anomaly_score = Some(scored.score);
-            if scored.flagged {
-                trust = TrustLevel::Quarantined;
-                crate::metrics::global().inc_anomaly_reject();
-                self.breaker
-                    .record_reject(&req.namespace, self.policy.circuit_breaker_threshold);
-            } else {
-                observation = Some(features);
-            }
-        }
-        let quarantine_first = self.policy.quarantine_first(&req.namespace)
-            && !owner
-            && !principal.has(Capability::Promote);
-        let mut belief_state = if trust == TrustLevel::Quarantined {
-            BeliefState::Quarantined
-        } else if principal.role == Role::Agent || quarantine_first {
-            BeliefState::Proposed
-        } else {
-            BeliefState::Active
-        };
+        let anomaly_score = scored.anomaly_score;
+        let observation = scored.observation;
+        let mut belief_state = scored.belief;
 
         // A retry can only reuse a note with the same authorization outcome.
         if req.supersedes.is_none() {
@@ -577,6 +664,9 @@ impl MemoryStore {
         };
         note.set_str("phase", phase.as_str());
         note.set_bool("pinned", pinned);
+        if let Some(summary) = &req.summary {
+            note.set_str("summary", summary.clone());
+        }
 
         let mut trust_vector = TrustVector::from_trust_level(trust);
         if taint {
@@ -604,6 +694,7 @@ impl MemoryStore {
             content_fingerprint(&req.namespace, &req.title, &req.body),
         );
         let mut conflict_peers = Vec::new();
+        let mut implicit_revokes = Vec::new();
         if let (Some(entity), Some(attribute)) = (&req.entity, &req.attribute) {
             let incoming = AuthorityWrite {
                 id: id.clone(),
@@ -622,10 +713,7 @@ impl MemoryStore {
                         {
                             continue;
                         }
-                        self.index.set_valid_to(&prev, &valid_from)?;
-                        if let Ok(ns) = self.ns_indexes.ensure(&req.namespace) {
-                            let _ = ns.set_valid_to(&prev, &valid_from);
-                        }
+                        implicit_revokes.push(prev);
                     }
                 }
                 BeliefDecision::KeepExisting => {}
@@ -670,6 +758,32 @@ impl MemoryStore {
         } else {
             "write"
         };
+        let indexed = indexed_from_note(&note, &relative.to_string_lossy(), &id)?;
+        self.index.with_immediate(|index| {
+            index.upsert_note(&indexed)?;
+            index.record_write_label_ns(
+                unix_seconds(&recorded_at),
+                req.origin_kind.as_str(),
+                &req.namespace,
+            )?;
+            for prev in &implicit_revokes {
+                index.set_valid_to(prev, &valid_from)?;
+            }
+            Ok(())
+        })?;
+        {
+            let ns = self.ns_indexes.ensure(&req.namespace)?;
+            ns.upsert_note(&indexed)?;
+            ns.record_write_label_ns(
+                unix_seconds(&recorded_at),
+                req.origin_kind.as_str(),
+                &req.namespace,
+            )?;
+            for prev in &implicit_revokes {
+                let _ = ns.set_valid_to(prev, &valid_from);
+            }
+        }
+        let _ = self.index.checkpoint_wal();
         self.audit.append(crate::audit::AuditAppend {
             ts: &now,
             op,
@@ -680,24 +794,23 @@ impl MemoryStore {
             content_hash: &hash,
             rule_ids: &warnings,
         })?;
-
-        let indexed = indexed_from_note(&note, &relative.to_string_lossy(), &id)?;
-        self.index.upsert_note(&indexed)?;
-        self.index.record_write_label_ns(
-            unix_seconds(&recorded_at),
-            req.origin_kind.as_str(),
-            &req.namespace,
-        )?;
-        {
-            let ns = self.ns_indexes.ensure(&req.namespace)?;
-            ns.upsert_note(&indexed)?;
-            ns.record_write_label_ns(
-                unix_seconds(&recorded_at),
-                req.origin_kind.as_str(),
-                &req.namespace,
-            )?;
+        for prev in &implicit_revokes {
+            let prev_hash = self
+                .index
+                .get(prev)?
+                .map(|note| note.hash)
+                .unwrap_or_default();
+            self.audit.append(crate::audit::AuditAppend {
+                ts: &now,
+                op: "revoke",
+                id: prev,
+                namespace: &req.namespace,
+                client_id: &req.client_id,
+                trust_level: trust,
+                content_hash: &prev_hash,
+                rule_ids: &[],
+            })?;
         }
-        let _ = self.index.checkpoint_wal();
         if let Some(prev_id) = supersedes.filter(|_| {
             belief_state == BeliefState::Active
                 && trust != TrustLevel::Quarantined
@@ -814,7 +927,8 @@ impl MemoryStore {
         use std::cmp::Reverse;
         self.check_read_limit(principal)?;
         self.check_policy(principal, Some(namespace), None)?;
-        let min_trust = TrustLevel::parse(min_trust.unwrap_or("agent_draft"))?;
+        let min_trust_raw = min_trust.unwrap_or("agent_draft");
+        let min_trust = TrustLevel::parse(min_trust_raw)?;
         let query = SearchQuery {
             namespace: Some(namespace.to_owned()),
             min_trust,
@@ -830,12 +944,7 @@ impl MemoryStore {
                     && n.trust_level.meets_min(min_trust)
             })
             .map(|n| {
-                let priority = n
-                    .tag_list
-                    .iter()
-                    .filter_map(|t| t.strip_prefix("priority:")?.parse::<i64>().ok())
-                    .max()
-                    .unwrap_or_default();
+                let priority = crate::digest::rule_priority(&n);
                 (n, priority)
             })
             .collect::<Vec<_>>();
@@ -883,6 +992,115 @@ impl MemoryStore {
         ))
     }
 
+    pub fn active_rules_digest_with(
+        &self,
+        principal: &Principal,
+        request: crate::digest::DigestRequest<'_>,
+    ) -> Result<serde_json::Value> {
+        use serde_json::json;
+        use std::cmp::Reverse;
+        let namespace = request.namespace;
+        require(principal, Capability::Read)?;
+        self.check_read_limit(principal)?;
+        self.check_policy(principal, Some(namespace), None)?;
+        let min_trust_raw = request.min_trust.unwrap_or("agent_draft");
+        let min_trust = TrustLevel::parse(min_trust_raw)?;
+        let query = SearchQuery {
+            namespace: Some(namespace.to_owned()),
+            min_trust,
+            ..Default::default()
+        };
+        let mut notes = self
+            .index
+            .candidates(&query)?
+            .into_iter()
+            .filter(|n| {
+                n.belief_state == "ACTIVE"
+                    && n.trust_level != TrustLevel::Quarantined
+                    && n.trust_level.meets_min(min_trust)
+            })
+            .map(|n| {
+                let priority = crate::digest::rule_priority(&n);
+                (n, priority)
+            })
+            .collect::<Vec<_>>();
+        notes.sort_by(|(a, pa), (b, pb)| {
+            (
+                Reverse(a.pinned),
+                Reverse(pa),
+                Reverse(&a.recorded_at),
+                &a.id,
+            )
+                .cmp(&(
+                    Reverse(b.pinned),
+                    Reverse(pb),
+                    Reverse(&b.recorded_at),
+                    &b.id,
+                ))
+        });
+        let total_active = notes.len();
+        let slice_limit = request.limit.unwrap_or(50).clamp(1, 200);
+        let slice: Vec<_> = notes.into_iter().take(slice_limit).collect();
+        let _ = request.cursor;
+
+        if request.mode == Some("core") {
+            return self.hard_rules_core(principal, namespace, min_trust, min_trust_raw, &request);
+        }
+
+        let rules_version =
+            crate::digest::hash_slice(namespace, min_trust_raw, slice_limit, "full", &slice);
+
+        if request
+            .if_version
+            .is_some_and(|version| crate::digest::versions_equal(version, &rules_version))
+        {
+            return Ok(crate::digest::not_modified(&rules_version));
+        }
+
+        for (note, _) in &slice {
+            let _ = self.index.record_access(&note.id, record_now_unix());
+        }
+
+        self.remember_snapshot(
+            &rules_version,
+            crate::digest::VersionSnapshot {
+                namespace: namespace.to_owned(),
+                min_trust: min_trust_raw.to_owned(),
+                limit: slice_limit,
+                mode: "full".into(),
+                members: slice
+                    .iter()
+                    .map(|(n, priority)| crate::digest::RuleMember::from_note(n, *priority))
+                    .collect(),
+            },
+        )?;
+
+        if let Some(since) = request.since_version {
+            return self.rules_delta(
+                namespace,
+                since,
+                &rules_version,
+                DeltaSlice {
+                    min_trust: min_trust_raw,
+                    limit: slice_limit,
+                    total_active,
+                    notes: &slice,
+                    mode: "full",
+                },
+            );
+        }
+
+        let rules = slice
+            .iter()
+            .map(|(n, priority)| crate::digest::rule_json(namespace, n, *priority))
+            .collect::<Vec<_>>();
+        Ok(json!({
+            "namespace": namespace,
+            "rules_version": rules_version,
+            "total_active": total_active, "count": rules.len(), "rules": rules,
+        }))
+    }
+
     pub fn active_rules_digest(
         &self,
         principal: &Principal,
@@ -890,15 +1108,179 @@ impl MemoryStore {
         min_trust: Option<&str>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value> {
-        use serde_json::json;
-        let (rules_version, total_active, mut rules) =
-            self.active_rules_snapshot(principal, namespace, min_trust)?;
-        rules.truncate(limit.unwrap_or(50).clamp(1, 200));
-        Ok(json!({
-            "namespace": namespace,
-            "rules_version": rules_version,
-            "total_active": total_active, "count": rules.len(), "rules": rules,
-        }))
+        self.active_rules_digest_with(
+            principal,
+            crate::digest::DigestRequest {
+                namespace,
+                min_trust,
+                limit,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn remember_snapshot(
+        &self,
+        version: &str,
+        snapshot: crate::digest::VersionSnapshot,
+    ) -> Result<()> {
+        self.index.store_snapshot(version, &snapshot)
+    }
+
+    fn hard_rules_core(
+        &self,
+        principal: &Principal,
+        namespace: &str,
+        min_trust: TrustLevel,
+        min_trust_raw: &str,
+        request: &crate::digest::DigestRequest<'_>,
+    ) -> Result<serde_json::Value> {
+        let query = SearchQuery {
+            namespace: Some(namespace.to_owned()),
+            min_trust,
+            ..Default::default()
+        };
+        let mut notes = self
+            .index
+            .candidates(&query)?
+            .into_iter()
+            .filter(|n| {
+                principal.allows_namespace(&n.namespace)
+                    && n.belief_state == "ACTIVE"
+                    && n.trust_level != TrustLevel::Quarantined
+                    && n.trust_level.meets_min(min_trust)
+                    && crate::digest::is_hard_rule(n)
+            })
+            .collect::<Vec<_>>();
+        notes.sort_by(|a, b| {
+            (
+                std::cmp::Reverse(a.pinned),
+                std::cmp::Reverse(crate::digest::rule_priority(a)),
+                std::cmp::Reverse(&a.recorded_at),
+                &a.id,
+            )
+                .cmp(&(
+                    std::cmp::Reverse(b.pinned),
+                    std::cmp::Reverse(crate::digest::rule_priority(b)),
+                    std::cmp::Reverse(&b.recorded_at),
+                    &b.id,
+                ))
+        });
+        let mut core = Vec::new();
+        let mut members = Vec::new();
+        for note in notes {
+            let summary = self
+                .load_note_by_id(&note.id)
+                .ok()
+                .and_then(|loaded| loaded.get_str("summary"));
+            let priority = crate::digest::rule_priority(&note);
+            members.push(crate::digest::RuleMember::from_note(&note, priority));
+            core.push(crate::digest::CoreRule {
+                id: note.id.clone(),
+                title: note.title.clone(),
+                summary: crate::digest::note_summary(&note, summary.as_deref()),
+                hash: note.hash.clone(),
+            });
+        }
+        let rules_version = crate::digest::hash_core(namespace, min_trust_raw, &core);
+        if request
+            .if_version
+            .is_some_and(|version| crate::digest::versions_equal(version, &rules_version))
+        {
+            return Ok(crate::digest::not_modified(&rules_version));
+        }
+        self.remember_snapshot(
+            &rules_version,
+            crate::digest::VersionSnapshot {
+                namespace: namespace.to_owned(),
+                min_trust: min_trust_raw.to_owned(),
+                limit: 0,
+                mode: "core".into(),
+                members,
+            },
+        )?;
+        if let Some(since) = request.since_version {
+            if !crate::digest::versions_equal(since, &rules_version)
+                && self.index.load_snapshot(since)?.is_none()
+            {
+                let mut value = crate::digest::build_core(
+                    namespace,
+                    &rules_version,
+                    &core,
+                    crate::digest::CORE_TOKEN_BUDGET,
+                )?;
+                value["full_resync"] = serde_json::json!(true);
+                return Ok(value);
+            }
+        }
+        crate::digest::build_core(
+            namespace,
+            &rules_version,
+            &core,
+            crate::digest::CORE_TOKEN_BUDGET,
+        )
+    }
+
+    fn rules_delta(
+        &self,
+        namespace: &str,
+        since_version: &str,
+        rules_version: &str,
+        slice: DeltaSlice<'_>,
+    ) -> Result<serde_json::Value> {
+        let previous = self.index.load_snapshot(since_version)?;
+        let Some(previous) = previous else {
+            let rules = slice
+                .notes
+                .iter()
+                .map(|(n, priority)| crate::digest::rule_json(namespace, n, *priority))
+                .collect::<Vec<_>>();
+            return Ok(crate::digest::full_resync(
+                namespace,
+                rules_version,
+                slice.total_active,
+                rules,
+            ));
+        };
+        if previous.namespace != namespace
+            || previous.min_trust != slice.min_trust
+            || previous.limit != slice.limit
+            || previous.mode != slice.mode
+        {
+            let rules = slice
+                .notes
+                .iter()
+                .map(|(n, priority)| crate::digest::rule_json(namespace, n, *priority))
+                .collect::<Vec<_>>();
+            return Ok(crate::digest::full_resync(
+                namespace,
+                rules_version,
+                slice.total_active,
+                rules,
+            ));
+        }
+        let mut removals = HashMap::new();
+        let current_ids: std::collections::HashSet<&str> =
+            slice.notes.iter().map(|(n, _)| n.id.as_str()).collect();
+        for member in &previous.members {
+            if current_ids.contains(member.id.as_str()) {
+                continue;
+            }
+            let note = self.index.get(&member.id)?;
+            let successor = self.index.has_active_successor(namespace, &member.id)?;
+            removals.insert(
+                member.id.clone(),
+                crate::digest::classify_removal(note.as_ref(), successor),
+            );
+        }
+        Ok(crate::digest::build_delta(
+            namespace,
+            since_version,
+            rules_version,
+            &previous,
+            slice.notes,
+            &removals,
+        ))
     }
 
     fn check_read_limit(&self, principal: &Principal) -> Result<()> {
@@ -918,30 +1300,53 @@ impl MemoryStore {
     pub fn changes_since(
         &self,
         principal: &Principal,
-        cursor: Option<u64>,
+        cursor: Option<&str>,
         namespace: Option<&str>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value> {
         use serde_json::json;
+        self.flush_audit_outbox()?;
         self.check_read_limit(principal)?;
         self.check_policy(principal, namespace, None)?;
         let limit = limit.unwrap_or(50).clamp(1, 200);
-        let cursor = cursor.unwrap_or_default();
-        let mut entries = self.audit.visible_after(cursor, limit + 1, |entry| {
-            entry_visible(principal, namespace, &entry.namespace)
+        let start_seq = match self.resolve_change_cursor(principal, namespace, cursor)? {
+            Some(seq) => seq,
+            None => return Ok(full_resync_required()),
+        };
+        let history = self.audit.read_all()?;
+        let mut entries = self.audit.visible_after(start_seq, limit + 1, |entry| {
+            change_feed_visible(principal, namespace, entry, &history)
         })?;
         let has_more = entries.len() > limit;
         entries.truncate(limit);
-        let next_cursor = entries.last().map_or(cursor, |entry| entry.seq);
+        let next_cursor = if let Some(last) = entries.last() {
+            last.entry_hash.clone()
+        } else if let Some(token) = cursor {
+            token.to_string()
+        } else {
+            crate::hash::genesis_hash()
+        };
         let mut changes = Vec::with_capacity(entries.len());
         for entry in entries {
+            let tombstone = matches!(entry.op.as_str(), "retract" | "revoke");
+            if tombstone {
+                changes.push(json!({
+                    "op": entry.op,
+                    "id": entry.id,
+                    "namespace": entry.namespace,
+                    "recorded_at": entry.ts,
+                    "cursor": entry.entry_hash,
+                }));
+                continue;
+            }
             let note = self
                 .index
                 .get(&entry.id)?
                 .filter(|n| n.namespace == entry.namespace);
             let n = note.as_ref();
             changes.push(json!({
-                "seq": entry.seq, "op": entry.op, "id": entry.id, "namespace": entry.namespace,
+                "op": entry.op, "id": entry.id, "namespace": entry.namespace,
+                "cursor": entry.entry_hash,
                 "title": n.map(|v| &v.title),
                 "recorded_at": n.and_then(|v| v.recorded_at.as_ref()).unwrap_or(&entry.ts),
                 "hash": entry.content_hash, "trust_level": entry.trust_level,
@@ -952,9 +1357,150 @@ impl MemoryStore {
             }));
         }
         Ok(json!({
-            "cursor": cursor, "next_cursor": next_cursor,
-            "has_more": has_more, "changes": changes,
+            "cursor": cursor,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+            "changes": changes,
         }))
+    }
+
+    fn resolve_change_cursor(
+        &self,
+        principal: &Principal,
+        namespace: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<Option<u64>> {
+        let Some(cursor) = cursor.filter(|value| !value.is_empty()) else {
+            return Ok(Some(0));
+        };
+        let genesis = crate::hash::genesis_hash();
+        if crate::acl::constant_time_eq(cursor.as_bytes(), genesis.as_bytes()) {
+            return Ok(Some(0));
+        }
+        let Some(entry) = self.audit.entry_by_hash(cursor)? else {
+            return Ok(None);
+        };
+        if !crate::acl::constant_time_eq(cursor.as_bytes(), entry.entry_hash.as_bytes()) {
+            return Ok(None);
+        }
+        let history = self.audit.read_all()?;
+        if !change_feed_visible(principal, namespace, &entry, &history) {
+            return Ok(None);
+        }
+        Ok(Some(entry.seq))
+    }
+
+    fn flush_audit_outbox(&self) -> Result<()> {
+        #[cfg(feature = "test-hooks")]
+        if self.audit_fail_flush {
+            return Err(Error::Message("injected audit failure".into()));
+        }
+        for event in self.index.pending_outbox()? {
+            let trust = TrustLevel::parse(&event.trust_level)?;
+            self.audit.append_if_absent(crate::audit::AuditAppend {
+                ts: &event.ts,
+                op: &event.op,
+                id: &event.id,
+                namespace: &event.namespace,
+                client_id: &event.client_id,
+                trust_level: trust,
+                content_hash: &event.content_hash,
+                rule_ids: &event.rule_ids,
+            })?;
+            self.index.delete_outbox(&event.event_id)?;
+        }
+        Ok(())
+    }
+
+    fn recover_staging(&self) -> Result<()> {
+        let staging = self.config.vault_root.join(".staging");
+        if !staging.exists() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(&staging)? {
+            let entry = entry?;
+            let dir = entry.path();
+            if dir.extension().and_then(|ext| ext.to_str()) == Some("lock") {
+                continue;
+            }
+            if !dir.is_dir() {
+                let _ = fs::remove_file(&dir);
+                continue;
+            }
+            let txid = dir.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            let Some(_lock) =
+                crate::fsutil::FileLock::try_exclusive(&staging.join(format!("{txid}.lock")))?
+            else {
+                continue;
+            };
+            let _ = self.recover_staging_dir(&dir);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    fn recover_staging_dir(&self, dir: &Path) -> Result<()> {
+        let manifest_path = dir.join("manifest.json");
+        let Ok(raw) = fs::read_to_string(&manifest_path) else {
+            return Ok(());
+        };
+        let files = match parse_staging_manifest(&raw) {
+            Ok(files) => files,
+            Err(_) => return Ok(()),
+        };
+        let txid = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_string();
+        for (staged, file) in files {
+            if staged.contains('/') || staged.contains('\\') || staged == ".lock" {
+                continue;
+            }
+            let staged_path = dir.join(&staged);
+            if !staged_path.is_file() {
+                continue;
+            }
+            if fs::symlink_metadata(&staged_path)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let staged_rel = Path::new(".staging").join(&txid).join(&staged);
+            let Ok(note) = read_note(&self.config.vault_root, &staged_rel) else {
+                let _ = fs::remove_file(&staged_path);
+                continue;
+            };
+            let Ok(computed) = note.content_hash() else {
+                let _ = fs::remove_file(&staged_path);
+                continue;
+            };
+            let Some(id) = note.id() else {
+                let _ = fs::remove_file(&staged_path);
+                continue;
+            };
+            let Some((recorded_hash, recorded_path)) = self.index.split_tx_note(&txid, &id)? else {
+                let _ = fs::remove_file(&staged_path);
+                continue;
+            };
+            let index_path = self.index.get(&id)?.map(|row| row.path);
+            let dest_ok = file.dest == recorded_path
+                && index_path.as_deref() == Some(recorded_path.as_str())
+                && computed == recorded_hash;
+            if !dest_ok {
+                let _ = fs::remove_file(&staged_path);
+                continue;
+            }
+            let dest_path = resolve_in_vault(&self.config.vault_root, Path::new(&recorded_path))?;
+            if !dest_path.exists() {
+                if let Some(parent) = dest_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::rename(&staged_path, &dest_path)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>> {
@@ -1201,6 +1747,7 @@ impl MemoryStore {
         req.author = note.get_str("author");
         req.purpose = note.get_str("purpose");
         req.local_time = note.get_str("local_time");
+        req.summary = note.get_str("summary");
         req.force_trust = Some(to);
         self.write_as(principal, req).map_err(|err| match err {
             Error::UnauthorizedPolicy { .. } => Error::Unauthorized,
@@ -1214,7 +1761,8 @@ impl MemoryStore {
         let namespace = note.namespace().unwrap_or_default();
         authorize_namespace(principal, Some(&namespace))?;
         let now = now_rfc3339();
-        self.index.set_valid_to(id, &now)?;
+        self.index
+            .with_immediate(|index| index.set_valid_to(id, &now))?;
         if let Some(ns) = self.ns_indexes.get_mut(&namespace) {
             ns.set_valid_to(id, &now)?;
         }
@@ -1255,6 +1803,8 @@ impl MemoryStore {
     }
 
     pub fn reindex(&mut self) -> Result<usize> {
+        self.flush_audit_outbox()?;
+        self.recover_staging()?;
         drop_index(&mut self.index, &self.config.index_path())?;
         self.index = Index::open(self.config.index_path())?;
         self.index.clear()?;
@@ -1277,6 +1827,9 @@ impl MemoryStore {
                 .strip_prefix(fs::canonicalize(&self.config.vault_root)?)
                 .or_else(|_| path.strip_prefix(&self.config.vault_root))
                 .map_err(|_| Error::PathEscape(path.to_path_buf()))?;
+            if is_staging_relative(relative) {
+                continue;
+            }
             let _ = resolve_in_vault(&self.config.vault_root, relative)?;
             let note = read_note(&self.config.vault_root, relative)?;
             let fallback_id = fallback_id(relative);
@@ -1322,6 +1875,9 @@ impl MemoryStore {
                     path.strip_prefix(fs::canonicalize(&self.config.vault_root).unwrap_or_default())
                 })
                 .map_err(|_| Error::PathEscape(path.to_path_buf()))?;
+            if is_staging_relative(relative) {
+                continue;
+            }
             let note = read_note(&self.config.vault_root, relative)?;
             if let Some(id) = note.id() {
                 notes.push((id, note));
@@ -1483,6 +2039,9 @@ impl MemoryStore {
                     path.strip_prefix(fs::canonicalize(&self.config.vault_root).unwrap_or_default())
                 })
                 .map_err(|_| Error::PathEscape(path.to_path_buf()))?;
+            if is_staging_relative(relative) {
+                continue;
+            }
             let note = read_note(&self.config.vault_root, relative)?;
             if let Some(id) = note.id() {
                 notes.push((id, note));
@@ -1720,15 +2279,19 @@ impl MemoryStore {
                 if target_ns != namespace {
                     continue;
                 }
-                self.index.set_valid_to(target, &now)?;
-                self.index
-                    .set_belief_state(target, BeliefState::Retracted.as_str())?;
-                self.index
-                    .set_trust_level(target, TrustLevel::Quarantined)?;
+                self.index.with_immediate(|index| {
+                    index.set_valid_to(target, &now)?;
+                    index.set_belief_state(target, BeliefState::Retracted.as_str())?;
+                    index.set_trust_level(target, TrustLevel::Quarantined)?;
+                    Ok(())
+                })?;
                 if let Some(ns) = self.ns_indexes.get_mut(&namespace) {
-                    ns.set_valid_to(target, &now)?;
-                    ns.set_belief_state(target, BeliefState::Retracted.as_str())?;
-                    ns.set_trust_level(target, TrustLevel::Quarantined)?;
+                    ns.with_immediate(|index| {
+                        index.set_valid_to(target, &now)?;
+                        index.set_belief_state(target, BeliefState::Retracted.as_str())?;
+                        index.set_trust_level(target, TrustLevel::Quarantined)?;
+                        Ok(())
+                    })?;
                 }
                 let hash = target_note.get_str("hash").unwrap_or_default();
                 self.audit.append(crate::audit::AuditAppend {
@@ -1770,6 +2333,18 @@ impl MemoryStore {
         namespace: Option<&str>,
         budget_tokens: usize,
     ) -> Result<crate::engine::PackResult> {
+        self.pack_as_filtered(principal, query, namespace, budget_tokens, None, None)
+    }
+
+    pub fn pack_as_filtered(
+        &self,
+        principal: &Principal,
+        query: &str,
+        namespace: Option<&str>,
+        budget_tokens: usize,
+        tags: Option<&[String]>,
+        role: Option<&str>,
+    ) -> Result<crate::engine::PackResult> {
         require(principal, Capability::Read)?;
         authorize_namespace(principal, namespace)?;
         let hits = self.search_as(
@@ -1785,6 +2360,8 @@ impl MemoryStore {
             },
         )?;
         let mut candidates = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let now = record_now_unix();
         for hit in hits {
             if !principal.allows_namespace(&hit.namespace) {
                 crate::metrics::global().inc_acl_violation_blocked();
@@ -1798,10 +2375,26 @@ impl MemoryStore {
             {
                 continue;
             }
+            if let Some(note) = indexed.as_ref() {
+                if !pack_tags_match(note, tags, role) {
+                    continue;
+                }
+            }
+            let Some(indexed) = indexed else {
+                return Err(Error::NotFound(hit.id.clone()));
+            };
             let note = self.load_note_by_id(&hit.id)?;
-            candidates.push((hit.id, hit.title, note.body, hit.score.max(0.01)));
+            seen.insert(hit.id.clone());
+            candidates.push(pack_candidate(
+                &self.index,
+                &indexed,
+                note.body,
+                hit.score.max(0.01),
+                now,
+            )?);
         }
-        let packed = pack_facts(query, budget_tokens, &candidates);
+        self.append_hard_pack_candidates(principal, namespace, now, &mut seen, &mut candidates)?;
+        let packed = pack_budgeted(query, budget_tokens, &candidates);
         for fact in &packed.facts {
             let indexed = self.index.get(&fact.id)?;
             let allowed = indexed
@@ -1819,9 +2412,388 @@ impl MemoryStore {
                         return Err(Error::Unauthorized);
                     }
                 }
+                let _ = self.index.record_access(&fact.id, now);
             }
         }
         Ok(packed)
+    }
+
+    fn append_hard_pack_candidates(
+        &self,
+        principal: &Principal,
+        namespace: Option<&str>,
+        now: f64,
+        seen: &mut std::collections::HashSet<String>,
+        candidates: &mut Vec<PackCandidate>,
+    ) -> Result<()> {
+        let query = SearchQuery {
+            namespace: namespace.map(ToOwned::to_owned),
+            min_trust: TrustLevel::AgentDraft,
+            ..Default::default()
+        };
+        for note in self.index.candidates(&query)? {
+            if !principal.allows_namespace(&note.namespace) {
+                continue;
+            }
+            if note.belief_state != "ACTIVE"
+                || note.trust_level == TrustLevel::Quarantined
+                || !crate::digest::is_hard_rule(&note)
+            {
+                continue;
+            }
+            if !seen.insert(note.id.clone()) {
+                if let Some(existing) = candidates.iter_mut().find(|item| item.id == note.id) {
+                    existing.hard = true;
+                }
+                continue;
+            }
+            candidates.push(pack_candidate(
+                &self.index,
+                &note,
+                note.body.clone(),
+                0.01,
+                now,
+            )?);
+        }
+        Ok(())
+    }
+
+    pub fn split_note(
+        &mut self,
+        principal: &Principal,
+        id: &str,
+        purpose: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        require(principal, Capability::WriteVerified)?;
+        let original = self.get_as(principal, id)?;
+        let namespace = original
+            .namespace()
+            .unwrap_or_else(|| "default".to_string());
+        authorize_namespace(principal, Some(&namespace))?;
+        self.check_policy(principal, Some(&namespace), Some(original.origin_kind()))?;
+        let original_hash = original.get_str("hash");
+        let original_body = original.body.clone();
+        let origin = original.origin_kind();
+        let facts = crate::digest::split_atomic_facts(&original_body);
+        if facts.len() < 2 {
+            return Err(Error::Message(
+                "split_note needs at least two atomic facts".into(),
+            ));
+        }
+        if let Some(expected) = &original_hash {
+            let actual = original.content_hash()?;
+            if expected != &actual && original.get_str("hash").as_deref() != Some(expected) {
+                return Err(Error::StaleHash {
+                    id: id.to_string(),
+                    expected: expected.clone(),
+                    actual,
+                });
+            }
+        }
+        let author = original.get_str("author");
+        let source_ref = original.get_str("source_ref");
+        let split_purpose = purpose
+            .map(ToOwned::to_owned)
+            .or_else(|| original.get_str("purpose"));
+        let original_taint = original.get_bool("taint");
+        let mut planned = Vec::new();
+        for (idx, fact) in facts.iter().enumerate() {
+            let mut title = format!("{} ({})", original.title(), idx + 1);
+            let mut body = fact.clone();
+            self.admit_write(AdmitWrite {
+                principal,
+                namespace: &namespace,
+                title: &mut title,
+                body: &mut body,
+                author: author.as_deref(),
+                purpose: split_purpose.as_deref(),
+                local_time: None,
+                source_ref: source_ref.as_deref(),
+            })?;
+            let tags = original.tags();
+            let scored = self.score_write(ScoreWrite {
+                principal,
+                origin,
+                namespace: &namespace,
+                title: &title,
+                body: &body,
+                tags: &tags,
+                write_verified: true,
+                force_trust: None,
+                taint: Some(original_taint),
+                entity: None,
+            });
+            if scored.trust == TrustLevel::Quarantined || scored.belief == BeliefState::Quarantined
+            {
+                return Err(Error::Message(
+                    "split_note refused because an atom would be quarantined".into(),
+                ));
+            }
+            planned.push((
+                title,
+                body.clone(),
+                Some(body.chars().take(160).collect::<String>()),
+                scored.trust,
+                scored.belief,
+                scored.taint,
+            ));
+        }
+        let mut successor_title = format!("{} (split)", original.title());
+        let mut successor_body = format!(
+            "Split into atomic facts: {}",
+            (1..=facts.len())
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        self.admit_write(AdmitWrite {
+            principal,
+            namespace: &namespace,
+            title: &mut successor_title,
+            body: &mut successor_body,
+            author: author.as_deref(),
+            purpose: split_purpose.as_deref(),
+            local_time: None,
+            source_ref: source_ref.as_deref(),
+        })?;
+        let successor_tags = original.tags();
+        let successor_scored = self.score_write(ScoreWrite {
+            principal,
+            origin,
+            namespace: &namespace,
+            title: &successor_title,
+            body: &successor_body,
+            tags: &successor_tags,
+            write_verified: true,
+            force_trust: None,
+            taint: Some(original_taint),
+            entity: None,
+        });
+        if successor_scored.trust == TrustLevel::Quarantined
+            || successor_scored.belief == BeliefState::Quarantined
+        {
+            return Err(Error::Message(
+                "split_note refused because the successor would be quarantined".into(),
+            ));
+        }
+
+        let txid = Ulid::generate().to_string();
+        let staging_root = self.config.vault_root.join(".staging");
+        fs::create_dir_all(&staging_root)?;
+        let _staging_lock =
+            crate::fsutil::FileLock::exclusive(&staging_root.join(format!("{txid}.lock")))?;
+        let staging_dir = staging_root.join(&txid);
+        fs::create_dir_all(&staging_dir)?;
+        let staged = (|| {
+            let mut prepared = Vec::new();
+            for (idx, (title, body, summary, trust, belief, taint)) in
+                planned.into_iter().enumerate()
+            {
+                #[cfg(not(feature = "test-hooks"))]
+                let _ = idx;
+                #[cfg(feature = "test-hooks")]
+                if self.split_fail_after_atom == Some(idx) {
+                    return Err(Error::Message("injected split failure".into()));
+                }
+                prepared.push(self.stage_split_note(
+                    SplitStage {
+                        original: &original,
+                        namespace: &namespace,
+                        origin,
+                        title,
+                        body,
+                        summary,
+                        purpose,
+                        supersedes: None,
+                        expected_hash: original_hash.clone(),
+                        taint,
+                    },
+                    &staging_dir,
+                    trust,
+                    belief,
+                )?);
+            }
+            #[cfg(feature = "test-hooks")]
+            if self.split_fail_after_atom == Some(prepared.len()) {
+                return Err(Error::Message("injected split failure".into()));
+            }
+            let atom_ids: Vec<String> = prepared.iter().map(|item| item.id.clone()).collect();
+            let successor = self.stage_split_note(
+                SplitStage {
+                    original: &original,
+                    namespace: &namespace,
+                    origin,
+                    title: successor_title,
+                    body: successor_body,
+                    summary: Some(format!("{} atomic facts", atom_ids.len())),
+                    purpose,
+                    supersedes: Some(id.to_string()),
+                    expected_hash: original_hash.clone(),
+                    taint: successor_scored.taint,
+                },
+                &staging_dir,
+                successor_scored.trust,
+                successor_scored.belief,
+            )?;
+            write_staging_manifest(&staging_dir, false, &prepared, &successor)?;
+            Ok((prepared, successor, atom_ids))
+        })();
+        let (prepared, successor, atom_ids) = match staged {
+            Ok(value) => value,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(err);
+            }
+        };
+
+        let commit = self.index.with_immediate(|index| {
+            for item in prepared.iter().chain(std::iter::once(&successor)) {
+                index.upsert_note(&item.indexed)?;
+                index.enqueue_outbox(&crate::index::OutboxEvent {
+                    event_id: item.id.clone(),
+                    ts: item.valid_from.clone(),
+                    op: if item.supersedes.is_some() {
+                        "supersede".into()
+                    } else {
+                        "write".into()
+                    },
+                    id: item.id.clone(),
+                    namespace: namespace.clone(),
+                    client_id: principal.client_id.clone(),
+                    trust_level: item.trust.as_str().to_string(),
+                    content_hash: item.hash.clone(),
+                    rule_ids: Vec::new(),
+                    txid: txid.clone(),
+                })?;
+                index.record_split_tx(&txid, &item.id, &item.hash, &item.dest_relative)?;
+            }
+            index.set_superseded_at(id, &successor.valid_from)?;
+            Ok(())
+        });
+        if let Err(err) = commit {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+        write_staging_manifest(&staging_dir, true, &prepared, &successor)?;
+        #[cfg(feature = "test-hooks")]
+        if self.split_crash_after_commit {
+            return Err(Error::Message("injected crash after commit".into()));
+        }
+        if let Ok(ns) = self.ns_indexes.ensure(&namespace) {
+            ns.with_immediate(|index| {
+                for item in prepared.iter().chain(std::iter::once(&successor)) {
+                    index.upsert_note(&item.indexed)?;
+                }
+                index.set_superseded_at(id, &successor.valid_from)?;
+                Ok(())
+            })?;
+        }
+        for item in prepared.iter().chain(std::iter::once(&successor)) {
+            let dest = resolve_in_vault(&self.config.vault_root, Path::new(&item.dest_relative))?;
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::rename(staging_dir.join(&item.staged_name), &dest)?;
+        }
+        let _ = fs::remove_dir_all(&staging_dir);
+        self.index.clear_split_tx(&txid)?;
+        self.flush_audit_outbox()?;
+        let still = self.load_note_by_id(id)?;
+        if still.body != original_body {
+            return Err(Error::Message(
+                "split_note mutated the original note body".into(),
+            ));
+        }
+        Ok(serde_json::json!({
+            "original_id": id,
+            "successor_id": successor.id,
+            "atom_ids": atom_ids,
+            "original_unchanged": true,
+        }))
+    }
+
+    fn stage_split_note(
+        &self,
+        stage: SplitStage<'_>,
+        staging_dir: &Path,
+        trust: TrustLevel,
+        belief: BeliefState,
+    ) -> Result<StagedNote> {
+        if let Some(prev) = &stage.supersedes {
+            let previous = self.load_note_by_id(prev)?;
+            let actual = previous.get_str("hash").unwrap_or(previous.content_hash()?);
+            if stage.expected_hash.as_deref() != Some(actual.as_str()) {
+                return Err(Error::StaleHash {
+                    id: prev.clone(),
+                    expected: stage.expected_hash.unwrap_or_default(),
+                    actual,
+                });
+            }
+        }
+        let id = Ulid::generate().to_string();
+        let now = now_rfc3339();
+        let mut note = Note {
+            path: None,
+            has_frontmatter: true,
+            raw: yaml_serde::Mapping::new(),
+            body: ensure_body(&stage.title, &stage.body),
+        };
+        note.set_str("id", id.clone());
+        note.set_str("namespace", stage.namespace);
+        note.set_str("title", stage.title.clone());
+        note.set_tags(&stage.original.tags());
+        note.set_str("trust_level", trust.as_str());
+        note.set_str("origin_kind", stage.origin.as_str());
+        note.set_bool("taint", stage.taint);
+        if let Some(author) = stage.original.get_str("author") {
+            note.set_str("author", author);
+        }
+        if let Some(source_ref) = stage.original.get_str("source_ref") {
+            note.set_str("source_ref", source_ref);
+        }
+        note.set_str("belief_state", belief.as_str());
+        note.set_str("valid_from", now.clone());
+        note.set_str("recorded_at", now.clone());
+        note.set_list("derived_from", &[stage.original.id().unwrap_or_default()]);
+        if let Some(summary) = stage.summary {
+            note.set_str("summary", summary);
+        }
+        if let Some(purpose) = stage
+            .purpose
+            .or(stage.original.get_str("purpose").as_deref())
+        {
+            note.set_str("purpose", purpose);
+        }
+        if let Some(prev) = &stage.supersedes {
+            note.set_str("supersedes", prev.clone());
+        }
+        let preview = Note::parse(&note.render()?)?;
+        let hash = canonical_note_hash(&preview.raw, &preview.body)?;
+        note.set_str("hash", hash.clone());
+        let filename = unique_filename(
+            &self.config.vault_root,
+            stage.namespace,
+            &today_utc(),
+            &slugify(&stage.title),
+            1,
+        )?;
+        let relative = note_relative_path(stage.namespace, &filename)?;
+        let staged_name = filename.clone();
+        let staged_rel = Path::new(".staging")
+            .join(staging_dir.file_name().unwrap_or_default())
+            .join(&staged_name);
+        write_note(&self.config.vault_root, &staged_rel, &note)?;
+        let indexed = indexed_from_note(&note, &relative.to_string_lossy(), &id)?;
+        Ok(StagedNote {
+            id,
+            hash,
+            trust,
+            valid_from: now,
+            supersedes: stage.supersedes,
+            staged_name,
+            dest_relative: relative.to_string_lossy().to_string(),
+            indexed,
+        })
     }
 
     pub fn conflicts(&self) -> Result<Vec<(String, String)>> {
@@ -1867,6 +2839,9 @@ impl MemoryStore {
             let Ok(relative) = path.strip_prefix(&self.config.vault_root) else {
                 continue;
             };
+            if is_staging_relative(relative) {
+                continue;
+            }
             let rel = relative.to_string_lossy().to_string();
             if indexed_paths.contains(&rel) {
                 continue;
@@ -2214,6 +3189,9 @@ impl MemoryStore {
                 continue;
             }
             if let Ok(relative) = path.strip_prefix(&self.config.vault_root) {
+                if is_staging_relative(relative) {
+                    continue;
+                }
                 if let Ok(mut note) = read_note(&self.config.vault_root, relative) {
                     if note.id().as_deref() == Some(id) {
                         self.overlay_note_trust(id, &mut note);
@@ -2651,6 +3629,237 @@ fn unique_filename(
 fn fallback_id(relative: &Path) -> String {
     let digest = blake3::hash(relative.to_string_lossy().as_bytes());
     format!("path-{}", &digest.to_hex()[..26])
+}
+
+struct SplitStage<'a> {
+    original: &'a Note,
+    namespace: &'a str,
+    origin: OriginKind,
+    title: String,
+    body: String,
+    summary: Option<String>,
+    purpose: Option<&'a str>,
+    supersedes: Option<String>,
+    expected_hash: Option<String>,
+    taint: bool,
+}
+
+struct AdmitWrite<'a> {
+    principal: &'a Principal,
+    namespace: &'a str,
+    title: &'a mut String,
+    body: &'a mut String,
+    author: Option<&'a str>,
+    purpose: Option<&'a str>,
+    local_time: Option<&'a str>,
+    source_ref: Option<&'a str>,
+}
+
+struct ScoreWrite<'a> {
+    principal: &'a Principal,
+    origin: OriginKind,
+    namespace: &'a str,
+    title: &'a str,
+    body: &'a str,
+    tags: &'a [String],
+    write_verified: bool,
+    force_trust: Option<TrustLevel>,
+    taint: Option<bool>,
+    entity: Option<&'a str>,
+}
+
+struct ScoredWrite {
+    trust: TrustLevel,
+    belief: BeliefState,
+    anomaly_score: Option<f64>,
+    observation: Option<EntryFeatures>,
+    taint: bool,
+}
+
+struct StagedNote {
+    id: String,
+    hash: String,
+    trust: TrustLevel,
+    valid_from: String,
+    supersedes: Option<String>,
+    staged_name: String,
+    dest_relative: String,
+    indexed: crate::index::IndexedNote,
+}
+
+struct DeltaSlice<'a> {
+    min_trust: &'a str,
+    limit: usize,
+    total_active: usize,
+    notes: &'a [(crate::index::IndexedNote, i64)],
+    mode: &'a str,
+}
+
+fn change_visible(principal: &Principal, entry: &crate::audit::AuditEntry) -> bool {
+    if principal.has(Capability::Promote) {
+        return true;
+    }
+    entry.trust_level != TrustLevel::Quarantined.as_str()
+}
+
+fn is_tombstone_op(op: &str) -> bool {
+    matches!(op, "retract" | "revoke")
+}
+
+fn change_feed_visible(
+    principal: &Principal,
+    namespace: Option<&str>,
+    entry: &crate::audit::AuditEntry,
+    history: &[crate::audit::AuditEntry],
+) -> bool {
+    if !entry_visible(principal, namespace, &entry.namespace) {
+        return false;
+    }
+    if is_tombstone_op(&entry.op) {
+        return history.iter().any(|prior| {
+            prior.seq < entry.seq
+                && prior.id == entry.id
+                && entry_visible(principal, namespace, &prior.namespace)
+                && change_visible(principal, prior)
+                && !is_tombstone_op(&prior.op)
+        });
+    }
+    change_visible(principal, entry)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StagingFile {
+    dest: String,
+    id: String,
+    hash: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StagingManifest {
+    committed: bool,
+    files: HashMap<String, StagingFile>,
+}
+
+fn parse_staging_manifest(raw: &str) -> Result<HashMap<String, StagingFile>> {
+    if let Ok(manifest) = serde_json::from_str::<StagingManifest>(raw) {
+        return Ok(manifest.files);
+    }
+    Err(Error::Message("invalid staging manifest".into()))
+}
+
+fn write_staging_manifest(
+    staging_dir: &Path,
+    committed: bool,
+    prepared: &[StagedNote],
+    successor: &StagedNote,
+) -> Result<()> {
+    let mut files = HashMap::new();
+    for item in prepared.iter().chain(std::iter::once(successor)) {
+        files.insert(
+            item.staged_name.clone(),
+            StagingFile {
+                dest: item.dest_relative.clone(),
+                id: item.id.clone(),
+                hash: item.hash.clone(),
+            },
+        );
+    }
+    fs::write(
+        staging_dir.join("manifest.json"),
+        serde_json::to_vec(&StagingManifest { committed, files })?,
+    )?;
+    Ok(())
+}
+
+fn is_staging_relative(relative: &Path) -> bool {
+    relative
+        .components()
+        .next()
+        .is_some_and(|part| part.as_os_str() == ".staging")
+}
+
+fn full_resync_required() -> serde_json::Value {
+    serde_json::json!({
+        "full_resync_required": true,
+        "changes": [],
+        "has_more": false,
+    })
+}
+
+fn migrate_legacy_snapshots(data_dir: &Path) -> Result<()> {
+    let path = data_dir.join("rules_versions.json");
+    if path.exists() {
+        let migrated = data_dir.join("rules_versions.json.migrated");
+        fs::rename(&path, migrated)?;
+    }
+    Ok(())
+}
+
+fn pack_tags_match(
+    note: &crate::index::IndexedNote,
+    tags: Option<&[String]>,
+    role: Option<&str>,
+) -> bool {
+    if let Some(wanted) = tags {
+        if !wanted.is_empty()
+            && !wanted.iter().any(|tag| {
+                note.tag_list
+                    .iter()
+                    .any(|have| have.eq_ignore_ascii_case(tag))
+            })
+        {
+            return false;
+        }
+    }
+    if let Some(role) = role {
+        let role_tag = format!("role:{role}");
+        let has_role_tags = note
+            .tag_list
+            .iter()
+            .any(|tag| tag.to_ascii_lowercase().starts_with("role:"));
+        if has_role_tags
+            && !note
+                .tag_list
+                .iter()
+                .any(|tag| tag.eq_ignore_ascii_case(&role_tag) || tag.eq_ignore_ascii_case(role))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn pack_candidate(
+    index: &Index,
+    note: &crate::index::IndexedNote,
+    body: String,
+    relevance: f64,
+    now: f64,
+) -> Result<PackCandidate> {
+    let recorded = note.recorded_at.as_deref().map(unix_seconds).unwrap_or(now);
+    let age_days = ((now - recorded).max(0.0)) / 86_400.0;
+    let usage = index.access_count(&note.id).unwrap_or(0);
+    let priority = crate::digest::rule_priority(note) as f64;
+    let mut importance = 1.0 + priority.max(0.0);
+    if note.pinned {
+        importance += 4.0;
+    }
+    if crate::digest::is_hard_rule(note) {
+        importance += 8.0;
+    }
+    if note.trust_level == TrustLevel::Verified {
+        importance += 0.5;
+    }
+    Ok(PackCandidate {
+        id: note.id.clone(),
+        title: note.title.clone(),
+        body,
+        relevance,
+        importance,
+        age_days,
+        usage,
+        hard: crate::digest::is_hard_rule(note),
+    })
 }
 
 fn drop_index(index: &mut Index, path: &Path) -> Result<()> {

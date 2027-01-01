@@ -20,7 +20,7 @@ fn version_flag_reports_070() {
     let output = Command::new(bin()).arg("--version").output().unwrap();
     assert!(output.status.success(), "{:?}", output);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("0.7.1"), "{stdout}");
+    assert!(stdout.contains("0.8.0"), "{stdout}");
 }
 
 #[test]
@@ -135,7 +135,7 @@ fn doctor_json_reports_health() {
     assert!(output.status.success(), "{:?}", output);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("doctor/v1"), "{stdout}");
-    assert!(stdout.contains("0.7.1"), "{stdout}");
+    assert!(stdout.contains("0.8.0"), "{stdout}");
 }
 
 #[test]
@@ -217,6 +217,7 @@ fn token_revoke_and_rotate_cli() {
     assert!(revoke.status.success(), "{:?}", revoke);
 }
 
+#[cfg(all(feature = "privacy", feature = "advanced"))]
 #[test]
 fn serve_privacy_flags_are_accepted() {
     let privacy = wardmem::privacy::ServePrivacy::parse(

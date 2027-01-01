@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::amcp::state::{current_epoch, AmcpState};
+use crate::epoch::current_epoch;
 use crate::error::{Error, Result};
 use crate::store::{MemoryStore, StoreConfig};
 use crate::sync::{dag_heads, inventory, namespace_head};
@@ -66,12 +66,7 @@ pub fn fleet_status(vault: &Path, data_dir: &Path, config: &FleetConfig) -> Resu
         vault_root: vault.to_path_buf(),
         data_dir: data_dir.to_path_buf(),
     })?;
-    let epoch = if data_dir.join("amcp").join("state.sqlite").exists() {
-        let _ = AmcpState::open(data_dir)?;
-        current_epoch(crate::amcp::constants::EPOCH_SECS)
-    } else {
-        current_epoch(crate::amcp::constants::EPOCH_SECS)
-    };
+    let epoch = current_epoch(600);
     let mut namespaces = Vec::new();
     let mut seen = Vec::new();
     for note in store.indexed_notes()? {

@@ -1,18 +1,22 @@
 mod common;
 
+#[cfg(all(feature = "sync", feature = "advanced"))]
 use std::net::TcpListener;
 use std::path::Path;
+#[cfg(all(feature = "sync", feature = "advanced"))]
 use std::time::Duration;
 
 use tempfile::TempDir;
 use wardmem::acl::Principal;
 use wardmem::index::SearchQuery;
 use wardmem::store::{MemoryStore, StoreConfig, WriteRequest};
+#[cfg(feature = "sync")]
 use wardmem::sync::{self, DagMeta};
 use wardmem::{OriginKind, TrustLevel};
 
 use common::draft_write;
 
+#[cfg(all(feature = "sync", feature = "advanced"))]
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -277,6 +281,7 @@ fn apply_synced_markdown_does_not_overwrite_local_note() {
     );
 }
 
+#[cfg(feature = "sync")]
 #[test]
 fn apply_synced_nodes_rejects_bad_dag_hash_missing_parent_and_cycles() {
     let tmp = TempDir::new().unwrap();
@@ -368,6 +373,7 @@ fn apply_synced_nodes_rejects_bad_dag_hash_missing_parent_and_cycles() {
     );
 }
 
+#[cfg(all(feature = "sync", feature = "advanced"))]
 #[tokio::test]
 async fn pq_listener_rejects_sync1_downgrade() {
     let tmp = TempDir::new().unwrap();
@@ -411,6 +417,7 @@ async fn pq_listener_rejects_sync1_downgrade() {
     );
 }
 
+#[cfg(all(feature = "sync", feature = "advanced"))]
 #[tokio::test]
 async fn pq_sync_roundtrip_still_copies_notes() {
     let tmp = TempDir::new().unwrap();

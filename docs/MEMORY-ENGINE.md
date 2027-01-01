@@ -38,7 +38,7 @@ Retrieval fuses three ranked lists with weighted Reciprocal Rank Fusion:
 2. 1–2 hop Personalized PageRank over wikilinks, supersede, entity, and `derived_from` edges
 3. Optional 1-bit binary sketches (384 bits / 48 bytes) ranked by Hamming distance (`popcnt`). The default projection is a deterministic local BLAKE3 feature hash; no embedding server is required.
 
-`memory_pack(query, budget_tokens)` selects a non-redundant subset with Maximal Marginal Relevance and stays inside the token budget. A compact pack seals into one AMCP/1 4096-byte cell.
+`memory_pack(query, budget_tokens)` selects a non-redundant subset with lazy greedy coverage, SimHash redundancy, and a token budget. Hard-core rules are included first. Age decay uses `λ = 0.01` per day. See [`TOKEN_ECONOMY.md`](TOKEN_ECONOMY.md). A compact pack seals into one AMCP/1 4096-byte cell.
 
 ## ACT-R decay, PINNED, consolidate, KL-drift
 

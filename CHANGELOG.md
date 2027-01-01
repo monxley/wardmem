@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.8.0] - 2027-01-02
+
+### BREAKING
+
+- Default install is **core** only. `cargo install wardmem` no longer includes sync, AMCP, Tor/OHTTP, or ML-KEM/Noise. Restore the previous surface with `cargo install wardmem --features sync,privacy,advanced` or `--all-features`. Commands and flags of a missing feature exit with an error and do not silently downgrade.
+- `changes_since` cursors are audit entry hashes, not integer sequence numbers. Clients must store and return the opaque `next_cursor`.
+
+### Added
+
+- Cargo features: default `core` (local vault, stdio and loopback HTTP MCP, roles/ACL, quarantine, audit, FTS), plus optional `sync`, `privacy`, and `advanced`. A core binary returns a rebuild hint naming the missing feature. GitHub Release binaries are built with `--all-features`.
+- `active_rules_digest` accepts `if_version` and `since_version`. `mode: "core"` returns a budgeted hard-rule digest (`hard` tag, or pinned plus `priority:N`) that never silently drops a hard rule.
+- `memory_pack` selects facts under a token budget with lazy greedy coverage, SimHash redundancy, age decay (`λ = 0.01` / day), and usage counts. Hard-core rules stay in the pack.
+- Optional note `summary`, and `split_note` to write atomic facts through the same pre-write checks as `write_verified`.
+- Delta, core, and `changes_since` MCP results page under the 0.7.1 result-size cap.
+- Default stdio Agents get a hint to pass `--stdio-namespace` or a token when a digest is empty or the namespace is hidden.
+- Startup pattern in `docs/TOKEN_ECONOMY.md`. Measure with `scripts/token_economy.py`.
+
+### Security
+
+- Digest snapshots stay per namespace. Delta responses omit the global audit watermark. External Agent digest reads share the read rate limit.
+- Implicit belief revisions emit `revoke` audit events. Quarantined `changes_since` rows stay hidden from roles without promote. Retract and revoke tombstones are returned only when the caller previously saw that id.
+- `split_note` stages files under `vault/.staging`, commits the index and audit outbox together, and recovers a staged file only when the staged content hash and destination match the transaction record.
+- MCP note responses omit `prev_hash`. Authorization errors stay `unauthorized`.
+
+### Known limitations / planned 0.8.1
+
+- Staging lock files and `split_tx_notes` rows are not cleaned up after crash recovery.
+- `split_note` does not update anomaly baselines (`observe`).
+- A staged file tampered after the index commit is deleted on recovery instead of being quarantined.
+- The redact test does not cover a secret that was already on disk before redact mode was enabled.
+
 ## [0.7.1] - 2027-01-02
 
 Correctness hotfix: large MCP tool results are dropped by some hosts, so agents that read rules through an MCP connector can receive an empty result and act without those rules.

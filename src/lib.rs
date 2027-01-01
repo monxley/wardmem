@@ -1,11 +1,15 @@
 //! wardmem vault core: Markdown source of truth, FTS5 index, BLAKE3 audit chain.
 
 pub mod acl;
+#[cfg(any(feature = "advanced", feature = "privacy"))]
 pub mod amcp;
 pub mod audit;
 pub mod clock;
+pub mod digest;
 pub mod engine;
+pub mod epoch;
 pub mod error;
+pub mod features;
 pub mod fsutil;
 pub mod guard;
 pub mod hash;
@@ -18,7 +22,9 @@ pub mod ops;
 pub mod path;
 pub mod policy;
 pub mod privacy;
+pub mod rng;
 pub mod store;
+#[cfg(feature = "sync")]
 pub mod sync;
 pub mod types;
 pub mod vault;

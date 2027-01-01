@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "advanced")]
 use super::constants::CELL_SIZE;
+#[cfg(feature = "advanced")]
 use super::envelope::{HttpCall, HTTP_RESP_LEN};
 use super::rng;
 use crate::error::{Error, Result};
@@ -61,6 +63,7 @@ pub fn validate_relay_url(url: &str) -> Result<()> {
 }
 
 /// Encapsulate an AMCP cell for an untrusted OHTTP relay. The relay sees only ciphertext.
+#[cfg(feature = "advanced")]
 pub fn encapsulate_cell(server_pk: &[u8; 32], cell: &[u8]) -> Result<HttpCall> {
     if cell.len() != CELL_SIZE {
         return Err(Error::Message("cell length mismatch".to_string()));
@@ -68,6 +71,7 @@ pub fn encapsulate_cell(server_pk: &[u8; 32], cell: &[u8]) -> Result<HttpCall> {
     HttpCall::new(server_pk, cell)
 }
 
+#[cfg(feature = "advanced")]
 pub fn decapsulate_response(call: &HttpCall, envelope: &[u8]) -> Result<Vec<u8>> {
     if envelope.len() != HTTP_RESP_LEN {
         return Err(Error::Message("invalid OHTTP response length".to_string()));

@@ -2,7 +2,7 @@
 
 ## 1. Download the release (recommended)
 
-From [wardmem v0.7.0](https://github.com/monxley/wardmem/releases/tag/v0.7.0), download `SHA256SUMS` and **one** binary into an empty folder. Open a terminal there.
+From [wardmem v0.8.0](https://github.com/monxley/wardmem/releases/tag/v0.8.0), download `SHA256SUMS` and **one** binary into an empty folder. Open a terminal there.
 
 | System | Binary |
 | --- | --- |
@@ -17,15 +17,15 @@ For example, on Linux or macOS (replace `asset` with the file for your system):
 
 ```sh
 asset=wardmem-linux-x86_64
-curl -fsSLO "https://github.com/monxley/wardmem/releases/download/v0.7.0/$asset"
-curl -fsSLO "https://github.com/monxley/wardmem/releases/download/v0.7.0/SHA256SUMS"
+curl -fsSLO "https://github.com/monxley/wardmem/releases/download/v0.8.0/$asset"
+curl -fsSLO "https://github.com/monxley/wardmem/releases/download/v0.8.0/SHA256SUMS"
 ```
 
 On Windows PowerShell:
 
 ```powershell
-Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/v0.7.0/wardmem-windows-x86_64.exe" -OutFile wardmem-windows-x86_64.exe
-Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/v0.7.0/SHA256SUMS" -OutFile SHA256SUMS
+Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/v0.8.0/wardmem-windows-x86_64.exe" -OutFile wardmem-windows-x86_64.exe
+Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/v0.8.0/SHA256SUMS" -OutFile SHA256SUMS
 ```
 
 ## 2. Verify and install
@@ -84,10 +84,10 @@ Add `export PATH="$HOME/.local/bin:$PATH"` to your shell startup file for future
 To build from source with Git and Rust 1.89+, run
 
 ```sh
-cargo install --git https://github.com/monxley/wardmem --tag v0.7.0 --locked
+cargo install --git https://github.com/monxley/wardmem --tag v0.8.0 --locked
 ```
 
-Check that `wardmem --version` reports `wardmem 0.7.0`.
+That git install, like `cargo install wardmem --locked`, builds the default `core` feature set: local vault, stdio MCP, roles, quarantine, audit, and FTS. GitHub Release binaries are built with `--all-features`. Check that `wardmem --version` reports `wardmem 0.8.0`.
 
 ## 3. Configure Cline
 

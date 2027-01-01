@@ -9,21 +9,14 @@
 [![Release](https://img.shields.io/github/v/release/monxley/wardmem)](https://github.com/monxley/wardmem/releases/latest)
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/monxley/wardmem)
 
-![демо wardmem: запись, поиск, отказ секрета, предупреждение на владельческой вставке, карантин недоверенной заметки, проверка журнала](docs/assets/wardmem-demo.gif)
+## Минимальная установка за 2 минуты
 
-Запись — живой прогон бинарника `wardmem 0.6.1` через MCP stdio. Вставка владельца, которая совпала с эвристикой инъекции, сохраняется как `verified` с предупреждением `SG-INJ-001`. Недоверенная запись с `origin_kind: web` уходит в карантин.
-
-## Установка
+Поставьте бинарник релиза и сверьте его с `SHA256SUMS` либо соберите набор **core** через Cargo.
 
 ```bash
-cargo install wardmem --locked
-```
-
-Готовые бинарники лежат в [GitHub Releases](https://github.com/monxley/wardmem/releases). Перед установкой сверьте файл с `SHA256SUMS`:
-
-```bash
-# Linux x86_64 (при необходимости: wardmem-linux-x86_64-musl или wardmem-linux-aarch64)
-tag=v0.7.0
+# Linux x86_64. Другие файлы: wardmem-linux-x86_64-musl, wardmem-linux-aarch64,
+# wardmem-macos-arm64, wardmem-macos-x86_64, wardmem-windows-x86_64.exe
+tag=v0.8.0
 asset=wardmem-linux-x86_64
 curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/${asset}"
 curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/SHA256SUMS"
@@ -33,34 +26,14 @@ sudo install -m 0755 "$asset" /usr/local/bin/wardmem
 ```
 
 ```bash
-# macOS arm64 (на Intel: wardmem-macos-x86_64)
-tag=v0.7.0
-asset=wardmem-macos-arm64
-curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/${asset}"
-curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/SHA256SUMS"
-grep "  ${asset}\$" SHA256SUMS | shasum -a 256 -c -
-chmod +x "$asset"
-sudo install -m 0755 "$asset" /usr/local/bin/wardmem
+cargo install wardmem --locked
 ```
 
-```powershell
-# Windows x86_64
-$tag = "v0.7.0"
-$asset = "wardmem-windows-x86_64.exe"
-Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/$tag/$asset" -OutFile $asset
-Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/$tag/SHA256SUMS" -OutFile SHA256SUMS
-$expected = ((Select-String -Path SHA256SUMS -Pattern "$asset$").Line -split '\s+')[0]
-$actual = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLower()
-if ($actual -ne $expected) { throw "SHA256 mismatch for $asset" }
-```
+`cargo install wardmem --locked` собирает только **core**: локальное хранилище, MCP через stdio и loopback HTTP, роли/ACL, карантин, журнал аудита и поиск FTS. Бинарники GitHub Release собираются с `--all-features`. Из git (Rust 1.89+): `cargo install --git https://github.com/monxley/wardmem --locked`.
 
-Из git (Rust 1.89+): `cargo install --git https://github.com/monxley/wardmem --locked`.
+`wardmem --version` печатает `wardmem 0.8.0`.
 
-`wardmem --version` печатает `wardmem 0.7.0`.
-
-## Подключение MCP-клиента
-
-Без токена stdio запускается с ролью **Agent**. По умолчанию Cline может читать и предлагать записи только в пространстве имён `default`. Задайте список пространств через повторяемый параметр `--stdio-namespace` либо `WARDMEM_STDIO_NAMESPACES`. Для записи используйте `memory_propose`. Заметка ждёт проверки (`PROPOSED`) или попадает в карантин (`QUARANTINED`).
+Укажите MCP-клиенту (Cline или любому клиенту с блоком `mcpServers`) stdio:
 
 ```json
 {
@@ -78,7 +51,9 @@ if ($actual -ne $expected) { throw "SHA256 mismatch for $asset" }
 }
 ```
 
-Вставьте этот блок `mcpServers` в настройки MCP-клиента. Используйте абсолютные пути. Если клиент не находит `wardmem`, укажите полный путь к бинарнику (`~/.cargo/bin/wardmem` после `cargo install`).
+Используйте абсолютные пути. Если клиент не находит `wardmem`, задайте полный путь (`~/.cargo/bin/wardmem` после `cargo install`). Сервер сам создаёт каталоги vault и data.
+
+Без токена stdio стартует с ролью **Agent** в пространстве `default`. Agent может читать и вызывать `memory_propose`; предложенные заметки ждут проверки. Список пространств расширяется повторяемым `--stdio-namespace notes`. Роль Owner включайте через `--owner` только для доверенного локального администратора: сессия печатает предупреждение в stderr. Подробности: [`docs/ROLES.md`](docs/ROLES.md).
 
 ## Проверенное поведение v0.7.0
 
@@ -96,17 +71,52 @@ if ($actual -ne $expected) { throw "SHA256 mismatch for $asset" }
 
 `WARDMEM_STDIO_ROLE=owner` и `WARDMEM_STDIO_ROLE=orchestrator` завершаются с кодом 1 и понятной ошибкой. Роли Owner и Orchestrator задаются только флагами CLI.
 
-## Попробовать за минуту
-
 ```bash
 mkdir -p "$HOME/.wardmem/vault" "$HOME/.wardmem/data"
-# добавьте конфиг mcpServers выше и попросите агента:
-# "запомни, что релиз ставится только после зелёного CI"
-ls "$HOME/.wardmem/vault"/notes
 wardmem verify --vault "$HOME/.wardmem/vault" --data-dir "$HOME/.wardmem/data"
 ```
 
-Успешный verify печатает `ok entries=… head_hash=blake3:…`. Заметки — обычные Markdown-файлы с YAML frontmatter.
+Успешный verify печатает `ok entries=… head_hash=blake3:…`.
+
+![демо wardmem: запись, поиск, отказ секрета, предупреждение на владельческой вставке, карантин недоверенной заметки, проверка журнала](docs/assets/wardmem-demo.gif)
+
+Запись — живое демо MCP stdio: запись, поиск, отказ секрета, владельческая вставка с предупреждением, карантин недоверенной заметки и проверка журнала. Вставка владельца, которая совпала с эвристикой инъекции, сохраняется как `verified` с предупреждением `SG-INJ-001`. Недоверенная запись с `origin_kind: web` уходит в карантин.
+
+## Дополнительно
+
+Необязательные возможности Cargo остаются в дереве исходников. Сборка core возвращает понятную ошибку, если вызвать команду, которая не была включена при компиляции.
+
+| Feature | Что включает | Дополнительные crates |
+|---|---|---|
+| `core` (по умолчанию) | Локальное хранилище, MCP stdio + loopback HTTP, роли/ACL, карантин, аудит BLAKE3, FTS5 | нет сверх сервера core |
+| `sync` | E2EE delta-sync пространств (`wardmem sync`, `wardmem fleet`) | `chacha20poly1305`, `ciborium`, `ed25519-dalek` |
+| `privacy` | Tor SOCKS5, списки реле OHTTP, пуассоновский мультиплексор | внутри репозитория; отдельных crates нет |
+| `advanced` | AMCP/1 и PQNoise / ML-KEM-768 (`--transport amcp`, `--pqnoise`, `invite`, `bridge`, `quarantine-reset`) | `ml-kem`, `snow`, `curve25519-dalek`, `sha2`, `x25519-dalek` плюс crypto crates sync |
+| `psd-drift` | Необязательный снимок плотности | нет |
+
+**BREAKING:** криптография и сеть вынесены в Cargo features. `cargo install wardmem` теперь ставит только `core`, без sync, AMCP, Tor/OHTTP и ML-KEM/Noise. Чтобы вернуть прежнее поведение, используйте `cargo install wardmem --features sync,privacy,advanced` или `--all-features`. Команды и флаги отсутствующих features завершаются ошибкой; скрытого отката нет.
+
+| Команда или флаг | Feature |
+|---|---|
+| `wardmem sync`, `wardmem fleet` | `sync` |
+| `--ohttp-relay`, `--tor-socks`, `--poisson-mean`, `--poisson-zero-ms` | `privacy` |
+| `--transport amcp`, `invite`, `connect`, `bridge`, `delegate`, `quarantine-reset`, `--pqnoise` | `advanced` |
+
+```bash
+cargo install wardmem --locked --features sync
+cargo install wardmem --locked --features sync,privacy,advanced
+cargo build --locked --all-features
+```
+
+Серверу loopback HTTP с Bearer-токенами и ролями достаточно **только core**. `sync` нужен лишь если этот хост реплицирует пространства имён. Tor, OHTTP, мультиплексор, AMCP и PQNoise на этом пути не используются.
+
+- Роли и миграция токенов: [`docs/ROLES.md`](docs/ROLES.md)
+- Цепочка аудита: `wardmem verify --vault ./vault --data-dir ./data`
+- Примеры sync, privacy и PQNoise остаются в разделах ниже.
+
+### Другие заметки об установке
+
+macOS: `wardmem-macos-arm64` или `wardmem-macos-x86_64` и `shasum -a 256 -c -`. Windows: `wardmem-windows-x86_64.exe`, сверка `(Get-FileHash …).Hash` с `SHA256SUMS`. `wardmem --version` печатает `wardmem 0.8.0`.
 
 ## Зачем wardmem
 
@@ -131,6 +141,10 @@ wardmem хранит память агента обычными файлами �
 
 ## Статус
 
+В **v0.8.0** установка по умолчанию собирает только **core**. Появились дельта-синхронизация дайджеста, ядро жёстких правил, бюджетный `memory_pack` и `split_note`. Курсоры `changes_since` — непрозрачные хеши записей аудита. См. [`docs/TOKEN_ECONOMY.md`](docs/TOKEN_ECONOMY.md).
+
+В **v0.7.1** результаты MCP-инструментов ограничены по размеру и листаются страницами, чтобы хосты, которые отбрасывают слишком большие ответы, всё же доставляли правила. Агент должен передавать `next_cursor`, пока поле не исчезнет. Пустой или отсутствующий ответ не доказывает, что правил нет. См. [листание для агентов](docs/MCP-PAGING.md).
+
 В **v0.7.0** появились [пять ролей](docs/ROLES.md). По умолчанию stdio использует роль Agent. Для старых токенов роль определяется по их правам. Перед обновлением проверьте автоматическую запись заметок.
 
 В **v0.6.1** появились `active_rules_digest`, `changes_since`, скрытие заменённых заметок в обычном поиске, подсказки политики при отказе в доступе и поля `author` / `purpose` / `local_time`. Совместимость с v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1, v0.3 Memory Engine, v0.4 sync/ops, метриками v0.5 и исправлениями v0.6.0 сохранена. Исторические значения `dag_hash` из v0.3–v0.5 по-прежнему принимаются при verify и sync.
@@ -153,6 +167,11 @@ cargo fmt --check
 cargo clippy --locked -- -D warnings
 cargo clippy --all-targets --locked -- -D warnings
 cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --locked --no-default-features --features core
+cargo test --locked --features sync
+cargo test --locked --features privacy
+cargo test --locked --features advanced
+cargo test --locked --all-features
 cargo test --locked --features psd-drift
 ```
 
@@ -226,10 +245,13 @@ wardmem verify --vault ./vault --data-dir ./data --json
 | `memory_verify` | `read` кроме `external_agent` | true |
 | `memory_export_md` | владелец, только `stdio` | false |
 | `memory_reindex` | владелец, только `stdio` | false |
+| `split_note` | `write_verified` | false |
 
 `memory_search`, `memory_get` и `memory_history` принимают `as_of` для чтения на момент времени.
 
-`active_rules_digest` принимает обязательный `namespace` и возвращает активные правила. Минимальный уровень доверия по умолчанию — `agent_draft`. `rules_version` описывает весь подходящий срез, а не одну страницу. Результаты режутся по лимиту размера MCP: передавайте `next_cursor`, пока поле не исчезнет. Пустой или отсутствующий ответ не доказывает, что правил нет. `changes_since` принимает необязательный `namespace` и `cursor` (по умолчанию 0). Для следующей страницы передайте `next_cursor` с тем же фильтром. Оба инструмента ограничивают `limit` диапазоном 1–200 и по умолчанию берут 50. Подробности: [`docs/MCP-PAGING.md`](docs/MCP-PAGING.md).
+`active_rules_digest` принимает обязательный `namespace` и возвращает активные правила. Минимальный уровень доверия по умолчанию — `agent_draft`. `rules_version` описывает весь подходящий срез, а не одну страницу. Результаты режутся по лимиту размера MCP: передавайте `next_cursor`, пока поле не исчезнет. Необязательный `if_version` возвращает `not_modified`, если срез не изменился. Необязательный `since_version` возвращает тела добавленных и изменённых правил плюс id заменённых, отозванных и удалённых. `mode: "core"` возвращает ядро жёстких правил. См. [`docs/TOKEN_ECONOMY.md`](docs/TOKEN_ECONOMY.md).
+
+`changes_since` принимает необязательный `namespace` и непрозрачный `cursor` (предыдущий `next_cursor`, хеш записи аудита). Для следующей страницы передайте `next_cursor` с тем же фильтром. Курсор продвигается только до последнего видимого изменения. Отсутствующий, невидимый или поддельный курсор возвращает `full_resync_required`. Оба инструмента ограничивают `limit` диапазоном 1–200 и по умолчанию берут 50. Подробности: [`docs/MCP-PAGING.md`](docs/MCP-PAGING.md).
 
 Поиск скрывает закрытые и заменённые записи. Для просмотра старых версий укажите `include_superseded: true`. Фильтр `author` ищет точное совпадение, `purpose` — буквальную подстроку. При записи можно передать `author`, `purpose` и `local_time` (до 64, 256 и 40 байт соответственно). Эти поля не влияют на права доступа.
 
@@ -275,7 +297,7 @@ python3 contrib/wardmem_bridge.py --profile default --config-dir ~/.config/wardm
 
 ## Более ранние транскрипты
 
-GIF в шапке — демо v0.6.1. Старые транскрипты одноразовых стендов лежат в `docs/assets/`:
+GIF в шапке — демо stdio выше. Старые транскрипты одноразовых стендов лежат в `docs/assets/`:
 
 - v0.5.0: [`docs/assets/wardmem-v050-live-demo.txt`](docs/assets/wardmem-v050-live-demo.txt)
 - v0.4.0: [`docs/assets/wardmem-v040-live-demo.txt`](docs/assets/wardmem-v040-live-demo.txt)
@@ -370,8 +392,8 @@ cargo run --locked --example bench -- 10000
 - Владельческая stdio-сессия может сохранить заметку, которая совпала с эвристикой инъекции. Запись проходит с предупреждением вроде `SG-INJ-001`.
 - Оценки аномалий, KL drift и расстояния SimHash — классические эвристики. Пустые или крошечные namespace остаются на консервативном недоверенном prior, пока нет хотя бы двух базовых образцов.
 - Опубликованные smoke-цифры в [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) включают запись 10 000 заметок за 116015 мс на машине того прогона. Поиск в той же таблице оставался заметно ниже 1 мс. Это измерения одного запуска.
-- После публикации на crates.io ставьте через `cargo install wardmem --locked`; иначе используйте бинарник из GitHub Releases или установку из git.
-- Команды в разделе «Установка» рассчитаны на файлы релиза `v0.7.0`.
+- `cargo install wardmem --locked` собирает набор `core` по умолчанию. Бинарники релиза собираются с `--all-features`.
+- Команды установки рассчитаны на файлы релиза `v0.8.0`.
 
 ## Структура
 

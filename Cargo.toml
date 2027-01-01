@@ -1,6 +1,6 @@
 [package]
 name = "wardmem"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -22,36 +22,61 @@ exclude = [
 [dependencies]
 axum = "0.8.9"
 blake3 = "1.8.9"
-chacha20poly1305 = "0.10"
-ciborium = "0.2"
+chacha20poly1305 = { version = "0.10", optional = true }
+ciborium = { version = "0.2", optional = true }
 clap = { version = "4.6.10", features = ["derive", "env"] }
-curve25519-dalek = { version = "4.1", default-features = false, features = ["digest", "zeroize", "rand_core"] }
+curve25519-dalek = { version = "4.1", default-features = false, features = ["digest", "zeroize", "rand_core"], optional = true }
 getrandom = "0.4"
 jiff = "1.1.1"
-ml-kem = { version = "0.3.8", features = ["getrandom", "zeroize"] }
+ml-kem = { version = "0.3.8", features = ["getrandom", "zeroize"], optional = true }
 regex = "1"
 rmcp = { version = "3.17.0", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 rusqlite = { version = "0.44.0", features = ["bundled", "backup"] }
 libc = "0.2"
-ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize", "rand_core"] }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize", "rand_core"], optional = true }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
-snow = { version = "0.9", default-features = false, features = ["default-resolver"] }
+sha2 = { version = "0.10", optional = true }
+snow = { version = "0.9", default-features = false, features = ["default-resolver"], optional = true }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 ulid = "3.0.0"
 unicode-normalization = "0.1"
 walkdir = "3.1.1"
-x25519-dalek = { version = "2.0", default-features = false, features = ["static_secrets", "zeroize"] }
+x25519-dalek = { version = "2.0", default-features = false, features = ["static_secrets", "zeroize"], optional = true }
 yaml_serde = "0.10.7"
 zeroize = { version = "1.8", features = ["derive"] }
 
 [features]
-default = []
+default = ["core"]
+# Local vault, stdio + loopback HTTP MCP, roles/ACL, quarantine, audit, FTS.
+core = []
+# E2EE namespace delta-sync (ChaCha20-Poly1305). PQNoise on the sync link also needs `advanced`.
+sync = ["dep:chacha20poly1305", "dep:ciborium", "dep:ed25519-dalek"]
+# Tor SOCKS5, OHTTP relay lists, and the Poisson multiplexer. In-tree; no extra crates.
+privacy = []
+# AMCP/1 (Noise, VOPRF, 4096-byte cells) and PQNoise / ML-KEM-768.
+advanced = [
+    "dep:chacha20poly1305",
+    "dep:ciborium",
+    "dep:curve25519-dalek",
+    "dep:ml-kem",
+    "dep:sha2",
+    "dep:snow",
+    "dep:x25519-dalek",
+]
 psd-drift = []
+test-hooks = []
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 tempfile = "3"
+
+[[test]]
+name = "amcp"
+required-features = ["advanced"]
+
+[[test]]
+name = "v040"
+required-features = ["sync", "privacy", "advanced"]

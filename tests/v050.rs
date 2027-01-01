@@ -48,7 +48,7 @@ fn version_flag_reports_070() {
     let output = Command::new(bin()).arg("--version").output().unwrap();
     assert!(output.status.success(), "{:?}", output);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("0.7.1"), "{stdout}");
+    assert!(stdout.contains("0.8.0"), "{stdout}");
 }
 
 #[test]
