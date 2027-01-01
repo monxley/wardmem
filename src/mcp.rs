@@ -26,6 +26,10 @@ use tokio::sync::Mutex;
 use crate::acl::{Capability, Principal, Role};
 use crate::error::Error;
 use crate::index::SearchQuery;
+use crate::mcp_page::{
+    compact_rule, decode_cursor, enforce_cap, fingerprint, fit_note_payload, page_list,
+    resolve_max_result_chars, stale_cursor_payload, summary_fields_requested, PageSpec,
+};
 use crate::store::{MemoryStore, WriteRequest};
 use crate::types::{OriginKind, TrustLevel};
 use crate::vault::Note;
@@ -42,6 +46,7 @@ pub struct WardmemServer {
     principal: Option<Principal>,
     transport: TransportKind,
     export_root: Option<PathBuf>,
+    max_result_chars: usize,
     #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
 }
@@ -52,23 +57,60 @@ impl WardmemServer {
         principal: Principal,
         export_root: Option<PathBuf>,
     ) -> Self {
+        Self::stdio_with_cap(
+            store,
+            principal,
+            export_root,
+            crate::mcp_page::DEFAULT_MAX_RESULT_CHARS,
+        )
+    }
+
+    pub fn stdio_with_cap(
+        store: Arc<Mutex<MemoryStore>>,
+        principal: Principal,
+        export_root: Option<PathBuf>,
+        max_result_chars: usize,
+    ) -> Self {
         Self {
             store,
             principal: Some(principal),
             transport: TransportKind::Stdio,
             export_root,
+            max_result_chars: max_result_chars.max(1),
             tool_router: Self::tool_router(),
         }
     }
 
     pub fn http(store: Arc<Mutex<MemoryStore>>, export_root: Option<PathBuf>) -> Self {
+        Self::http_with_cap(
+            store,
+            export_root,
+            crate::mcp_page::DEFAULT_MAX_RESULT_CHARS,
+        )
+    }
+
+    pub fn http_with_cap(
+        store: Arc<Mutex<MemoryStore>>,
+        export_root: Option<PathBuf>,
+        max_result_chars: usize,
+    ) -> Self {
         Self {
             store,
             principal: None,
             transport: TransportKind::Http,
             export_root,
+            max_result_chars: max_result_chars.max(1),
             tool_router: Self::tool_router(),
         }
+    }
+
+    fn result_cap(&self) -> usize {
+        self.max_result_chars
+    }
+
+    fn ok_capped(&self, mut value: Value) -> Result<CallToolResult, McpError> {
+        enforce_cap(&mut value, self.max_result_chars);
+        ok_json(value)
     }
 
     async fn principal_for(&self, ctx: &RequestContext<RoleServer>) -> Result<Principal, McpError> {
@@ -100,6 +142,8 @@ struct DigestArgs {
     namespace: String,
     min_trust: Option<String>,
     limit: Option<usize>,
+    cursor: Option<String>,
+    fields: Option<String>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ChangesArgs {
@@ -118,6 +162,8 @@ struct SearchArgs {
     as_of: Option<String>,
     limit: Option<usize>,
     include_quarantined: Option<bool>,
+    cursor: Option<String>,
+    fields: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -125,6 +171,8 @@ struct GetArgs {
     id: String,
     include_history: Option<bool>,
     as_of: Option<String>,
+    offset: Option<usize>,
+    length: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -162,6 +210,7 @@ struct HistoryArgs {
     since_seq: Option<u64>,
     limit: Option<usize>,
     as_of: Option<String>,
+    cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -175,6 +224,9 @@ struct PackArgs {
     query: String,
     budget_tokens: usize,
     namespace: Option<String>,
+    cursor: Option<String>,
+    fields: Option<String>,
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -191,7 +243,7 @@ struct ExportArgs {
 #[tool_router]
 impl WardmemServer {
     #[tool(
-        description = "Return ordered active rules and a version digest. Minimum trust defaults to agent_draft. Limit defaults to 50 (1–200).",
+        description = "Return ordered active rules and a version digest for the whole matching slice. Results are paged to stay under the MCP result-size cap. Follow next_cursor until it is absent. An empty or absent result is not proof that no rules exist. Pass fields=summary to list id, title, tags, priority, hash, and trust without bodies, then fetch bodies with memory_get. If stale_cursor is true, restart from the first page. Minimum trust defaults to agent_draft. Limit is the maximum rules per page (default 50, 1-200).",
         annotations(read_only_hint = true)
     )]
     async fn active_rules_digest(
@@ -200,19 +252,58 @@ impl WardmemServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let principal = self.principal_for(&ctx).await?;
-        match self.store.lock().await.active_rules_digest(
-            &principal,
-            &args.namespace,
-            args.min_trust.as_deref(),
-            args.limit,
-        ) {
-            Ok(value) => ok_json(value),
-            Err(err) => tool_store_error(err),
+        let cap = self.result_cap();
+        let snapshot = {
+            let store = self.store.lock().await;
+            store.active_rules_snapshot(&principal, &args.namespace, args.min_trust.as_deref())
+        };
+        let (rules_version, total_active, mut rules) = match snapshot {
+            Ok(value) => value,
+            Err(err) => return tool_store_error(err),
+        };
+        if summary_fields_requested(args.fields.as_deref()) {
+            rules = rules.iter().map(compact_rule).collect();
         }
+        let offset = match parse_page_cursor(
+            args.cursor.as_deref(),
+            "active_rules_digest",
+            Some(&rules_version),
+            None,
+        ) {
+            Ok(offset) => offset,
+            Err(PageCursorError::Stale) => {
+                return self.ok_capped(stale_cursor_payload(
+                    Some(&rules_version),
+                    "rules changed since this cursor was issued; restart from the first page",
+                ));
+            }
+            Err(PageCursorError::Invalid) => {
+                return tool_store_error(Error::Message("invalid cursor".to_string()));
+            }
+        };
+        let page_limit = args.limit.unwrap_or(50).clamp(1, 200);
+        let mut envelope = serde_json::Map::new();
+        envelope.insert("namespace".into(), json!(args.namespace));
+        envelope.insert("rules_version".into(), json!(rules_version.clone()));
+        envelope.insert("total_active".into(), json!(total_active));
+        let page = page_list(
+            envelope,
+            &rules,
+            PageSpec {
+                list_key: "rules",
+                offset,
+                max_items: page_limit,
+                cap,
+                tool: "active_rules_digest",
+                version: Some(&rules_version),
+                fingerprint: None,
+            },
+        );
+        self.ok_capped(page)
     }
 
     #[tool(
-        description = "List visible audit changes after cursor (default 0). Limit defaults to 50 (1–200).",
+        description = "List visible audit changes after cursor (default 0). Results are paged to stay under the MCP result-size cap. Follow next_cursor until has_more is false. An empty or absent result is not proof that no changes exist. Limit defaults to 50 (1-200).",
         annotations(read_only_hint = true)
     )]
     async fn changes_since(
@@ -221,19 +312,27 @@ impl WardmemServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let principal = self.principal_for(&ctx).await?;
-        match self.store.lock().await.changes_since(
-            &principal,
-            args.cursor,
-            args.namespace.as_deref(),
-            args.limit,
-        ) {
-            Ok(value) => ok_json(value),
+        let cap = self.result_cap();
+        let value = {
+            let store = self.store.lock().await;
+            store.changes_since(
+                &principal,
+                args.cursor,
+                args.namespace.as_deref(),
+                args.limit,
+            )
+        };
+        match value {
+            Ok(mut value) => {
+                cap_changes_page(&mut value, cap);
+                self.ok_capped(value)
+            }
             Err(err) => tool_store_error(err),
         }
     }
 
     #[tool(
-        description = "Search current notes by default. Filter by exact author and literal purpose substring. Set include_superseded to include closed versions.",
+        description = "Search current notes by default. Filter by exact author and literal purpose substring. Set include_superseded to include closed versions. Results are paged to stay under the MCP result-size cap. Follow next_cursor until it is absent. An empty or absent result is not proof that no matching notes exist. Pass fields=summary to list id, title, tags, priority, hash, and trust without snippets.",
         annotations(read_only_hint = true)
     )]
     async fn memory_search(
@@ -246,20 +345,21 @@ impl WardmemServer {
             Some(value) => TrustLevel::parse(value).map_err(mcp_store_error)?,
             None => TrustLevel::AgentDraft,
         };
-        let limit = args.limit.unwrap_or(10).clamp(1, 50);
+        let page_limit = args.limit.unwrap_or(10).clamp(1, 50);
+        let cap = self.result_cap();
         let store = self.store.lock().await;
         match store.search_as(
             &principal,
             SearchQuery {
-                query: args.query,
+                query: args.query.clone(),
                 include_superseded: args.include_superseded,
-                author: args.author,
-                purpose: args.purpose,
-                namespace: args.namespace,
+                author: args.author.clone(),
+                purpose: args.purpose.clone(),
+                namespace: args.namespace.clone(),
                 min_trust,
                 include_quarantined: args.include_quarantined.unwrap_or(false),
-                as_of: args.as_of,
-                limit,
+                as_of: args.as_of.clone(),
+                limit: 50,
             },
         ) {
             Ok(hits) => {
@@ -269,16 +369,67 @@ impl WardmemServer {
                         payload[idx]["belief_state"] = json!(indexed.belief_state);
                         payload[idx]["recorded_at"] = json!(indexed.recorded_at);
                         payload[idx]["authority"] = json!(indexed.authority);
+                        payload[idx]["hash"] = json!(indexed.hash);
+                        payload[idx]["tags"] = json!(indexed.tag_list);
+                        payload[idx]["priority"] = json!(priority_from_tags(&indexed.tag_list));
                     }
                 }
-                ok_json(json!({ "hits": payload }))
+                if summary_fields_requested(args.fields.as_deref()) {
+                    payload = payload.iter().map(compact_rule).collect();
+                }
+                let ids: Vec<String> = payload
+                    .iter()
+                    .filter_map(|hit| hit.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+                    .collect();
+                let fp = fingerprint(&[
+                    &args.query,
+                    args.namespace.as_deref().unwrap_or(""),
+                    args.min_trust.as_deref().unwrap_or("agent_draft"),
+                    args.fields.as_deref().unwrap_or("full"),
+                    &ids.join(","),
+                ]);
+                let offset = match parse_page_cursor(
+                    args.cursor.as_deref(),
+                    "memory_search",
+                    None,
+                    Some(&fp),
+                ) {
+                    Ok(offset) => offset,
+                    Err(PageCursorError::Stale) => {
+                        return self
+                            .ok_capped(stale_cursor_payload(
+                                None,
+                                "search results changed since this cursor was issued; restart from the first page",
+                            ));
+                    }
+                    Err(PageCursorError::Invalid) => {
+                        return tool_store_error(Error::Message("invalid cursor".to_string()));
+                    }
+                };
+                drop(store);
+                let mut envelope = serde_json::Map::new();
+                let page = page_list(
+                    envelope.clone(),
+                    &payload,
+                    PageSpec {
+                        list_key: "hits",
+                        offset,
+                        max_items: page_limit,
+                        cap,
+                        tool: "memory_search",
+                        version: None,
+                        fingerprint: Some(&fp),
+                    },
+                );
+                let _ = &mut envelope;
+                self.ok_capped(page)
             }
             Err(err) => tool_store_error(err),
         }
     }
 
     #[tool(
-        description = "Get a memory note, frontmatter, provenance, and optional supersedes chain",
+        description = "Get a memory note, frontmatter, provenance, and optional supersedes chain. If the note body is larger than the MCP result-size cap, the body is truncated and oversized is true. Fetch the rest with offset and length. An empty or absent result is not proof that the note does not exist.",
         annotations(read_only_hint = true)
     )]
     async fn memory_get(
@@ -287,6 +438,7 @@ impl WardmemServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let principal = self.principal_for(&ctx).await?;
+        let cap = self.result_cap();
         let store = self.store.lock().await;
         let note = match store.get_as_of(&principal, &args.id, args.as_of.as_deref()) {
             Ok(note) => note,
@@ -321,7 +473,9 @@ impl WardmemServer {
             }
             payload["supersedes_chain"] = json!(chain);
         }
-        ok_json(payload)
+        drop(store);
+        let fitted = fit_note_payload(payload, cap, args.offset.unwrap_or(0), args.length);
+        self.ok_capped(fitted)
     }
 
     #[tool(
@@ -361,7 +515,7 @@ impl WardmemServer {
         let to = TrustLevel::parse(&args.to).map_err(mcp_store_error)?;
         let mut store = self.store.lock().await;
         match store.promote(&principal, &args.id, to, &args.reason) {
-            Ok(result) => ok_json(json!({
+            Ok(result) => self.ok_capped(json!({
                 "id": result.id,
                 "trust_level": result.trust_level.as_str(),
                 "hash": result.hash,
@@ -387,14 +541,14 @@ impl WardmemServer {
                     .indexed_as(&principal, &args.id)
                     .ok()
                     .and_then(|note| note.valid_to);
-                ok_json(json!({ "id": args.id, "valid_to": valid_to }))
+                self.ok_capped(json!({ "id": args.id, "valid_to": valid_to }))
             }
             Err(err) => tool_store_error(err),
         }
     }
 
     #[tool(
-        description = "Return audit journal metadata without note bodies",
+        description = "Return audit journal metadata without note bodies. Results are paged to stay under the MCP result-size cap. Follow next_cursor until it is absent. An empty or absent result is not proof that no history exists.",
         annotations(read_only_hint = true)
     )]
     async fn memory_history(
@@ -403,29 +557,69 @@ impl WardmemServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let principal = self.principal_for(&ctx).await?;
-        let limit = args.limit.unwrap_or(50).clamp(1, 200);
+        let page_limit = args.limit.unwrap_or(50).clamp(1, 200);
+        let cap = self.result_cap();
+        let fp = fingerprint(&[
+            args.id.as_deref().unwrap_or(""),
+            args.namespace.as_deref().unwrap_or(""),
+            &args.since_seq.unwrap_or(0).to_string(),
+            args.as_of.as_deref().unwrap_or(""),
+        ]);
+        let offset =
+            match parse_page_cursor(args.cursor.as_deref(), "memory_history", None, Some(&fp)) {
+                Ok(offset) => offset,
+                Err(PageCursorError::Stale) => {
+                    return self.ok_capped(stale_cursor_payload(
+                        None,
+                        "history cursor does not match this query; restart from the first page",
+                    ));
+                }
+                Err(PageCursorError::Invalid) => {
+                    return tool_store_error(Error::Message("invalid cursor".to_string()));
+                }
+            };
         let store = self.store.lock().await;
         match store.history_as_of(
             &principal,
             args.id.as_deref(),
             args.namespace.as_deref(),
             args.since_seq,
-            limit,
+            200,
             args.as_of.as_deref(),
         ) {
-            Ok(entries) => ok_json(json!({
-                "entries": entries.iter().map(|entry| json!({
-                    "seq": entry.seq,
-                    "ts": entry.ts,
-                    "op": entry.op,
-                    "id": entry.id,
-                    "namespace": entry.namespace,
-                    "client_id": entry.client_id,
-                    "trust_level": entry.trust_level,
-                    "content_hash": entry.content_hash,
-                    "rule_ids": entry.rule_ids,
-                })).collect::<Vec<_>>()
-            })),
+            Ok(entries) => {
+                let items: Vec<Value> = entries
+                    .iter()
+                    .map(|entry| {
+                        json!({
+                            "seq": entry.seq,
+                            "ts": entry.ts,
+                            "op": entry.op,
+                            "id": entry.id,
+                            "namespace": entry.namespace,
+                            "client_id": entry.client_id,
+                            "trust_level": entry.trust_level,
+                            "content_hash": entry.content_hash,
+                            "rule_ids": entry.rule_ids,
+                        })
+                    })
+                    .collect();
+                drop(store);
+                let page = page_list(
+                    serde_json::Map::new(),
+                    &items,
+                    PageSpec {
+                        list_key: "entries",
+                        offset,
+                        max_items: page_limit,
+                        cap,
+                        tool: "memory_history",
+                        version: None,
+                        fingerprint: Some(&fp),
+                    },
+                );
+                self.ok_capped(page)
+            }
             Err(err) => tool_store_error(err),
         }
     }
@@ -446,7 +640,7 @@ impl WardmemServer {
                 let conflicts = store
                     .conflicts_as(&principal, args.namespace.as_deref())
                     .unwrap_or_default();
-                ok_json(json!({
+                self.ok_capped(json!({
                     "ok": report.ok && conflicts.is_empty(),
                     "entries": report.entries,
                     "head_hash": report.head_hash,
@@ -485,13 +679,13 @@ impl WardmemServer {
             PathBuf::from(&args.out_dir).as_path(),
             export_root,
         ) {
-            Ok(count) => ok_json(json!({ "files": count })),
+            Ok(count) => self.ok_capped(json!({ "files": count })),
             Err(err) => tool_store_error(err),
         }
     }
 
     #[tool(
-        description = "Pack highest-utility non-redundant facts into a token budget",
+        description = "Pack highest-utility non-redundant facts into a token budget. Results are paged to stay under the MCP result-size cap. Follow next_cursor until it is absent. An empty or absent result is not proof that no facts exist. Pass fields=summary to list id, title, tags, priority, hash, and trust without snippets.",
         annotations(read_only_hint = true)
     )]
     async fn memory_pack(
@@ -500,6 +694,8 @@ impl WardmemServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let principal = self.principal_for(&ctx).await?;
+        let cap = self.result_cap();
+        let page_limit = args.limit.unwrap_or(50).clamp(1, 200);
         let store = self.store.lock().await;
         match store.pack_as(
             &principal,
@@ -507,7 +703,67 @@ impl WardmemServer {
             args.namespace.as_deref(),
             args.budget_tokens,
         ) {
-            Ok(packed) => ok_json(json!(packed)),
+            Ok(packed) => {
+                let mut facts = Vec::new();
+                for fact in &packed.facts {
+                    let mut item = json!(fact);
+                    if let Ok(indexed) = store.indexed_as(&principal, &fact.id) {
+                        item["tags"] = json!(indexed.tag_list);
+                        item["priority"] = json!(priority_from_tags(&indexed.tag_list));
+                        item["hash"] = json!(indexed.hash);
+                        item["trust_level"] = json!(indexed.trust_level.as_str());
+                    }
+                    if summary_fields_requested(args.fields.as_deref()) {
+                        item = compact_rule(&item);
+                    }
+                    facts.push(item);
+                }
+                let ids: Vec<String> = packed.facts.iter().map(|fact| fact.id.clone()).collect();
+                let fp = fingerprint(&[
+                    &args.query,
+                    args.namespace.as_deref().unwrap_or(""),
+                    &args.budget_tokens.to_string(),
+                    args.fields.as_deref().unwrap_or("full"),
+                    &ids.join(","),
+                ]);
+                let offset = match parse_page_cursor(
+                    args.cursor.as_deref(),
+                    "memory_pack",
+                    None,
+                    Some(&fp),
+                ) {
+                    Ok(offset) => offset,
+                    Err(PageCursorError::Stale) => {
+                        return self
+                            .ok_capped(stale_cursor_payload(
+                                None,
+                                "packed facts changed since this cursor was issued; restart from the first page",
+                            ));
+                    }
+                    Err(PageCursorError::Invalid) => {
+                        return tool_store_error(Error::Message("invalid cursor".to_string()));
+                    }
+                };
+                drop(store);
+                let mut envelope = serde_json::Map::new();
+                envelope.insert("query".into(), json!(packed.query));
+                envelope.insert("budget_tokens".into(), json!(packed.budget_tokens));
+                envelope.insert("used_tokens".into(), json!(packed.used_tokens));
+                let page = page_list(
+                    envelope,
+                    &facts,
+                    PageSpec {
+                        list_key: "facts",
+                        offset,
+                        max_items: page_limit,
+                        cap,
+                        tool: "memory_pack",
+                        version: None,
+                        fingerprint: Some(&fp),
+                    },
+                );
+                self.ok_capped(page)
+            }
             Err(err) => tool_store_error(err),
         }
     }
@@ -524,7 +780,7 @@ impl WardmemServer {
         let principal = self.principal_for(&ctx).await?;
         let mut store = self.store.lock().await;
         match store.retract(&principal, &args.id, &args.reason) {
-            Ok(report) => ok_json(json!(report)),
+            Ok(report) => self.ok_capped(json!(report)),
             Err(err) => tool_store_error(err),
         }
     }
@@ -541,7 +797,7 @@ impl WardmemServer {
         self.require_stdio_owner(&principal)?;
         let mut store = self.store.lock().await;
         match store.reindex() {
-            Ok(count) => ok_json(json!({ "notes": count })),
+            Ok(count) => self.ok_capped(json!({ "notes": count })),
             Err(err) => tool_store_error(err),
         }
     }
@@ -572,7 +828,7 @@ impl WardmemServer {
             store.propose(&principal, req)
         };
         match result {
-            Ok(written) => ok_json(json!({
+            Ok(written) => self.ok_capped(json!({
                 "id": written.id,
                 "trust_level": written.trust_level.as_str(),
                 "hash": written.hash,
@@ -614,8 +870,24 @@ pub async fn serve_stdio_with_privacy(
     export_root: Option<PathBuf>,
     privacy: crate::privacy::ServePrivacy,
 ) -> crate::Result<()> {
+    serve_stdio_with_privacy_and_cap(store, principal, export_root, privacy, None).await
+}
+
+pub async fn serve_stdio_with_privacy_and_cap(
+    store: MemoryStore,
+    principal: Principal,
+    export_root: Option<PathBuf>,
+    privacy: crate::privacy::ServePrivacy,
+    cli_max_result_chars: Option<usize>,
+) -> crate::Result<()> {
     let _ = privacy;
-    let server = WardmemServer::stdio(Arc::new(Mutex::new(store)), principal, export_root);
+    let max_result_chars = resolve_max_result_chars(cli_max_result_chars, store.policy());
+    let server = WardmemServer::stdio_with_cap(
+        Arc::new(Mutex::new(store)),
+        principal,
+        export_root,
+        max_result_chars,
+    );
     let service = server
         .serve(rmcp::transport::stdio())
         .await
@@ -692,11 +964,23 @@ pub async fn serve_http_with_privacy(
     allowlist: HttpAllowlist,
     privacy: crate::privacy::ServePrivacy,
 ) -> crate::Result<()> {
+    serve_http_with_privacy_and_cap(store, bind, export_root, allowlist, privacy, None).await
+}
+
+pub async fn serve_http_with_privacy_and_cap(
+    store: MemoryStore,
+    bind: SocketAddr,
+    export_root: Option<PathBuf>,
+    allowlist: HttpAllowlist,
+    privacy: crate::privacy::ServePrivacy,
+    cli_max_result_chars: Option<usize>,
+) -> crate::Result<()> {
     if !bind.ip().is_loopback() {
         return Err(Error::Message(
             "refusing non-loopback bind address".to_string(),
         ));
     }
+    let max_result_chars = resolve_max_result_chars(cli_max_result_chars, store.policy());
     let store = Arc::new(Mutex::new(store));
     let factory_store = store.clone();
     let factory_root = export_root.clone();
@@ -710,9 +994,10 @@ pub async fn serve_http_with_privacy(
     let shutdown_token = config.cancellation_token.clone();
     let service = StreamableHttpService::new(
         move || {
-            Ok(WardmemServer::http(
+            Ok(WardmemServer::http_with_cap(
                 factory_store.clone(),
                 factory_root.clone(),
+                max_result_chars,
             ))
         },
         LocalSessionManager::default().into(),
@@ -1136,6 +1421,109 @@ fn ok_json(value: Value) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![ContentBlock::text(
         value.to_string(),
     )]))
+}
+
+#[derive(Debug)]
+enum PageCursorError {
+    Invalid,
+    Stale,
+}
+
+fn parse_page_cursor(
+    raw: Option<&str>,
+    tool: &str,
+    version: Option<&str>,
+    fingerprint: Option<&str>,
+) -> Result<usize, PageCursorError> {
+    let Some(raw) = raw.filter(|value| !value.is_empty()) else {
+        return Ok(0);
+    };
+    let cursor = decode_cursor(raw).map_err(|_| PageCursorError::Invalid)?;
+    if cursor.tool != tool {
+        return Err(PageCursorError::Invalid);
+    }
+    if let (Some(expected), Some(actual)) = (cursor.version.as_deref(), version) {
+        if expected != actual {
+            return Err(PageCursorError::Stale);
+        }
+    }
+    if let (Some(expected), Some(actual)) = (cursor.fingerprint.as_deref(), fingerprint) {
+        if expected != actual {
+            return Err(PageCursorError::Stale);
+        }
+    }
+    Ok(cursor.offset)
+}
+
+fn priority_from_tags(tags: &[String]) -> i64 {
+    tags.iter()
+        .filter_map(|tag| tag.strip_prefix("priority:")?.parse::<i64>().ok())
+        .max()
+        .unwrap_or_default()
+}
+
+fn cap_changes_page(value: &mut Value, cap: usize) {
+    let Some(changes) = value.get("changes").and_then(Value::as_array).cloned() else {
+        enforce_cap(value, cap);
+        return;
+    };
+    if crate::mcp_page::serialized_chars(value) <= cap {
+        if value.get("truncated").is_none() {
+            value["truncated"] = json!(false);
+        }
+        return;
+    }
+    let original_cursor = value.get("cursor").and_then(Value::as_u64).unwrap_or(0);
+    let mut kept = Vec::new();
+    for change in &changes {
+        let mut candidate = kept.clone();
+        candidate.push(change.clone());
+        let mut probe = value.clone();
+        probe["changes"] = json!(candidate);
+        probe["truncated"] = json!(true);
+        probe["has_more"] = json!(true);
+        if crate::mcp_page::serialized_chars(&probe) <= cap {
+            kept = candidate;
+        } else if kept.is_empty() {
+            let mut shrunk = change.clone();
+            shrunk["oversized"] = json!(true);
+            shrunk["truncated"] = json!(true);
+            if let Some(title) = shrunk.get("title").and_then(Value::as_str) {
+                let chars: Vec<char> = title.chars().collect();
+                let mut lo = 0usize;
+                let mut hi = chars.len();
+                while lo < hi {
+                    let mid = (lo + hi).div_ceil(2);
+                    shrunk["title"] = json!(chars[..mid].iter().collect::<String>());
+                    probe["changes"] = json!([shrunk.clone()]);
+                    if crate::mcp_page::serialized_chars(&probe) <= cap {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                shrunk["title"] = json!(chars[..lo].iter().collect::<String>());
+            }
+            kept.push(shrunk);
+            break;
+        } else {
+            break;
+        }
+    }
+    let dropped = kept.len() < changes.len();
+    value["changes"] = json!(kept.clone());
+    if dropped {
+        value["truncated"] = json!(true);
+        value["has_more"] = json!(true);
+        let next = kept
+            .last()
+            .and_then(|change| change.get("seq").and_then(Value::as_u64))
+            .unwrap_or(original_cursor);
+        value["next_cursor"] = json!(next);
+    } else if value.get("truncated").is_none() {
+        value["truncated"] = json!(value.get("has_more") == Some(&json!(true)));
+    }
+    enforce_cap(value, cap);
 }
 
 fn hits_json(hits: &[crate::index::SearchHit]) -> Vec<Value> {

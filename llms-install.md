@@ -127,3 +127,5 @@ The server creates missing directories automatically. No environment variables, 
 Cline sends `initialize`, waits for the response, then sends `notifications/initialized`. The next `tools/list` should return **14 tools**.
 
 Ask Cline to call `memory_verify` with `{}` and confirm the result contains `"ok": true`. Alternatively, call `memory_search` with `{"query":"test"}`. A fresh vault returns `{"hits":[]}`.
+
+When reading rules, call `active_rules_digest` and follow `next_cursor` until it is absent. Results are paged to stay under the MCP size cap. An empty or absent tool result is not proof that no rules exist. Use `fields: "summary"` to list ids cheaply, then fetch bodies with `memory_get`. See [paging for agents](docs/MCP-PAGING.md).

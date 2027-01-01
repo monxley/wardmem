@@ -87,6 +87,7 @@ impl StdioClient {
         }
     }
 
+    #[allow(dead_code)]
     pub fn stderr(&mut self) -> String {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
@@ -107,6 +108,20 @@ impl StdioClient {
             .unwrap_or("")
             .to_string();
         serde_json::from_str(&text).unwrap_or(json!({"raw": text, "response": response}))
+    }
+
+    #[allow(dead_code)]
+    pub fn call_text(&mut self, name: &str, arguments: Value) -> String {
+        let response = self.request("tools/call", json!({"name": name, "arguments": arguments}));
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    #[allow(dead_code)]
+    pub fn list_tools(&mut self) -> Value {
+        self.request("tools/list", json!({}))
     }
 }
 

@@ -82,6 +82,8 @@ enum Command {
         poisson_zero_ms: bool,
         #[arg(long)]
         pqnoise: bool,
+        #[arg(long, env = "WARDMEM_MCP_MAX_RESULT_CHARS")]
+        mcp_max_result_chars: Option<usize>,
     },
     Bridge {
         #[arg(long)]
@@ -355,6 +357,7 @@ fn run() -> wardmem::Result<ExitCode> {
             poisson_mean,
             poisson_zero_ms,
             pqnoise,
+            mcp_max_result_chars,
         } => {
             let privacy = wardmem::privacy::ServePrivacy::parse(
                 &ohttp_relays,
@@ -374,23 +377,25 @@ fn run() -> wardmem::Result<ExitCode> {
                         stdio_role,
                         stdio_namespaces,
                     )?;
-                    tokio_block(wardmem::mcp::serve_stdio_with_privacy(
+                    tokio_block(wardmem::mcp::serve_stdio_with_privacy_and_cap(
                         store,
                         principal,
                         export_root,
                         privacy,
+                        mcp_max_result_chars,
                     ))?;
                     Ok(ExitCode::SUCCESS)
                 }
                 "http" => {
                     let addr: SocketAddr = parse_bind(&bind)?;
                     let allowlist = HttpAllowlist::parse(&allowed_hosts, &allowed_origins)?;
-                    tokio_block(wardmem::mcp::serve_http_with_privacy(
+                    tokio_block(wardmem::mcp::serve_http_with_privacy_and_cap(
                         store,
                         addr,
                         export_root,
                         allowlist,
                         privacy,
+                        mcp_max_result_chars,
                     ))?;
                     Ok(ExitCode::SUCCESS)
                 }

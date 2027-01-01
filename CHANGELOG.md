@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.7.1]
+
+Correctness hotfix: large MCP tool results are dropped by some hosts, so agents that read rules through an MCP connector can receive an empty result and act without those rules.
+
+- Cap every MCP tool result at 24,000 serialized JSON characters by default. Configure the cap with `--mcp-max-result-chars`, `WARDMEM_MCP_MAX_RESULT_CHARS`, or `mcp_max_result_chars` in `wardmem.json`. CLI overrides the environment variable, which overrides the config file.
+- Page list-returning tools at item boundaries. Responses include `truncated` and, when more items remain, `next_cursor`. Follow `next_cursor` until it is absent. An empty or absent result is not proof that no rules exist.
+- `active_rules_digest` keeps `rules_version` for the whole matching slice, not the current page. If rules change between pages, the next call returns `stale_cursor: true` and the new `rules_version`; restart from the first page.
+- A single item larger than the cap is returned with a truncated body and `oversized: true`. Fetch the full body with `memory_get` using `offset` and `length`.
+- `fields: "summary"` on `active_rules_digest`, `memory_search`, and `memory_pack` returns `id`, `title`, `tags`, `priority`, `hash`, and trust only.
+- If `limit` is omitted, the size cap still applies and remaining items are available through paging.
+
 ## [0.7.0] - 2027-01-02
 
 Security-hardening release: unauthenticated stdio is Agent, five explicit roles, and fail-closed elevation.
