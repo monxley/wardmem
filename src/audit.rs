@@ -154,8 +154,55 @@ impl AuditLog {
         Ok(self.refresh_tail()?.head_hash)
     }
 
+    pub fn last_seq(&self) -> Result<u64> {
+        let _lock = FileLock::exclusive(&self.lock_path())?;
+        Ok(self.refresh_tail()?.seq)
+    }
+
+    pub fn entry_by_hash(&self, hash: &str) -> Result<Option<AuditEntry>> {
+        let _lock = FileLock::exclusive(&self.lock_path())?;
+        let mut found = None;
+        for entry in read_all_unlocked(&self.path)? {
+            if crate::acl::constant_time_eq(hash.as_bytes(), entry.entry_hash.as_bytes()) {
+                found = Some(entry);
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn append_if_absent(&self, draft: AuditAppend<'_>) -> Result<AuditEntry> {
+        let _lock = FileLock::exclusive(&self.lock_path())?;
+        if let Some(existing) = read_all_unlocked(&self.path)?.into_iter().find(|entry| {
+            entry.op == draft.op
+                && entry.id == draft.id
+                && entry.ts == draft.ts
+                && entry.content_hash == draft.content_hash
+        }) {
+            return Ok(existing);
+        }
+        self.append_unlocked(draft)
+    }
+
+    pub fn entry_by_seq(&self, seq: u64) -> Result<Option<AuditEntry>> {
+        let _lock = FileLock::exclusive(&self.lock_path())?;
+        if seq == 0 {
+            return Ok(None);
+        }
+        let last = self.refresh_tail()?.seq;
+        if seq > last {
+            return Ok(None);
+        }
+        Ok(read_all_unlocked(&self.path)?
+            .into_iter()
+            .find(|entry| entry.seq == seq))
+    }
+
     pub fn append(&self, draft: AuditAppend<'_>) -> Result<AuditEntry> {
         let _lock = FileLock::exclusive(&self.lock_path())?;
+        self.append_unlocked(draft)
+    }
+
+    fn append_unlocked(&self, draft: AuditAppend<'_>) -> Result<AuditEntry> {
         let tail = self.refresh_tail()?;
         let seq = tail.seq + 1;
         let prev_hash = tail.head_hash;

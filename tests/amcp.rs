@@ -44,6 +44,15 @@ struct Harness {
 
 impl Harness {
     async fn start() -> Self {
+        for _ in 0..5 {
+            if let Some(harness) = Self::start_once().await {
+                return harness;
+            }
+        }
+        panic!("AMCP HTTP listener did not start");
+    }
+
+    async fn start_once() -> Option<Self> {
         let tmp = TempDir::new().unwrap();
         let vault = tmp.path().join("vault");
         let data = tmp.path().join("data");
@@ -93,8 +102,10 @@ impl Harness {
                 format!("127.0.0.1:{noise_port}").parse().unwrap(),
             ))
         });
-        wait_http(http_port).await;
-        Self {
+        if !wait_http(http_port).await {
+            return None;
+        }
+        Some(Self {
             _tmp: tmp,
             vault,
             data,
@@ -102,7 +113,7 @@ impl Harness {
             http_port,
             noise_port,
             server_pk: pk,
-        }
+        })
     }
 
     fn http_url(&self) -> String {
@@ -134,14 +145,14 @@ impl Harness {
     }
 }
 
-async fn wait_http(port: u16) {
-    for _ in 0..50 {
+async fn wait_http(port: u16) -> bool {
+    for _ in 0..100 {
         if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
-            return;
+            return true;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    panic!("AMCP HTTP listener did not start");
+    false
 }
 
 async fn http_roundtrip_raw(url: &str, server_pk: [u8; 32], cell: &[u8]) -> (Vec<u8>, Vec<u8>) {

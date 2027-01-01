@@ -67,6 +67,7 @@ advanced = [
     "dep:x25519-dalek",
 ]
 psd-drift = []
+test-hooks = []
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }

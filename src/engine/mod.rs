@@ -22,7 +22,10 @@ pub use info::{
 };
 #[cfg(feature = "advanced")]
 pub use pack::{compact_budget_fits_cell, packed_amcp_bytes};
-pub use pack::{estimate_tokens, pack_facts, PackResult, PackedFact};
+pub use pack::{
+    estimate_tokens, pack_budgeted, pack_facts, PackCandidate, PackResult, PackedFact,
+    PACK_AGE_LAMBDA,
+};
 pub use retrieve::{hybrid_fuse, HybridCandidate, RRF_K};
 pub use taint::{derived_closure, RetractReport};
 pub use temporal::merkle_root;

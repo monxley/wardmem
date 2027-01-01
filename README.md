@@ -243,10 +243,11 @@ For a trusted Owner session, append `--owner` to `args`. The server warns on std
 | `memory_verify` | `read` except `external_agent` | true |
 | `memory_export_md` | owner, `stdio` only | false |
 | `memory_reindex` | owner, `stdio` only | false |
+| `split_note` | `write_verified` | false |
 
 `memory_search`, `memory_get`, and `memory_history` accept `as_of` for point-in-time reads.
 
-`active_rules_digest` requires a namespace. It returns active rules ordered by pin, highest integer `priority:N` tag (default 0), recording time, then ID. `rules_version` covers the whole matching slice. Minimum trust defaults to `agent_draft`, as in search. Each page holds at most 50 rules by default (`limit` 1–200) and never exceeds the MCP result-size cap. Follow `next_cursor` until it is absent.
+`active_rules_digest` requires a namespace. It returns active rules ordered by pin, highest integer `priority:N` tag (default 0), recording time, then ID. `rules_version` covers the whole matching slice. Minimum trust defaults to `agent_draft`, as in search. Each page holds at most 50 rules by default (`limit` 1–200) and never exceeds the MCP result-size cap. Follow `next_cursor` until it is absent. Optional `if_version` returns `not_modified` when the slice is unchanged. Optional `since_version` returns added or changed bodies plus superseded, retracted, and revoked ids. `mode: "core"` returns the hard-rule core. See [`docs/TOKEN_ECONOMY.md`](docs/TOKEN_ECONOMY.md).
 
 `changes_since` accepts an optional namespace and a cursor (default 0). Pass back `next_cursor` for the same scope. It advances only to the last visible change. Both tools clamp `limit` to 1–200 and default to 50. The size cap can return fewer items than `limit`; keep paging while `has_more` is true or `next_cursor` is present.
 
@@ -413,6 +414,7 @@ Policy lives in `data/wardmem.json`:
 
 - **v0.2 AMCP/1:** anonymous unlinkable MCP. See [`docs/AMCP-1.md`](docs/AMCP-1.md)
 - **v0.3 Memory Engine:** bi-temporal BLAKE3 Merkle-DAG, hybrid retrieval, `memory_pack`. See [`docs/MEMORY-ENGINE.md`](docs/MEMORY-ENGINE.md)
+- **Token economy:** delta sync, hard-rule core, and budgeted pack. See [`docs/TOKEN_ECONOMY.md`](docs/TOKEN_ECONOMY.md)
 - **v0.4–v0.6:** E2EE sync, PQNoise, migrate/fleet/metrics, tombstone-preserving reindex, RFC 6962 Merkle trees. See [`CHANGELOG.md`](CHANGELOG.md)
 - Remote HTTPS only behind a TLS reverse proxy: [`docs/REMOTE_HTTPS.md`](docs/REMOTE_HTTPS.md)
 

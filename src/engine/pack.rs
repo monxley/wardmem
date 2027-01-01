@@ -1,12 +1,19 @@
+use std::collections::{BinaryHeap, HashSet};
+
 use serde::{Deserialize, Serialize};
 
 use super::info::{bhattacharyya_fidelity, note_distribution, SparseDist};
+use super::vector::{binary_quantize, similarity};
 #[cfg(feature = "advanced")]
 use crate::amcp::cell::seal_cell;
 #[cfg(feature = "advanced")]
 use crate::amcp::constants::CELL_SIZE;
 #[cfg(feature = "advanced")]
 use crate::amcp::messages::AmcpResponse;
+
+/// Age decay for pack utility: `exp(-λ · age_days)`.
+/// λ = 0.01 / day ⇒ half-life ≈ 69 days. Documented in docs/TOKEN_ECONOMY.md.
+pub const PACK_AGE_LAMBDA: f64 = 0.01;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PackedFact {
@@ -27,6 +34,195 @@ pub struct PackResult {
 pub fn estimate_tokens(text: &str) -> usize {
     let chars = text.chars().count();
     chars.div_ceil(4).max(1)
+}
+
+#[derive(Debug, Clone)]
+pub struct PackCandidate {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub relevance: f64,
+    pub importance: f64,
+    pub age_days: f64,
+    pub usage: u64,
+    pub hard: bool,
+}
+
+impl PackCandidate {
+    pub fn utility(&self) -> f64 {
+        let usage = 1.0 + (self.usage as f64).ln_1p();
+        self.importance * (-PACK_AGE_LAMBDA * self.age_days.max(0.0)).exp() * usage
+    }
+}
+
+/// Budgeted greedy selection. Hard-core rules are inserted first and never
+/// evicted. Remaining slots use lazy greedy on density (marginal gain / cost),
+/// which is the standard (1-1/e) greedy family for a monotone submodular
+/// coverage objective with a knapsack budget.
+pub fn pack_budgeted(
+    query: &str,
+    budget_tokens: usize,
+    candidates: &[PackCandidate],
+) -> PackResult {
+    let budget = budget_tokens.max(1);
+    let query_terms: HashSet<String> = crate::engine::vector::tokenize(query).into_iter().collect();
+    let mut selected: Vec<PackedFact> = Vec::new();
+    let mut selected_sketches: Vec<[u8; crate::engine::vector::VECTOR_BYTES]> = Vec::new();
+    let mut covered: HashSet<String> = HashSet::new();
+    let mut used = 0usize;
+    let mut taken: HashSet<String> = HashSet::new();
+
+    let mut hard: Vec<&PackCandidate> = candidates.iter().filter(|c| c.hard).collect();
+    hard.sort_by(|a, b| a.id.cmp(&b.id));
+    for item in hard {
+        let snippet = snippet_for(&item.body, query);
+        let cost = estimate_tokens(&format!("{} {}", item.title, snippet));
+        used += cost;
+        cover_terms(&item.title, &item.body, &query_terms, &mut covered);
+        selected_sketches.push(binary_quantize(&format!("{} {}", item.title, item.body)));
+        taken.insert(item.id.clone());
+        selected.push(PackedFact {
+            id: item.id.clone(),
+            title: item.title.clone(),
+            snippet,
+            tokens: cost,
+        });
+    }
+
+    let mut heap = BinaryHeap::new();
+    for (idx, item) in candidates.iter().enumerate() {
+        if taken.contains(&item.id) {
+            continue;
+        }
+        let gain = marginal_gain(item, query, &query_terms, &covered, &selected_sketches);
+        let snippet = snippet_for(&item.body, query);
+        let cost = estimate_tokens(&format!("{} {}", item.title, snippet)).max(1);
+        heap.push(LazyItem {
+            density: gain / cost as f64,
+            gain,
+            idx,
+            stamp: 0,
+        });
+    }
+
+    let mut stamp = 1usize;
+    while let Some(top) = heap.pop() {
+        if taken.contains(&candidates[top.idx].id) {
+            continue;
+        }
+        if top.stamp != stamp {
+            let item = &candidates[top.idx];
+            let gain = marginal_gain(item, query, &query_terms, &covered, &selected_sketches);
+            let snippet = snippet_for(&item.body, query);
+            let cost = estimate_tokens(&format!("{} {}", item.title, snippet)).max(1);
+            heap.push(LazyItem {
+                density: gain / cost as f64,
+                gain,
+                idx: top.idx,
+                stamp,
+            });
+            continue;
+        }
+        let item = &candidates[top.idx];
+        let snippet = snippet_for(&item.body, query);
+        let cost = estimate_tokens(&format!("{} {}", item.title, snippet));
+        if used + cost > budget && !selected.is_empty() {
+            stamp += 1;
+            continue;
+        }
+        used += cost;
+        cover_terms(&item.title, &item.body, &query_terms, &mut covered);
+        selected_sketches.push(binary_quantize(&format!("{} {}", item.title, item.body)));
+        taken.insert(item.id.clone());
+        selected.push(PackedFact {
+            id: item.id.clone(),
+            title: item.title.clone(),
+            snippet,
+            tokens: cost,
+        });
+        stamp += 1;
+        if used >= budget {
+            break;
+        }
+    }
+
+    PackResult {
+        query: query.to_string(),
+        budget_tokens: budget,
+        used_tokens: used,
+        facts: selected,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct LazyItem {
+    density: f64,
+    gain: f64,
+    idx: usize,
+    stamp: usize,
+}
+
+impl Eq for LazyItem {}
+
+impl PartialOrd for LazyItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for LazyItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.density
+            .partial_cmp(&other.density)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| other.idx.cmp(&self.idx))
+    }
+}
+
+fn cover_terms(
+    title: &str,
+    body: &str,
+    query_terms: &HashSet<String>,
+    covered: &mut HashSet<String>,
+) {
+    let text = format!("{title} {body}");
+    for token in crate::engine::vector::tokenize(&text) {
+        if query_terms.contains(&token) {
+            covered.insert(token);
+        }
+    }
+}
+
+fn marginal_gain(
+    item: &PackCandidate,
+    query: &str,
+    query_terms: &HashSet<String>,
+    covered: &HashSet<String>,
+    selected_sketches: &[[u8; crate::engine::vector::VECTOR_BYTES]],
+) -> f64 {
+    let text = format!("{} {}", item.title, item.body);
+    let mut new_terms = 0usize;
+    for token in crate::engine::vector::tokenize(&text) {
+        if query_terms.contains(&token) && !covered.contains(&token) {
+            new_terms += 1;
+        }
+    }
+    let sketch = binary_quantize(&text);
+    let redundancy = selected_sketches
+        .iter()
+        .map(|prev| similarity(prev, &sketch))
+        .fold(0.0, f64::max);
+    let coverage = if query_terms.is_empty() {
+        item.relevance
+    } else {
+        new_terms as f64 / query_terms.len() as f64
+    };
+    let query_hit = if crate::engine::vector::shares_token(query, &text) {
+        0.25
+    } else {
+        0.0
+    };
+    (coverage + item.utility() + query_hit + item.relevance * 0.1) * (1.0 - 0.7 * redundancy)
 }
 
 /// Submodular MMR selection under a token budget.
@@ -180,5 +376,34 @@ mod tests {
             &[("01TEST".into(), "Note".into(), "compact".into(), 1.0)],
         );
         assert!(compact_budget_fits_cell(&packed));
+    }
+
+    #[test]
+    fn budgeted_pack_keeps_hard_rules_and_respects_budget() {
+        let candidates = vec![
+            PackCandidate {
+                id: "hard".into(),
+                title: "No spend".into(),
+                body: "never spend money".into(),
+                relevance: 0.1,
+                importance: 10.0,
+                age_days: 1.0,
+                usage: 1,
+                hard: true,
+            },
+            PackCandidate {
+                id: "soft".into(),
+                title: "Tip".into(),
+                body: "vault memory tip about orchard".into(),
+                relevance: 1.0,
+                importance: 1.0,
+                age_days: 1.0,
+                usage: 1,
+                hard: false,
+            },
+        ];
+        let packed = pack_budgeted("vault", 8, &candidates);
+        assert!(packed.facts.iter().any(|fact| fact.id == "hard"));
+        assert!(packed.used_tokens >= packed.facts.iter().map(|f| f.tokens).sum::<usize>() - 1);
     }
 }

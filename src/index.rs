@@ -102,6 +102,20 @@ pub struct SearchHit {
     pub valid_to: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct OutboxEvent {
+    pub event_id: String,
+    pub ts: String,
+    pub op: String,
+    pub id: String,
+    pub namespace: String,
+    pub client_id: String,
+    pub trust_level: String,
+    pub content_hash: String,
+    pub rule_ids: Vec<String>,
+    pub txid: String,
+}
+
 pub struct Index {
     path: PathBuf,
     conn: Connection,
@@ -220,6 +234,33 @@ impl Index {
                 namespace TEXT PRIMARY KEY,
                 payload TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS rules_snapshots (
+                version TEXT PRIMARY KEY,
+                namespace TEXT NOT NULL,
+                stamp INTEGER NOT NULL,
+                payload TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS rules_snapshots_ns
+                ON rules_snapshots(namespace, stamp);
+            CREATE TABLE IF NOT EXISTS audit_outbox (
+                event_id TEXT PRIMARY KEY,
+                ts TEXT NOT NULL,
+                op TEXT NOT NULL,
+                id TEXT NOT NULL,
+                namespace TEXT NOT NULL,
+                client_id TEXT NOT NULL,
+                trust_level TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                rule_ids TEXT NOT NULL,
+                txid TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS split_tx_notes (
+                txid TEXT NOT NULL,
+                id TEXT NOT NULL,
+                hash TEXT NOT NULL,
+                path TEXT NOT NULL,
+                PRIMARY KEY (txid, id)
+            );
             "#,
         )?;
         self.migrate_note_columns()?;
@@ -228,6 +269,17 @@ impl Index {
             [],
         )?;
         self.migrate_write_label_namespace()?;
+        let mut stmt = self.conn.prepare("PRAGMA table_info(audit_outbox)")?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if !cols.iter().any(|col| col == "txid") {
+            self.conn.execute(
+                "ALTER TABLE audit_outbox ADD COLUMN txid TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -285,7 +337,7 @@ impl Index {
             "DELETE FROM notes; DELETE FROM notes_fts; DELETE FROM links;
              DELETE FROM vectors; DELETE FROM accesses; DELETE FROM derived;
              DELETE FROM beliefs; DELETE FROM write_labels;
-             DELETE FROM anomaly_baselines;",
+             DELETE FROM anomaly_baselines; DELETE FROM rules_snapshots;",
         )?;
         Ok(())
     }
@@ -725,6 +777,206 @@ impl Index {
             out.insert(ns, payload);
         }
         Ok(out)
+    }
+
+    pub fn with_immediate<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match f(self) {
+            Ok(value) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(value)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn snapshot_exists(&self, version: &str) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM rules_snapshots WHERE version=?1",
+                params![version],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn load_snapshot(&self, version: &str) -> Result<Option<crate::digest::VersionSnapshot>> {
+        let payload: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload FROM rules_snapshots WHERE version=?1",
+                params![version],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match payload {
+            Some(raw) => Ok(serde_json::from_str(&raw).ok()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn store_snapshot(
+        &self,
+        version: &str,
+        snapshot: &crate::digest::VersionSnapshot,
+    ) -> Result<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| {
+            if self.snapshot_exists(version)? {
+                return Ok(());
+            }
+            let stamp: i64 = self.conn.query_row(
+                "SELECT COALESCE(MAX(stamp), 0) + 1 FROM rules_snapshots WHERE namespace=?1",
+                params![snapshot.namespace],
+                |row| row.get(0),
+            )?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO rules_snapshots (version, namespace, stamp, payload) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    version,
+                    snapshot.namespace,
+                    stamp,
+                    serde_json::to_string(snapshot)?
+                ],
+            )?;
+            let keep = crate::digest::SNAPSHOT_KEEP_PER_NAMESPACE as i64;
+            self.conn.execute(
+                "DELETE FROM rules_snapshots WHERE namespace=?1 AND stamp <= (
+                    SELECT COALESCE(MAX(stamp), 0) - ?2 FROM rules_snapshots WHERE namespace=?1
+                )",
+                params![snapshot.namespace, keep],
+            )?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn enqueue_outbox(&self, event: &OutboxEvent) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO audit_outbox
+             (event_id, ts, op, id, namespace, client_id, trust_level, content_hash, rule_ids, txid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                event.event_id,
+                event.ts,
+                event.op,
+                event.id,
+                event.namespace,
+                event.client_id,
+                event.trust_level,
+                event.content_hash,
+                serde_json::to_string(&event.rule_ids)?,
+                event.txid
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_outbox(&self) -> Result<Vec<OutboxEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT event_id, ts, op, id, namespace, client_id, trust_level, content_hash, rule_ids, txid
+             FROM audit_outbox ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let rule_ids: String = row.get(8)?;
+            Ok(OutboxEvent {
+                event_id: row.get(0)?,
+                ts: row.get(1)?,
+                op: row.get(2)?,
+                id: row.get(3)?,
+                namespace: row.get(4)?,
+                client_id: row.get(5)?,
+                trust_level: row.get(6)?,
+                content_hash: row.get(7)?,
+                rule_ids: serde_json::from_str(&rule_ids).unwrap_or_default(),
+                txid: row.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn record_split_tx(&self, txid: &str, id: &str, hash: &str, path: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO split_tx_notes (txid, id, hash, path) VALUES (?1, ?2, ?3, ?4)",
+            params![txid, id, hash, path],
+        )?;
+        Ok(())
+    }
+
+    pub fn split_tx_note(&self, txid: &str, id: &str) -> Result<Option<(String, String)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT hash, path FROM split_tx_notes WHERE txid=?1 AND id=?2",
+                params![txid, id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn clear_split_tx(&self, txid: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM split_tx_notes WHERE txid=?1", params![txid])?;
+        Ok(())
+    }
+
+    pub fn delete_outbox(&self, event_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM audit_outbox WHERE event_id=?1",
+            params![event_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn snapshot_count(&self, namespace: &str) -> Result<u64> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM rules_snapshots WHERE namespace=?1",
+            params![namespace],
+            |row| row.get(0),
+        )?;
+        Ok(count as u64)
+    }
+
+    pub fn access_count(&self, id: &str) -> Result<u64> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM accesses WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        Ok(count as u64)
+    }
+
+    pub fn has_active_successor(&self, namespace: &str, id: &str) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM notes WHERE namespace=?1 AND supersedes=?2
+                 AND COALESCE(belief_state,'ACTIVE')='ACTIVE' AND valid_to IS NULL
+                 LIMIT 1",
+                params![namespace, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
     }
 
     pub fn accesses(&self, id: &str) -> Result<Vec<f64>> {
