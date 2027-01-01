@@ -45,7 +45,7 @@ enum Command {
             conflicts_with = "token_env"
         )]
         owner: bool,
-        #[arg(long, env = "WARDMEM_STDIO_ROLE", conflicts_with = "token_env")]
+        #[arg(long, conflicts_with = "token_env")]
         stdio_role: Option<Role>,
         #[arg(
             long = "stdio-namespace",
@@ -839,9 +839,14 @@ fn stdio_principal(
     token_env: Option<&str>,
     owner: bool,
     role: Option<Role>,
-    mut namespaces: Vec<String>,
+    namespaces: Vec<String>,
 ) -> wardmem::Result<Principal> {
     if let Some(var) = token_env {
+        if std::env::var_os("WARDMEM_STDIO_ROLE").is_some() {
+            return Err(wardmem::Error::Message(
+                "--token-env conflicts with WARDMEM_STDIO_ROLE".into(),
+            ));
+        }
         let token = std::env::var(var).map_err(|_| wardmem::Error::Unauthorized)?;
         return store.authenticate(&token);
     }
@@ -850,26 +855,23 @@ fn stdio_principal(
             "--owner conflicts with non-owner --stdio-role".into(),
         ));
     }
-    let role = role.unwrap_or(if owner { Role::Owner } else { Role::Agent });
-    if namespaces.is_empty() {
-        namespaces.push("*".into());
-    }
-    role.validate_namespaces(&namespaces)?;
-    for ns in &namespaces {
-        if ns != "*" {
-            wardmem::path::validate_namespace(ns)?;
-        }
-    }
+    let role = match (owner, role) {
+        (true, _) => Role::Owner,
+        (_, Some(role)) => role,
+        (false, None) => match std::env::var("WARDMEM_STDIO_ROLE").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("agent") => Role::Agent,
+            Ok("auditor") => Role::Auditor,
+            Ok("external_agent") => Role::ExternalAgent,
+            _ => return Err(wardmem::Error::Message(
+                "WARDMEM_STDIO_ROLE accepts only agent, external_agent or auditor. Owner and Orchestrator require CLI flags (--owner, --trust-local-owner, --stdio-role owner or --stdio-role orchestrator)".into(),
+            )),
+        },
+    };
+    let principal = Principal::for_local_stdio(role, namespaces)?;
     if role == Role::Owner {
         eprintln!("WARNING: unauthenticated stdio is running with Owner privileges");
     }
-    let name = clap::ValueEnum::to_possible_value(&role).expect("all roles are CLI values");
-    Ok(Principal {
-        role,
-        client_id: format!("local-{}", name.get_name()),
-        namespaces,
-        capabilities: role.default_capabilities(),
-    })
+    Ok(principal)
 }
 
 fn read_or_generate_token(token_env: Option<&str>) -> wardmem::Result<(String, bool)> {

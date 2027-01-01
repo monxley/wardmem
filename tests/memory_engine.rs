@@ -111,7 +111,12 @@ fn equal_authority_disagreement_marks_conflict_without_overwrite() {
     second.entity = Some("widget".to_string());
     second.attribute = Some("color".to_string());
     second.authority = Some(Authority::SingleAgent);
-    let b = env.store.write(second).unwrap();
+    let b = env.store.write(second.clone()).unwrap();
+    assert_eq!(b.belief_state, "CONFLICT");
+    let retry = env.store.write(second).unwrap();
+    assert!(retry.idempotent);
+    assert_eq!(retry.id, b.id);
+    assert_eq!(env.store.indexed_notes().unwrap().len(), 2);
 
     let note_a = env.store.get(&a.id).unwrap();
     let note_b = env.store.get(&b.id).unwrap();

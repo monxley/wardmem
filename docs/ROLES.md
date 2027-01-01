@@ -2,7 +2,7 @@
 
 ## Start with Agent
 
-Cline and other MCP clients can keep their existing stdio command. Without a token or a role setting, the server grants `agent`. It can read all namespaces by default (`*`). To limit access, repeat `--stdio-namespace` or set `WARDMEM_STDIO_NAMESPACES=notes,team-a`. Command-line values take precedence over the corresponding environment variable.
+Cline and other MCP clients can keep their existing stdio command. Without a token or a role setting, the server grants `agent`. Agent can read and propose only in `default`. Auditor and Orchestrator also start in `default`. Owner defaults to `*`. To replace the namespace list, repeat `--stdio-namespace` or set `WARDMEM_STDIO_NAMESPACES=notes,team-a`. Use `--stdio-namespace "*"` for all namespaces except when running as External Agent. Command-line values take precedence over the corresponding environment variable.
 
 ```sh
 wardmem serve --vault ./vault --data-dir ./data --transport stdio
@@ -10,16 +10,17 @@ wardmem serve --vault ./vault --data-dir ./data --stdio-namespace notes --stdio-
 wardmem serve --vault ./vault --data-dir ./data --stdio-role external_agent --stdio-namespace shared
 ```
 
-Use `--stdio-role` or `WARDMEM_STDIO_ROLE` with any role below. Unknown names fail at startup. For a trusted local administrator, choose one of these equivalent commands.
+The stdio role guards against prompt injection through MCP tools. It provides no OS-level isolation from a local process with direct filesystem access to the vault or data directory.
+
+Use `--stdio-role` with any role below. Without a CLI role or Owner flag, `WARDMEM_STDIO_ROLE` accepts only `agent`, `external_agent` or `auditor`. Owner and Orchestrator require CLI flags. Unknown names fail at startup. For a trusted local administrator, choose one of these equivalent commands.
 
 ```sh
 wardmem serve --vault ./vault --data-dir ./data --owner
 wardmem serve --vault ./vault --data-dir ./data --trust-local-owner
 wardmem serve --vault ./vault --data-dir ./data --stdio-role owner
-WARDMEM_STDIO_ROLE=owner wardmem serve --vault ./vault --data-dir ./data
 ```
 
-Unauthenticated Owner sessions print a `WARNING:` to stderr. Stdout carries only JSON-RPC. Keep the environment setting local to the intended process. Combining `--owner` with a different role fails. With `--token-env`, remove all stdio role and namespace options and their environment variables. The token determines access.
+Unauthenticated Owner sessions print a `WARNING:` to stderr. Stdout carries only JSON-RPC. Combining `--owner` with a different role fails. With `--token-env`, remove all stdio role and namespace options and their environment variables. The token determines access.
 
 ## Default permissions
 
@@ -38,7 +39,7 @@ Namespace restrictions and token capabilities still apply. Global Owner privileg
 
 An ordinary Agent proposal has trust `agent_draft` and waits for review. Untrusted origins, injection indicators or anomalies can send it to quarantine. Existing write guards can reject unsafe input. An Owner or Orchestrator can review the returned ID and call `memory_promote` with a reason and a target of `agent_draft` or `verified`.
 
-External agents need at least one named namespace. The server rejects `*` even alongside named namespaces. Every accepted external proposal has trust `quarantined` and state `QUARANTINED`. The default limit is 30 writes per client per minute. Configure `external_agent_rate_limit_per_minute` in `wardmem.json`. A stricter general write limit still applies.
+External agents need at least one named namespace. The server rejects `*` even alongside named namespaces. Every accepted external proposal has trust `quarantined` and state `QUARANTINED`. Per client per minute, the defaults are 30 writes and 60 reads shared across `memory_search`, `changes_since` and `memory_history`. In `wardmem.json`, setting `external_agent_rate_limit_per_minute = 0` disables the external write limit and `external_agent_read_rate_limit_per_minute = 0` disables the read limit. A stricter general write limit still applies.
 
 ## Issue and rotate tokens
 

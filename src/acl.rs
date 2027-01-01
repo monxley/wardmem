@@ -112,12 +112,30 @@ pub struct Principal {
 
 impl Principal {
     pub fn local_owner() -> Self {
-        Self {
-            role: Role::Owner,
-            client_id: "local-owner".to_string(),
-            namespaces: vec!["*".to_string()],
-            capabilities: Role::Owner.default_capabilities(),
+        Self::for_local_stdio(Role::Owner, vec![]).expect("valid local owner defaults")
+    }
+
+    pub fn local_agent() -> Self {
+        Self::for_local_stdio(Role::Agent, vec![]).expect("valid local agent defaults")
+    }
+
+    pub fn for_local_stdio(role: Role, mut namespaces: Vec<String>) -> Result<Self> {
+        role.validate_namespaces(&namespaces)?;
+        if namespaces.is_empty() {
+            namespaces.push(if role == Role::Owner { "*" } else { "default" }.into());
         }
+        for ns in &namespaces {
+            if ns != "*" {
+                crate::path::validate_namespace(ns)?;
+            }
+        }
+        let name = clap::ValueEnum::to_possible_value(&role).expect("all roles are CLI values");
+        Ok(Self {
+            role,
+            client_id: format!("local-{}", name.get_name()),
+            namespaces,
+            capabilities: role.default_capabilities(),
+        })
     }
 
     pub fn has(&self, capability: Capability) -> bool {

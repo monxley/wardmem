@@ -1,6 +1,6 @@
 # AMCP/1 — Anonymous Unlinkable MCP
 
-AMCP/1 lets Grok Bot, Codex, Claude, and other MCP clients keep talking ordinary local `stdio` MCP to `wardmem bridge`. Every network hop uses a fixed-size, timing-quantized, unlinkable protocol. Spend calls carry no `Authorization` header, cookie, OAuth token, `Mcp-Session-Id`, or client static key.
+AMCP/1 lets Grok Bot, Codex, and other MCP clients keep talking ordinary local `stdio` MCP to `wardmem bridge`. Every network hop uses a fixed-size, timing-quantized, unlinkable protocol. Spend calls carry no `Authorization` header, cookie, OAuth token, `Mcp-Session-Id`, or client static key.
 
 v0.1 local MCP (`wardmem serve --transport stdio|http`) stays backward-compatible.
 

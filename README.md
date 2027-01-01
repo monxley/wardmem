@@ -59,7 +59,7 @@ From git (Rust 1.89+): `cargo install --git https://github.com/monxley/wardmem -
 
 ## Connect your MCP client
 
-Without a token, stdio starts as **Agent**. Cline can read all namespaces by default or just those configured with `--stdio-namespace` or `WARDMEM_STDIO_NAMESPACES`. Use `memory_propose` for writes. Notes await review (`PROPOSED`) or enter quarantine (`QUARANTINED`).
+Without a token, stdio starts as **Agent**. Cline can read and propose only in `default`. Set the namespace list with repeated `--stdio-namespace` or `WARDMEM_STDIO_NAMESPACES`. Use `memory_propose` for writes. Notes await review (`PROPOSED`) or enter quarantine (`QUARANTINED`).
 
 ```json
 {
@@ -187,7 +187,7 @@ wardmem verify --vault ./vault --data-dir ./data --json
 
 `token add` reads a token from `--token-env`, stdin, or generates one and prints it once. Plaintext tokens are never stored.
 
-For a trusted Owner session, append `--owner` to `args` or set `WARDMEM_STDIO_ROLE=owner`. The server warns on stderr. See [roles and migration](docs/ROLES.md). Loopback HTTP requires a Bearer token and rejects non-loopback binds. Public Host/Origin values are accepted only when listed with `--allowed-host` / `--allowed-origin`.
+For a trusted Owner session, append `--owner` to `args`. The server warns on stderr. See [roles and migration](docs/ROLES.md). Loopback HTTP requires a Bearer token and rejects non-loopback binds. Public Host/Origin values are accepted only when listed with `--allowed-host` / `--allowed-origin`.
 
 `import-obsidian` walks the source vault with `follow_links(false)`, skips hidden directories, rejects escaping symlinks, runs the write guard, and leaves source files unchanged. Default trust is `agent_draft`. `--trust verified` is owner-only. `--dry-run` reports counts and skipped rule IDs without writing.
 
@@ -273,7 +273,7 @@ All values below are synthetic placeholders (`127.0.0.1`, `example.com`, `<YOUR_
 
 ### Write, search `as_of`, pack, retract
 
-Start the local MCP server with `--stdio-role orchestrator`, then send JSON-RPC on `stdio` (or Streamable HTTP `/mcp` with `Authorization: Bearer <YOUR_TOKEN>`):
+Start the local MCP server with `--stdio-role orchestrator --stdio-namespace notes`, then send JSON-RPC on `stdio` (or Streamable HTTP `/mcp` with `Authorization: Bearer <YOUR_TOKEN>`):
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_write","arguments":{"namespace":"notes","title":"Standup 2026-03-01","body":"Ship the notes index and keep Markdown as source of truth.","origin_kind":"owner"}}}

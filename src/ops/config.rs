@@ -27,6 +27,8 @@ pub struct PolicyConfig {
     pub rate_limit_per_minute: u32,
     #[serde(default = "default_external_agent_rate")]
     pub external_agent_rate_limit_per_minute: u32,
+    #[serde(default = "default_external_agent_read_rate")]
+    pub external_agent_read_rate_limit_per_minute: u32,
     #[serde(default = "default_payload")]
     pub max_payload_bytes: usize,
     #[serde(default = "default_breaker")]
@@ -44,6 +46,9 @@ fn default_leakage() -> f64 {
 }
 fn default_external_agent_rate() -> u32 {
     30
+}
+fn default_external_agent_read_rate() -> u32 {
+    60
 }
 fn default_rate() -> u32 {
     120
@@ -66,6 +71,7 @@ impl Default for PolicyConfig {
             metrics_token_hash: None,
             rate_limit_per_minute: default_rate(),
             external_agent_rate_limit_per_minute: default_external_agent_rate(),
+            external_agent_read_rate_limit_per_minute: default_external_agent_read_rate(),
             max_payload_bytes: default_payload(),
             circuit_breaker_threshold: default_breaker(),
         }

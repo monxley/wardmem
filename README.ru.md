@@ -59,7 +59,7 @@ if ($actual -ne $expected) { throw "SHA256 mismatch for $asset" }
 
 ## Подключение MCP-клиента
 
-Без токена stdio запускается с ролью **Agent**. Cline может читать все пространства имён по умолчанию или только заданные через `--stdio-namespace` либо `WARDMEM_STDIO_NAMESPACES`. Для записи используйте `memory_propose`. Заметка ждёт проверки (`PROPOSED`) или попадает в карантин (`QUARANTINED`).
+Без токена stdio запускается с ролью **Agent**. По умолчанию Cline может читать и предлагать записи только в пространстве имён `default`. Задайте список пространств через повторяемый параметр `--stdio-namespace` либо `WARDMEM_STDIO_NAMESPACES`. Для записи используйте `memory_propose`. Заметка ждёт проверки (`PROPOSED`) или попадает в карантин (`QUARANTINED`).
 
 ```json
 {
@@ -187,7 +187,7 @@ wardmem verify --vault ./vault --data-dir ./data --json
 
 `token add` читает токен из `--token-env`, stdin либо генерирует его и печатает один раз. Токены в открытом виде никогда не хранятся.
 
-Для доверенной сессии Owner добавьте `--owner` в массив `args` или задайте `WARDMEM_STDIO_ROLE=owner`. Сервер выдаст предупреждение в stderr. [Роли и переход с 0.6.x](docs/ROLES.md). Loopback HTTP требует Bearer-токен и отклоняет bind не на loopback. Публичные значения Host/Origin принимаются только если они указаны через `--allowed-host` / `--allowed-origin`.
+Для доверенной сессии Owner добавьте `--owner` в массив `args`. Сервер выдаст предупреждение в stderr. [Роли и переход с 0.6.x](docs/ROLES.md). Loopback HTTP требует Bearer-токен и отклоняет bind не на loopback. Публичные значения Host/Origin принимаются только если они указаны через `--allowed-host` / `--allowed-origin`.
 
 `import-obsidian` обходит исходное хранилище с `follow_links(false)`, пропускает скрытые каталоги, отклоняет symlink, выходящие за пределы, запускает проверку записи и не изменяет исходные файлы. Уровень доверия по умолчанию — `agent_draft`. `--trust verified` доступен только владельцу. `--dry-run` сообщает количества и ID пропущенных правил без записи.
 
@@ -269,7 +269,7 @@ GIF в шапке — демо v0.6.1. Старые транскрипты од�
 
 ### Запись, поиск `as_of`, pack, retract
 
-Запустите локальный MCP-сервер с `--stdio-role orchestrator` и отправьте JSON-RPC по `stdio` (или Streamable HTTP `/mcp` с `Authorization: Bearer <YOUR_TOKEN>`):
+Запустите локальный MCP-сервер с `--stdio-role orchestrator --stdio-namespace notes` и отправьте JSON-RPC по `stdio` (или Streamable HTTP `/mcp` с `Authorization: Bearer <YOUR_TOKEN>`):
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_write","arguments":{"namespace":"notes","title":"Standup 2026-03-01","body":"Ship the notes index and keep Markdown as source of truth.","origin_kind":"owner"}}}

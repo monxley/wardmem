@@ -161,6 +161,7 @@ pub struct MemoryStore {
     guard_mode: GuardMode,
     policy: PolicyConfig,
     limiter: RateLimiter,
+    read_limiter: std::sync::Mutex<RateLimiter>,
     breaker: CircuitBreaker,
     baselines: HashMap<String, NamespaceBaseline>,
     sync_trust: HashMap<String, TrustLevel>,
@@ -195,6 +196,7 @@ impl MemoryStore {
             guard_mode: GuardMode::Reject,
             policy,
             limiter: RateLimiter::default(),
+            read_limiter: Default::default(),
             breaker: CircuitBreaker::default(),
             baselines,
             sync_trust,
@@ -859,6 +861,20 @@ impl MemoryStore {
         }))
     }
 
+    fn check_read_limit(&self, principal: &Principal) -> Result<()> {
+        require(principal, Capability::Read)?;
+        if principal.role == Role::ExternalAgent {
+            self.read_limiter
+                .lock()
+                .map_err(|_| Error::Message("read limiter unavailable".into()))?
+                .check(
+                    &principal.client_id,
+                    self.policy.external_agent_read_rate_limit_per_minute,
+                )?;
+        }
+        Ok(())
+    }
+
     pub fn changes_since(
         &self,
         principal: &Principal,
@@ -867,7 +883,7 @@ impl MemoryStore {
         limit: Option<usize>,
     ) -> Result<serde_json::Value> {
         use serde_json::json;
-        require(principal, Capability::Read)?;
+        self.check_read_limit(principal)?;
         self.check_policy(principal, namespace, None)?;
         let limit = limit.unwrap_or(50).clamp(1, 200);
         let cursor = cursor.unwrap_or_default();
@@ -915,7 +931,7 @@ impl MemoryStore {
         query: SearchQuery,
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<SearchHit>> {
-        require(principal, Capability::Read)?;
+        self.check_read_limit(principal)?;
         self.check_policy(principal, query.namespace.as_deref(), None)?;
         if query.include_quarantined && !principal.has(Capability::Promote) {
             return Err(Error::Unauthorized);
@@ -950,8 +966,19 @@ impl MemoryStore {
         since_seq: Option<u64>,
         limit: usize,
     ) -> Result<Vec<AuditEntry>> {
-        require(principal, Capability::Read)?;
+        self.check_read_limit(principal)?;
         authorize_namespace(principal, namespace)?;
+        self.read_history_entries(principal, id, namespace, since_seq, limit)
+    }
+
+    fn read_history_entries(
+        &self,
+        principal: &Principal,
+        id: Option<&str>,
+        namespace: Option<&str>,
+        since_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>> {
         let mut entries = self.audit.read_all()?;
         entries.retain(|entry| {
             principal.allows_namespace(&entry.namespace)
@@ -1619,12 +1646,12 @@ impl MemoryStore {
         limit: usize,
         as_of: Option<&str>,
     ) -> Result<Vec<AuditEntry>> {
+        self.check_read_limit(principal)?;
+        authorize_namespace(principal, namespace)?;
         if let Some(id) = id {
-            require(principal, Capability::Read)?;
-            authorize_namespace(principal, namespace)?;
             self.indexed_as(principal, id)?;
         }
-        let mut entries = self.history_as_filtered(principal, id, namespace, since_seq, limit)?;
+        let mut entries = self.read_history_entries(principal, id, namespace, since_seq, limit)?;
         if let Some(as_of) = as_of {
             let as_of = crate::clock::normalize_timestamp(as_of);
             entries.retain(|entry| crate::clock::normalize_timestamp(&entry.ts) <= as_of);
@@ -2183,7 +2210,9 @@ impl MemoryStore {
             ..Default::default()
         })? {
             if note.trust_level != trust
-                || note.belief_state != state.as_str()
+                || (note.belief_state != state.as_str()
+                    && !(state == BeliefState::Active
+                        && note.belief_state == BeliefState::Conflict.as_str()))
                 || note.origin_kind != req.origin_kind.as_str()
                 || note.author != req.author
                 || note.purpose != req.purpose

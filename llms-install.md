@@ -116,7 +116,9 @@ Merge the `wardmem` entry into the existing `mcpServers` object in `cline_mcp_se
 
 On macOS use `/Users/you` as the home directory. On Windows use `C:/Users/you/.local/bin/wardmem.exe` and `C:/Users/you/.wardmem/` for the vault and data parent. For Cargo installs, the executable is normally in `.cargo/bin` under your home directory.
 
-Save and reconnect in Cline. Without a token, stdio starts as **Agent**. Cline can read all namespaces by default or those selected with `--stdio-namespace` or `WARDMEM_STDIO_NAMESPACES`. Use `memory_propose` for writes. Notes await review or enter quarantine. For trusted administration only, append `--owner` to `args` or set `WARDMEM_STDIO_ROLE=owner` for this server. See [roles](docs/ROLES.md).
+Save and reconnect in Cline. Without a token, stdio starts as **Agent**. Its initial scope is the `default` namespace. Use `memory_propose` for writes. Notes await review or enter quarantine. For trusted administration only, append `--owner` to `args` for this server. See [roles](docs/ROLES.md).
+
+For access to both `default` and `work`, append `"--stdio-namespace", "default", "--stdio-namespace", "work"` to Cline’s `args`.
 
 The server creates missing directories automatically. No environment variables, token, or profile are required.
 

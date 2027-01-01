@@ -279,35 +279,68 @@ fn note() -> Value {
 
 #[test]
 fn stdio_agent_default_and_other_non_admins() {
-    for (args, vars, role) in [
-        (vec![], vec![], Role::Agent),
-        (vec!["--stdio-role", "auditor"], vec![], Role::Auditor),
+    for (args, vars, role, ns) in [
+        (vec![], vec![], Role::Agent, "default"),
+        (
+            vec!["--stdio-role", "auditor"],
+            vec![],
+            Role::Auditor,
+            "default",
+        ),
+        (
+            vec![],
+            vec![("WARDMEM_STDIO_ROLE", "auditor")],
+            Role::Auditor,
+            "default",
+        ),
         (
             vec!["--stdio-role", "orchestrator"],
             vec![],
             Role::Orchestrator,
+            "default",
         ),
         (
             vec!["--stdio-role", "external_agent"],
-            vec![("WARDMEM_STDIO_NAMESPACES", "notes,other")],
+            vec![("WARDMEM_STDIO_NAMESPACES", "notes,work")],
             Role::ExternalAgent,
+            "work",
         ),
-        (vec!["--stdio-namespace", "notes"], vec![], Role::Agent),
+        (
+            vec!["--stdio-namespace", "work"],
+            vec![],
+            Role::Agent,
+            "work",
+        ),
+        (
+            vec![],
+            vec![("WARDMEM_STDIO_NAMESPACES", "work")],
+            Role::Agent,
+            "work",
+        ),
+        (
+            vec!["--stdio-namespace", "notes", "--stdio-namespace", "work"],
+            vec![],
+            Role::Agent,
+            "work",
+        ),
+        (vec!["--stdio-namespace", "*"], vec![], Role::Agent, "work"),
     ] {
+        let scoped_note = |namespace: &str| {
+            let mut value = note();
+            value["namespace"] = json!(namespace);
+            value
+        };
         let tmp = tempdir().unwrap();
         let root = tmp.path();
         let mut c = StdioClient::spawn(&root.join("vault"), &root.join("data"), root, &args, &vars);
         assert!(c.request("tools/list", json!({}))["result"]["tools"].is_array());
-        assert!(c.call(
-            "memory_search",
-            json!({"query":"weekly","namespace":"notes"})
-        )["hits"]
-            .is_array());
-        if !vars.is_empty() || args.contains(&"--stdio-namespace") {
-            denied(c.call(
-                "memory_search",
-                json!({"query":"weekly","namespace":"private"}),
-            ));
+        assert!(
+            c.call("memory_search", json!({"query":"weekly","namespace":ns}))["hits"].is_array()
+        );
+        if !args.contains(&"*") {
+            let other = if ns == "default" { "work" } else { "default" };
+            denied(c.call("memory_propose", scoped_note(other)));
+            denied(c.call("memory_search", json!({"query":"weekly","namespace":other})));
         }
         let verify = c.call("memory_verify", json!({}));
         if role == Role::ExternalAgent {
@@ -315,7 +348,7 @@ fn stdio_agent_default_and_other_non_admins() {
         } else {
             assert_eq!(verify["ok"], true);
         }
-        let proposal = c.call("memory_propose", note());
+        let proposal = c.call("memory_propose", scoped_note(ns));
         match role {
             Role::Auditor => denied(proposal),
             Role::ExternalAgent => assert_eq!(proposal["belief_state"], "QUARANTINED"),
@@ -323,9 +356,12 @@ fn stdio_agent_default_and_other_non_admins() {
             _ => assert_eq!(proposal["belief_state"], "PROPOSED", "{proposal}"),
         }
         if role == Role::Orchestrator {
-            assert_eq!(c.call("memory_write", note())["trust_level"], "verified");
+            assert_eq!(
+                c.call("memory_write", scoped_note(ns))["trust_level"],
+                "verified"
+            );
         } else {
-            denied(c.call("memory_write", note()));
+            denied(c.call("memory_write", scoped_note(ns)));
             denied(c.call(
                 "memory_promote",
                 json!({"id":"missing","to":"verified","reason":"test"}),
@@ -333,7 +369,7 @@ fn stdio_agent_default_and_other_non_admins() {
         }
         denied(c.call(
             "memory_export_md",
-            json!({"namespace":"notes","out_dir":"export"}),
+            json!({"namespace":ns,"out_dir":"export"}),
         ));
         denied(c.call("memory_reindex", json!({})));
         assert!(!c.stderr().contains("WARNING:"));
@@ -346,7 +382,6 @@ fn explicit_owner_warns_on_stderr_only() {
         (vec!["--owner"], vec![]),
         (vec!["--trust-local-owner"], vec![]),
         (vec!["--stdio-role", "owner"], vec![]),
-        (vec![], vec![("WARDMEM_STDIO_ROLE", "owner")]),
     ] {
         let tmp = tempdir().unwrap();
         let root = tmp.path();
@@ -405,5 +440,106 @@ fn invalid_stdio_configuration_fails_closed() {
             .unwrap();
         assert!(!out.status.success(), "{args:?}");
         assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn invalid_environment_role_fails_closed() {
+    let dir = tempdir().unwrap();
+    for (role, args, expected) in [
+        ("owner", vec![], "--stdio-role owner"),
+        ("orchestrator", vec![], "--stdio-role orchestrator"),
+        ("unknown", vec![], "accepts only"),
+        ("auditor", vec!["--token-env", "FOO"], "--token-env"),
+    ] {
+        let out = Command::new(BIN)
+            .env("WARDMEM_STDIO_ROLE", role)
+            .env_remove("WARDMEM_STDIO_NAMESPACES")
+            .args(["serve", "--vault", "vault", "--data-dir", "data"])
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("WARDMEM_STDIO_ROLE") && err.contains(expected),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn external_reads_share_a_per_client_budget() {
+    let mut env = TestEnv::new();
+    let store = &mut env.store;
+    assert_eq!(
+        serde_json::from_str::<PolicyConfig>("{}")
+            .unwrap()
+            .external_agent_read_rate_limit_per_minute,
+        60
+    );
+    store
+        .set_policy(PolicyConfig {
+            external_agent_read_rate_limit_per_minute: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    let mut p = principal(Role::ExternalAgent);
+    store.search_as(&p, Default::default()).unwrap();
+    for err in [
+        store.search_as(&p, Default::default()).unwrap_err(),
+        store.changes_since(&p, None, None, None).unwrap_err(),
+        store
+            .history_as_filtered(&p, None, None, None, 10)
+            .unwrap_err(),
+        store
+            .history_as_of(&p, None, None, None, 10, None)
+            .unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("rate limit"), "{err}");
+    }
+    p.client_id.push_str("-other");
+    store.history_as_of(&p, None, None, None, 10, None).unwrap();
+    store
+        .set_policy(PolicyConfig {
+            external_agent_read_rate_limit_per_minute: 0,
+            ..Default::default()
+        })
+        .unwrap();
+    store.changes_since(&p, None, None, None).unwrap();
+}
+
+#[test]
+fn external_stdio_tools_share_read_limit() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let data = root.join("data");
+    PolicyConfig {
+        external_agent_read_rate_limit_per_minute: 1,
+        ..Default::default()
+    }
+    .save(&data)
+    .unwrap();
+    let mut c = StdioClient::spawn(
+        &root.join("vault"),
+        &data,
+        root,
+        &["--stdio-namespace", "work"],
+        &[("WARDMEM_STDIO_ROLE", "external_agent")],
+    );
+    let query = json!({"namespace":"work","query":"weekly"});
+    assert!(c.call("memory_search", query.clone())["hits"].is_array());
+    for (tool, args) in [
+        ("memory_search", query),
+        ("changes_since", json!({"namespace":"work"})),
+        ("memory_history", json!({"namespace":"work","id":"missing"})),
+    ] {
+        let response = c.call(tool, args);
+        assert!(
+            response.to_string().contains("rate limit"),
+            "{tool}: {response}"
+        );
     }
 }
