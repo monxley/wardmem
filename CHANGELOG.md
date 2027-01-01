@@ -10,6 +10,14 @@ Correctness hotfix: large MCP tool results are dropped by some hosts, so agents 
 - A single item larger than the cap is returned with a truncated body and `oversized: true`. Fetch the full body with `memory_get` using `offset` and `length`.
 - `fields: "summary"` on `active_rules_digest`, `memory_search`, and `memory_pack` returns `id`, `title`, `tags`, `priority`, `hash`, and trust only.
 - If `limit` is omitted, the size cap still applies and remaining items are available through paging.
+- The cap counts the serialized JSON-RPC response, including the request id and protocol envelope extras. Responses that still cannot fit return a compact truncated error instead of exceeding the cap.
+- `source_ref` is limited to 512 bytes on write.
+
+### Known limitations
+
+- `memory_get` `offset`/`length` chunk the note body only. A title or tag list longer than the cap cannot be read in full through that parameter.
+- Library constructors `stdio_with_cap` and `http_with_cap` do not clamp the byte cap; `serve` rejects values outside 2,048–200,000.
+- Cursor MAC and `client_id` binding are planned for 0.7.2.
 
 ## [0.7.0] - 2027-01-02
 

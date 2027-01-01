@@ -77,6 +77,16 @@ impl StdioClient {
     pub fn request_line(&mut self, method: &str, params: Value) -> (Value, String) {
         let id = self.next_id;
         self.next_id += 1;
+        self.request_line_with_id(json!(id), method, params)
+    }
+
+    #[allow(dead_code)]
+    pub fn request_line_with_id(
+        &mut self,
+        id: Value,
+        method: &str,
+        params: Value,
+    ) -> (Value, String) {
         let msg = json!({"jsonrpc":"2.0","id": id, "method": method, "params": params});
         writeln!(self.stdin, "{msg}").unwrap();
         self.stdin.flush().unwrap();
@@ -86,7 +96,7 @@ impl StdioClient {
             assert!(!line.is_empty(), "unexpected EOF");
             let value: Value = serde_json::from_str(&line).expect("json rpc");
             assert_eq!(value["jsonrpc"], "2.0");
-            if value.get("id") == Some(&json!(id)) {
+            if value.get("id") == Some(&id) {
                 return (value, line);
             }
         }
@@ -122,8 +132,23 @@ impl StdioClient {
 
     #[allow(dead_code)]
     pub fn call_wire(&mut self, name: &str, arguments: Value) -> (String, String) {
-        let (response, line) =
-            self.request_line("tools/call", json!({"name": name, "arguments": arguments}));
+        let id = self.next_id;
+        self.next_id += 1;
+        self.call_wire_with_id(json!(id), name, arguments)
+    }
+
+    #[allow(dead_code)]
+    pub fn call_wire_with_id(
+        &mut self,
+        id: Value,
+        name: &str,
+        arguments: Value,
+    ) -> (String, String) {
+        let (response, line) = self.request_line_with_id(
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        );
         let text = response["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or("")

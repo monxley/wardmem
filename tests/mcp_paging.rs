@@ -861,3 +861,131 @@ fn default_cap_pages_a_davyd_rules_like_namespace() {
     assert!(size <= DEFAULT_CAP, "{size}");
     assert!(size > 0);
 }
+
+fn write_raw_rule(tmp: &TempDir, id: &str, title: &str, body: &str, author: &str, purpose: &str) {
+    let dir = tmp.path().join("vault").join("rules");
+    std::fs::create_dir_all(&dir).unwrap();
+    let note = format!(
+        "---\nid: {id}\nnamespace: rules\ntitle: {title}\ntrust_level: verified\nbelief_state: ACTIVE\nauthor: {author}\npurpose: {purpose}\norigin_kind: owner\n---\n{body}\n"
+    );
+    let file_stem = if id.len() > 80 {
+        format!("raw-{}", id.len())
+    } else {
+        id.to_string()
+    };
+    std::fs::write(dir.join(format!("{file_stem}.md")), note).unwrap();
+}
+
+#[test]
+fn long_purpose_and_author_are_shrunk_under_wire_cap() {
+    let tmp = TempDir::new().unwrap();
+    let mut client = spawn(&tmp, &["--mcp-max-result-bytes", "2048"], &[]);
+    write_raw_rule(
+        &tmp,
+        "meta-long",
+        "meta",
+        "body",
+        &"A".repeat(1000),
+        &"P".repeat(1800),
+    );
+    client.call("memory_reindex", json!({}));
+    let (text, line) = client.call_wire("active_rules_digest", json!({"namespace": "rules"}));
+    let size = wire_len(&line);
+    eprintln!("T7a wire bytes: {size}");
+    assert!(size <= 2048, "T7a wire {size}");
+    let page: Value = serde_json::from_str(&text).unwrap();
+    assert!(page["rules"].as_array().is_some(), "{page}");
+    assert!(!page["rules"].as_array().unwrap().is_empty(), "{page}");
+}
+
+#[test]
+fn unshrinkable_id_returns_compact_error_under_cap() {
+    let tmp = TempDir::new().unwrap();
+    let mut client = spawn(&tmp, &["--mcp-max-result-bytes", "2048"], &[]);
+    let long_id = "i".repeat(2000);
+    write_raw_rule(&tmp, &long_id, "wide", "body", "ann", "review");
+    client.call("memory_reindex", json!({}));
+    let (text, line) = client.call_wire("active_rules_digest", json!({"namespace": "rules"}));
+    let size = wire_len(&line);
+    eprintln!("T7b wire bytes: {size}");
+    assert!(size <= 2048, "T7b wire {size}");
+    assert!(!text.is_empty());
+    let page: Value = serde_json::from_str(&text).unwrap_or(json!({"raw": text}));
+    assert!(
+        page["rules"]
+            .as_array()
+            .map(|r| !r.is_empty())
+            .unwrap_or(false)
+            || page["error"].as_str() == Some("response exceeds mcp_max_result_bytes")
+            || page["truncated"] == true,
+        "{page}"
+    );
+}
+
+#[test]
+fn string_uuid_request_id_stays_under_wire_cap() {
+    let tmp = TempDir::new().unwrap();
+    let mut client = spawn(&tmp, &["--mcp-max-result-bytes", "2048"], &[]);
+    for i in 0..6 {
+        write_rule(
+            &mut client,
+            "rules",
+            &format!("uuid {i}"),
+            &"body ".repeat(40),
+            &[],
+        );
+    }
+    let uuid = "550e8400-e29b-41d4-a716-446655440000";
+    let (text, line) = client.call_wire_with_id(
+        json!(uuid),
+        "active_rules_digest",
+        json!({"namespace": "rules"}),
+    );
+    let size = wire_len(&line);
+    eprintln!("UUID request id wire bytes: {size}");
+    assert!(size <= 2048, "UUID wire {size}");
+    assert!(!text.is_empty());
+}
+
+#[test]
+fn write_rejects_source_ref_over_512_bytes() {
+    let tmp = TempDir::new().unwrap();
+    let mut client = spawn(&tmp, &[], &[]);
+    let result = client.call(
+        "memory_write",
+        json!({
+            "namespace": "rules",
+            "title": "ref",
+            "body": "body",
+            "origin_kind": "agent",
+            "source_ref": "s".repeat(513),
+        }),
+    );
+    assert!(
+        result
+            .to_string()
+            .contains("source_ref must be at most 512 bytes"),
+        "{result}"
+    );
+}
+
+#[test]
+fn property_wire_cap_holds_for_meta_fields_and_string_ids() {
+    let tmp = TempDir::new().unwrap();
+    let mut client = spawn(&tmp, &["--mcp-max-result-bytes", "2048"], &[]);
+    write_raw_rule(
+        &tmp,
+        "prop-meta",
+        "meta title",
+        &"quote\"and\u{0001}".repeat(20),
+        &"author-".repeat(20),
+        &"purpose-".repeat(30),
+    );
+    client.call("memory_reindex", json!({}));
+    let (_text, line) = client.call_wire_with_id(
+        json!("a1b2c3d4-e5f6-7890-abcd-ef1234567890"),
+        "active_rules_digest",
+        json!({"namespace": "rules"}),
+    );
+    assert!(wire_len(&line) <= 2048, "{}", wire_len(&line));
+}

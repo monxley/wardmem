@@ -41,20 +41,34 @@ pub struct PageCursor {
     pub fingerprint: Option<String>,
 }
 
+pub const MAX_REQUEST_ID_BYTES: usize = 128;
+pub const WIRE_ENVELOPE_RESERVE: usize = 256;
+
 /// UTF-8 bytes of the JSON-RPC `tools/call` response line that carries `value`.
-pub fn wire_response_bytes(value: &Value) -> usize {
+pub fn wire_response_bytes(value: &Value, request_id: &Value) -> usize {
     let text = value.to_string();
     let line = json!({
         "jsonrpc": "2.0",
-        "id": u64::MAX,
+        "id": request_id,
         "result": {
+            "resultType": "complete",
             "content": [{"type": "text", "text": text}],
             "isError": false
         }
     });
     serde_json::to_vec(&line)
-        .map(|bytes| bytes.len() + 1)
+        .map(|bytes| bytes.len() + 1 + WIRE_ENVELOPE_RESERVE)
         .unwrap_or(usize::MAX)
+}
+
+pub fn request_id_json(id: &impl Serialize) -> Value {
+    serde_json::to_value(id).unwrap_or(Value::Null)
+}
+
+pub fn request_id_too_long(id: &Value) -> bool {
+    serde_json::to_vec(id)
+        .map(|bytes| bytes.len() > MAX_REQUEST_ID_BYTES)
+        .unwrap_or(true)
 }
 
 pub fn resolve_max_result_bytes(cli: Option<usize>, policy: &PolicyConfig) -> Result<usize> {
@@ -138,6 +152,7 @@ pub struct PageSpec<'a> {
     pub tool: &'a str,
     pub version: Option<&'a str>,
     pub fingerprint: Option<&'a str>,
+    pub request_id: &'a Value,
 }
 
 pub fn page_list(envelope: Map<String, Value>, items: &[Value], spec: PageSpec<'_>) -> Value {
@@ -161,7 +176,7 @@ pub fn page_list(envelope: Map<String, Value>, items: &[Value], spec: PageSpec<'
                 spec,
                 next_offset,
             );
-            if wire_response_bytes(&page) <= spec.cap {
+            if wire_response_bytes(&page, spec.request_id) <= spec.cap {
                 lo = mid;
             } else {
                 hi = mid - 1;
@@ -186,55 +201,47 @@ pub fn page_list(envelope: Map<String, Value>, items: &[Value], spec: PageSpec<'
     let next_offset = offset + taken.len();
     let more = next_offset < items.len();
     let mut page = build_page(envelope, spec.list_key, &taken, more, spec, next_offset);
-    enforce_cap(&mut page, spec.cap);
+    enforce_cap(&mut page, spec.cap, spec.request_id);
     page
 }
 
-pub fn enforce_cap(value: &mut Value, cap: usize) {
-    if wire_response_bytes(value) <= cap {
+pub fn enforce_cap(value: &mut Value, cap: usize, request_id: &Value) {
+    if wire_response_bytes(value, request_id) <= cap {
         return;
     }
-    shrink_unprotected_strings(value, cap);
-    if wire_response_bytes(value) <= cap {
+    shrink_unprotected_strings(value, cap, request_id);
+    if wire_response_bytes(value, request_id) <= cap {
         return;
     }
-    if let Some(obj) = value.as_object_mut() {
-        for key in ["rules", "hits", "facts", "entries", "changes", "conflicts"] {
-            let len = obj
-                .get(key)
-                .and_then(Value::as_array)
-                .map(Vec::len)
-                .unwrap_or(0);
-            if len <= 1 {
-                continue;
-            }
-            let mut lo = 1usize;
-            let mut hi = len;
-            while lo < hi {
-                let mid = (lo + hi).div_ceil(2);
-                let mut probe = obj.clone();
-                if let Some(items) = probe.get_mut(key).and_then(Value::as_array_mut) {
-                    items.truncate(mid);
-                }
-                probe.insert("count".to_string(), json!(mid));
-                probe.insert("truncated".to_string(), json!(true));
-                if wire_response_bytes(&Value::Object(probe)) <= cap {
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-            if let Some(items) = obj.get_mut(key).and_then(Value::as_array_mut) {
-                items.truncate(lo);
-            }
-            obj.insert("count".to_string(), json!(lo));
-            obj.insert("truncated".to_string(), json!(true));
+    // Paginated lists are not truncated here: dropping items without
+    // rewriting next_cursor would skip rules. page_list already sized them.
+    shrink_unprotected_strings(value, cap, request_id);
+    if wire_response_bytes(value, request_id) <= cap {
+        return;
+    }
+    *value = compact_overflow(value, cap, request_id);
+}
+
+fn compact_overflow(original: &Value, cap: usize, request_id: &Value) -> Value {
+    let mut compact = json!({
+        "error": "response exceeds mcp_max_result_bytes",
+        "truncated": true,
+    });
+    if let Some(version) = original.get("rules_version").cloned() {
+        let mut probe = compact.clone();
+        probe["rules_version"] = version.clone();
+        if wire_response_bytes(&probe, request_id) <= cap {
+            compact = probe;
         }
     }
-    if wire_response_bytes(value) <= cap {
-        return;
+    if let Some(cursor) = original.get("next_cursor").cloned() {
+        let mut probe = compact.clone();
+        probe["next_cursor"] = cursor;
+        if wire_response_bytes(&probe, request_id) <= cap {
+            compact = probe;
+        }
     }
-    shrink_unprotected_strings(value, cap);
+    compact
 }
 
 pub fn chunk_body(body: &str, offset: usize, length: Option<usize>) -> (String, usize, usize) {
@@ -253,6 +260,7 @@ pub fn fit_note_payload(
     cap: usize,
     offset: usize,
     length: Option<usize>,
+    request_id: &Value,
 ) -> Value {
     let body = payload
         .get("body")
@@ -265,11 +273,11 @@ pub fn fit_note_payload(
     payload["body_total"] = json!(total);
     let complete = start == 0 && start + chunk.chars().count() >= total && length.is_none();
     let incomplete = start + chunk.chars().count() < total || !complete;
-    if incomplete || wire_response_bytes(&payload) > cap {
-        payload["truncated"] = json!(incomplete || wire_response_bytes(&payload) > cap);
-        payload["oversized"] = json!(incomplete || wire_response_bytes(&payload) > cap);
+    if incomplete || wire_response_bytes(&payload, request_id) > cap {
+        payload["truncated"] = json!(incomplete || wire_response_bytes(&payload, request_id) > cap);
+        payload["oversized"] = json!(incomplete || wire_response_bytes(&payload, request_id) > cap);
     }
-    if wire_response_bytes(&payload) <= cap {
+    if wire_response_bytes(&payload, request_id) <= cap {
         return payload;
     }
     if let Some(obj) = payload.as_object_mut() {
@@ -278,7 +286,7 @@ pub fn fit_note_payload(
     }
     payload["truncated"] = json!(true);
     payload["oversized"] = json!(true);
-    if wire_response_bytes(&payload) <= cap {
+    if wire_response_bytes(&payload, request_id) <= cap {
         return payload;
     }
     let chars: Vec<char> = chunk.chars().collect();
@@ -287,14 +295,14 @@ pub fn fit_note_payload(
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
         payload["body"] = json!(chars[..mid].iter().collect::<String>());
-        if wire_response_bytes(&payload) <= cap {
+        if wire_response_bytes(&payload, request_id) <= cap {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
     payload["body"] = json!(chars[..lo].iter().collect::<String>());
-    if wire_response_bytes(&payload) > cap {
+    if wire_response_bytes(&payload, request_id) > cap {
         if let Some(title) = payload.get("title").and_then(Value::as_str) {
             let title_chars: Vec<char> = title.chars().collect();
             let mut tlo = 0usize;
@@ -302,7 +310,7 @@ pub fn fit_note_payload(
             while tlo < thi {
                 let mid = (tlo + thi).div_ceil(2);
                 payload["title"] = json!(title_chars[..mid].iter().collect::<String>());
-                if wire_response_bytes(&payload) <= cap {
+                if wire_response_bytes(&payload, request_id) <= cap {
                     tlo = mid;
                 } else {
                     thi = mid - 1;
@@ -311,7 +319,7 @@ pub fn fit_note_payload(
             payload["title"] = json!(title_chars[..tlo].iter().collect::<String>());
         }
     }
-    enforce_cap(&mut payload, cap);
+    enforce_cap(&mut payload, cap, request_id);
     payload
 }
 
@@ -367,7 +375,7 @@ fn shrink_item_to_fit(
             spec,
             next_offset,
         );
-        if wire_response_bytes(&page) <= spec.cap {
+        if wire_response_bytes(&page, spec.request_id) <= spec.cap {
             return shrunk;
         }
     }
@@ -385,7 +393,7 @@ fn shrink_item_to_fit(
                 spec,
                 next_offset,
             );
-            if wire_response_bytes(&page) <= spec.cap {
+            if wire_response_bytes(&page, spec.request_id) <= spec.cap {
                 lo = mid;
             } else {
                 hi = mid - 1;
@@ -423,7 +431,7 @@ fn binary_shrink_field(
             spec,
             next_offset,
         );
-        if wire_response_bytes(&page) <= spec.cap {
+        if wire_response_bytes(&page, spec.request_id) <= spec.cap {
             lo = mid;
         } else {
             hi = mid - 1;
@@ -439,51 +447,96 @@ fn mark_oversized(item: &mut Value) {
     }
 }
 
-fn shrink_unprotected_strings(value: &mut Value, cap: usize) {
-    if wire_response_bytes(value) <= cap {
+fn shrink_unprotected_strings(value: &mut Value, cap: usize, request_id: &Value) {
+    if wire_response_bytes(value, request_id) <= cap {
         return;
     }
+    let paths = unprotected_string_paths(value, &mut Vec::new());
+    for path in paths {
+        if wire_response_bytes(value, request_id) <= cap {
+            return;
+        }
+        shrink_string_at(value, &path, cap, request_id);
+    }
+}
+
+fn unprotected_string_paths(value: &Value, prefix: &mut Vec<PathSeg>) -> Vec<Vec<PathSeg>> {
+    let mut out = Vec::new();
     match value {
         Value::Object(map) => {
-            let keys: Vec<String> = map.keys().cloned().collect();
-            for key in keys {
+            for (key, child) in map {
                 if PROTECTED_KEYS.contains(&key.as_str()) {
                     continue;
                 }
-                if wire_response_bytes(&Value::Object(map.clone())) <= cap {
-                    return;
-                }
-                if let Some(child) = map.get_mut(&key) {
-                    shrink_unprotected_strings(child, cap);
-                }
+                prefix.push(PathSeg::Key(key.clone()));
+                out.extend(unprotected_string_paths(child, prefix));
+                prefix.pop();
             }
         }
         Value::Array(items) => {
-            for item in items.iter_mut() {
-                shrink_unprotected_strings(item, cap);
+            for (idx, child) in items.iter().enumerate() {
+                prefix.push(PathSeg::Index(idx));
+                out.extend(unprotected_string_paths(child, prefix));
+                prefix.pop();
             }
         }
-        Value::String(text) => {
-            let chars: Vec<char> = text.chars().collect();
-            let mut lo = 0usize;
-            let mut hi = chars.len();
-            while lo < hi {
-                let mid = (lo + hi).div_ceil(2);
-                let candidate: String = chars[..mid].iter().collect();
-                if serde_json::to_string(&candidate)
-                    .map(|encoded| encoded.len())
-                    .unwrap_or(usize::MAX)
-                    <= cap
-                {
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-            *text = chars[..lo].iter().collect();
-        }
+        Value::String(_) => out.push(prefix.clone()),
         _ => {}
     }
+    out
+}
+
+#[derive(Clone)]
+enum PathSeg {
+    Key(String),
+    Index(usize),
+}
+
+fn shrink_string_at(root: &mut Value, path: &[PathSeg], cap: usize, request_id: &Value) {
+    let Some(original) = string_at(root, path).map(str::to_string) else {
+        return;
+    };
+    let chars: Vec<char> = original.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        set_string_at(root, path, chars[..mid].iter().collect());
+        if wire_response_bytes(root, request_id) <= cap {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    set_string_at(root, path, chars[..lo].iter().collect());
+}
+
+fn string_at<'a>(root: &'a Value, path: &[PathSeg]) -> Option<&'a str> {
+    let mut current = root;
+    for seg in path {
+        current = match seg {
+            PathSeg::Key(key) => current.get(key)?,
+            PathSeg::Index(idx) => current.get(*idx)?,
+        };
+    }
+    current.as_str()
+}
+
+fn set_string_at(root: &mut Value, path: &[PathSeg], value: String) {
+    let mut current = root;
+    for seg in path {
+        current = match seg {
+            PathSeg::Key(key) => match current.get_mut(key) {
+                Some(next) => next,
+                None => return,
+            },
+            PathSeg::Index(idx) => match current.get_mut(*idx) {
+                Some(next) => next,
+                None => return,
+            },
+        };
+    }
+    *current = Value::String(value);
 }
 
 fn b64url_encode(bytes: &[u8]) -> String {
@@ -576,9 +629,10 @@ mod tests {
                 tool: "active_rules_digest",
                 version: Some("v1"),
                 fingerprint: Some("fp"),
+                request_id: &json!(1),
             },
         );
-        assert!(wire_response_bytes(&page) <= 2048, "{}", page);
+        assert!(wire_response_bytes(&page, &json!(1)) <= 2048, "{}", page);
         assert_eq!(page["truncated"], true);
         assert!(page["next_cursor"].as_str().is_some());
         assert_eq!(page["rules_version"], "v1");
@@ -605,9 +659,10 @@ mod tests {
                 tool: "active_rules_digest",
                 version: Some("v1"),
                 fingerprint: Some("fp"),
+                request_id: &json!(1),
             },
         );
-        assert!(wire_response_bytes(&page) <= 2048, "{}", page);
+        assert!(wire_response_bytes(&page, &json!(1)) <= 2048, "{}", page);
         assert_eq!(page["rules"][0]["id"], "a");
         assert_eq!(page["rules_version"], "v1");
         assert_eq!(page["total_active"], 2);

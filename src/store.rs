@@ -294,6 +294,29 @@ impl MemoryStore {
             req.purpose.as_deref(),
             req.local_time.as_deref(),
         )?;
+        if req
+            .source_ref
+            .as_deref()
+            .is_some_and(|value| value.len() > 512)
+        {
+            return Err(Error::Message(
+                "source_ref must be at most 512 bytes".to_string(),
+            ));
+        }
+        if req.author.as_deref().is_some_and(|value| value.len() > 512) {
+            return Err(Error::Message(
+                "author must be at most 512 bytes".to_string(),
+            ));
+        }
+        if req
+            .purpose
+            .as_deref()
+            .is_some_and(|value| value.len() > 512)
+        {
+            return Err(Error::Message(
+                "purpose must be at most 512 bytes".to_string(),
+            ));
+        }
         if req.write_verified {
             require(principal, Capability::WriteVerified)?;
         } else if !principal.has(Capability::Propose) && !principal.has(Capability::WriteVerified) {

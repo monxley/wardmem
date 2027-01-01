@@ -28,7 +28,8 @@ use crate::error::Error;
 use crate::index::SearchQuery;
 use crate::mcp_page::{
     compact_rule, decode_cursor, enforce_cap, fingerprint, fit_note_payload, page_list,
-    resolve_max_result_bytes, stale_cursor_payload, summary_fields_requested, PageSpec,
+    request_id_json, request_id_too_long, resolve_max_result_bytes, stale_cursor_payload,
+    summary_fields_requested, PageSpec,
 };
 use crate::store::{MemoryStore, WriteRequest};
 use crate::types::{OriginKind, TrustLevel};
@@ -108,12 +109,24 @@ impl WardmemServer {
         self.max_result_bytes
     }
 
-    fn ok_capped(&self, mut value: Value) -> Result<CallToolResult, McpError> {
-        enforce_cap(&mut value, self.max_result_bytes);
+    fn ok_capped(
+        &self,
+        mut value: Value,
+        ctx: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let request_id = request_id_json(&ctx.id);
+        enforce_cap(&mut value, self.max_result_bytes, &request_id);
         ok_json(value)
     }
 
     async fn principal_for(&self, ctx: &RequestContext<RoleServer>) -> Result<Principal, McpError> {
+        let request_id = request_id_json(&ctx.id);
+        if request_id_too_long(&request_id) {
+            return Err(McpError::invalid_params(
+                "request id must be at most 128 bytes",
+                None,
+            ));
+        }
         if let Some(principal) = &self.principal {
             return Ok(principal.clone());
         }
@@ -253,6 +266,7 @@ impl WardmemServer {
     ) -> Result<CallToolResult, McpError> {
         let principal = self.principal_for(&ctx).await?;
         let cap = self.result_cap();
+        let request_id = request_id_json(&ctx.id);
         let snapshot = {
             let store = self.store.lock().await;
             store.active_rules_snapshot(&principal, &args.namespace, args.min_trust.as_deref())
@@ -271,24 +285,25 @@ impl WardmemServer {
             args.fields.as_deref().unwrap_or("full"),
             &page_limit.to_string(),
         ]);
-        let offset = match parse_page_cursor(
-            args.cursor.as_deref(),
-            "active_rules_digest",
-            Some(&rules_version),
-            Some(&fp),
-            rules.len(),
-        ) {
-            Ok(offset) => offset,
-            Err(PageCursorError::Stale) => {
-                return self.ok_capped(stale_cursor_payload(
+        let offset =
+            match parse_page_cursor(
+                args.cursor.as_deref(),
+                "active_rules_digest",
+                Some(&rules_version),
+                Some(&fp),
+                rules.len(),
+            ) {
+                Ok(offset) => offset,
+                Err(PageCursorError::Stale) => {
+                    return self.ok_capped(stale_cursor_payload(
                     Some(&rules_version),
                     "rules changed since this cursor was issued; restart from the first page",
-                ));
-            }
-            Err(PageCursorError::Invalid) => {
-                return tool_store_error(Error::Message("invalid cursor".to_string()));
-            }
-        };
+                ), &ctx);
+                }
+                Err(PageCursorError::Invalid) => {
+                    return tool_store_error(Error::Message("invalid cursor".to_string()));
+                }
+            };
         let mut envelope = serde_json::Map::new();
         envelope.insert("namespace".into(), json!(args.namespace));
         envelope.insert("rules_version".into(), json!(rules_version.clone()));
@@ -304,9 +319,10 @@ impl WardmemServer {
                 tool: "active_rules_digest",
                 version: Some(&rules_version),
                 fingerprint: Some(&fp),
+                request_id: &request_id,
             },
         );
-        self.ok_capped(page)
+        self.ok_capped(page, &ctx)
     }
 
     #[tool(
@@ -331,8 +347,9 @@ impl WardmemServer {
         };
         match value {
             Ok(mut value) => {
-                cap_changes_page(&mut value, cap);
-                self.ok_capped(value)
+                let request_id = request_id_json(&ctx.id);
+                cap_changes_page(&mut value, cap, &request_id);
+                self.ok_capped(value, &ctx)
             }
             Err(err) => tool_store_error(err),
         }
@@ -354,6 +371,7 @@ impl WardmemServer {
         };
         let page_limit = args.limit.unwrap_or(10).clamp(1, 50);
         let cap = self.result_cap();
+        let request_id = request_id_json(&ctx.id);
         let store = self.store.lock().await;
         match store.search_as(
             &principal,
@@ -419,7 +437,7 @@ impl WardmemServer {
                             .ok_capped(stale_cursor_payload(
                                 None,
                                 "search results changed since this cursor was issued; restart from the first page",
-                            ));
+                            ), &ctx);
                     }
                     Err(PageCursorError::Invalid) => {
                         return tool_store_error(Error::Message("invalid cursor".to_string()));
@@ -439,10 +457,11 @@ impl WardmemServer {
                         tool: "memory_search",
                         version: None,
                         fingerprint: Some(&fp),
+                        request_id: &request_id,
                     },
                 );
                 let _ = &mut envelope;
-                self.ok_capped(page)
+                self.ok_capped(page, &ctx)
             }
             Err(err) => tool_store_error(err),
         }
@@ -494,8 +513,15 @@ impl WardmemServer {
             payload["supersedes_chain"] = json!(chain);
         }
         drop(store);
-        let fitted = fit_note_payload(payload, cap, args.offset.unwrap_or(0), args.length);
-        self.ok_capped(fitted)
+        let request_id = request_id_json(&ctx.id);
+        let fitted = fit_note_payload(
+            payload,
+            cap,
+            args.offset.unwrap_or(0),
+            args.length,
+            &request_id,
+        );
+        self.ok_capped(fitted, &ctx)
     }
 
     #[tool(
@@ -535,11 +561,14 @@ impl WardmemServer {
         let to = TrustLevel::parse(&args.to).map_err(mcp_store_error)?;
         let mut store = self.store.lock().await;
         match store.promote(&principal, &args.id, to, &args.reason) {
-            Ok(result) => self.ok_capped(json!({
-                "id": result.id,
-                "trust_level": result.trust_level.as_str(),
-                "hash": result.hash,
-            })),
+            Ok(result) => self.ok_capped(
+                json!({
+                    "id": result.id,
+                    "trust_level": result.trust_level.as_str(),
+                    "hash": result.hash,
+                }),
+                &ctx,
+            ),
             Err(err) => tool_store_error(err),
         }
     }
@@ -561,7 +590,7 @@ impl WardmemServer {
                     .indexed_as(&principal, &args.id)
                     .ok()
                     .and_then(|note| note.valid_to);
-                self.ok_capped(json!({ "id": args.id, "valid_to": valid_to }))
+                self.ok_capped(json!({ "id": args.id, "valid_to": valid_to }), &ctx)
             }
             Err(err) => tool_store_error(err),
         }
@@ -579,6 +608,7 @@ impl WardmemServer {
         let principal = self.principal_for(&ctx).await?;
         let page_limit = args.limit.unwrap_or(50).clamp(1, 200);
         let cap = self.result_cap();
+        let request_id = request_id_json(&ctx.id);
         let fp = fingerprint(&[
             args.id.as_deref().unwrap_or(""),
             args.namespace.as_deref().unwrap_or(""),
@@ -625,7 +655,7 @@ impl WardmemServer {
                         return self.ok_capped(stale_cursor_payload(
                             None,
                             "history cursor does not match this query; restart from the first page",
-                        ));
+                        ), &ctx);
                     }
                     Err(PageCursorError::Invalid) => {
                         return tool_store_error(Error::Message("invalid cursor".to_string()));
@@ -644,9 +674,10 @@ impl WardmemServer {
                         tool: "memory_history",
                         version: None,
                         fingerprint: Some(&fp),
+                        request_id: &request_id,
                     },
                 );
-                self.ok_capped(page)
+                self.ok_capped(page, &ctx)
             }
             Err(err) => tool_store_error(err),
         }
@@ -668,19 +699,22 @@ impl WardmemServer {
                 let conflicts = store
                     .conflicts_as(&principal, args.namespace.as_deref())
                     .unwrap_or_default();
-                self.ok_capped(json!({
-                    "ok": report.ok && conflicts.is_empty(),
-                    "entries": report.entries,
-                    "head_hash": report.head_hash,
-                    "conflicts": conflicts.iter().map(|(key, state)| json!({
-                        "key": key,
-                        "state": state,
-                    })).collect::<Vec<_>>(),
-                    "failure": report.failure.map(|failure| json!({
-                        "seq": failure.seq,
-                        "reason": failure.reason,
-                    })),
-                }))
+                self.ok_capped(
+                    json!({
+                        "ok": report.ok && conflicts.is_empty(),
+                        "entries": report.entries,
+                        "head_hash": report.head_hash,
+                        "conflicts": conflicts.iter().map(|(key, state)| json!({
+                            "key": key,
+                            "state": state,
+                        })).collect::<Vec<_>>(),
+                        "failure": report.failure.map(|failure| json!({
+                            "seq": failure.seq,
+                            "reason": failure.reason,
+                        })),
+                    }),
+                    &ctx,
+                )
             }
             Err(err) => tool_store_error(err),
         }
@@ -707,7 +741,7 @@ impl WardmemServer {
             PathBuf::from(&args.out_dir).as_path(),
             export_root,
         ) {
-            Ok(count) => self.ok_capped(json!({ "files": count })),
+            Ok(count) => self.ok_capped(json!({ "files": count }), &ctx),
             Err(err) => tool_store_error(err),
         }
     }
@@ -724,6 +758,7 @@ impl WardmemServer {
         let principal = self.principal_for(&ctx).await?;
         let cap = self.result_cap();
         let page_limit = args.limit.unwrap_or(50).clamp(1, 200);
+        let request_id = request_id_json(&ctx.id);
         let store = self.store.lock().await;
         match store.pack_as(
             &principal,
@@ -768,7 +803,7 @@ impl WardmemServer {
                             .ok_capped(stale_cursor_payload(
                                 None,
                                 "packed facts changed since this cursor was issued; restart from the first page",
-                            ));
+                            ), &ctx);
                     }
                     Err(PageCursorError::Invalid) => {
                         return tool_store_error(Error::Message("invalid cursor".to_string()));
@@ -790,9 +825,10 @@ impl WardmemServer {
                         tool: "memory_pack",
                         version: None,
                         fingerprint: Some(&fp),
+                        request_id: &request_id,
                     },
                 );
-                self.ok_capped(page)
+                self.ok_capped(page, &ctx)
             }
             Err(err) => tool_store_error(err),
         }
@@ -810,7 +846,7 @@ impl WardmemServer {
         let principal = self.principal_for(&ctx).await?;
         let mut store = self.store.lock().await;
         match store.retract(&principal, &args.id, &args.reason) {
-            Ok(report) => self.ok_capped(json!(report)),
+            Ok(report) => self.ok_capped(json!(report), &ctx),
             Err(err) => tool_store_error(err),
         }
     }
@@ -827,7 +863,7 @@ impl WardmemServer {
         self.require_stdio_owner(&principal)?;
         let mut store = self.store.lock().await;
         match store.reindex() {
-            Ok(count) => self.ok_capped(json!({ "notes": count })),
+            Ok(count) => self.ok_capped(json!({ "notes": count }), &ctx),
             Err(err) => tool_store_error(err),
         }
     }
@@ -858,15 +894,18 @@ impl WardmemServer {
             store.propose(&principal, req)
         };
         match result {
-            Ok(written) => self.ok_capped(json!({
-                "id": written.id,
-                "trust_level": written.trust_level.as_str(),
-                "hash": written.hash,
-                "warnings": written.warnings,
-                "anomaly_score": written.anomaly_score,
-                "idempotent": written.idempotent,
-                "belief_state": written.belief_state,
-            })),
+            Ok(written) => self.ok_capped(
+                json!({
+                    "id": written.id,
+                    "trust_level": written.trust_level.as_str(),
+                    "hash": written.hash,
+                    "warnings": written.warnings,
+                    "anomaly_score": written.anomaly_score,
+                    "idempotent": written.idempotent,
+                    "belief_state": written.belief_state,
+                }),
+                &ctx,
+            ),
             Err(err) => tool_store_error(err),
         }
     }
@@ -1501,12 +1540,12 @@ fn priority_from_tags(tags: &[String]) -> i64 {
         .unwrap_or_default()
 }
 
-fn cap_changes_page(value: &mut Value, cap: usize) {
+fn cap_changes_page(value: &mut Value, cap: usize, request_id: &Value) {
     let Some(changes) = value.get("changes").and_then(Value::as_array).cloned() else {
-        enforce_cap(value, cap);
+        enforce_cap(value, cap, request_id);
         return;
     };
-    if crate::mcp_page::wire_response_bytes(value) <= cap {
+    if crate::mcp_page::wire_response_bytes(value, request_id) <= cap {
         if value.get("truncated").is_none() {
             value["truncated"] = json!(false);
         }
@@ -1527,7 +1566,7 @@ fn cap_changes_page(value: &mut Value, cap: usize) {
             .unwrap_or(original_cursor);
         probe["next_cursor"] = json!(next);
         probe["count"] = json!(candidate.len());
-        if crate::mcp_page::wire_response_bytes(&probe) <= cap {
+        if crate::mcp_page::wire_response_bytes(&probe, request_id) <= cap {
             kept = candidate;
         } else if kept.is_empty() {
             let mut shrunk = change.clone();
@@ -1545,7 +1584,7 @@ fn cap_changes_page(value: &mut Value, cap: usize) {
                         .get("seq")
                         .and_then(Value::as_u64)
                         .unwrap_or(original_cursor));
-                    if crate::mcp_page::wire_response_bytes(&probe) <= cap {
+                    if crate::mcp_page::wire_response_bytes(&probe, request_id) <= cap {
                         lo = mid;
                     } else {
                         hi = mid - 1;
@@ -1572,7 +1611,7 @@ fn cap_changes_page(value: &mut Value, cap: usize) {
     } else if value.get("truncated").is_none() {
         value["truncated"] = json!(value.get("has_more") == Some(&json!(true)));
     }
-    enforce_cap(value, cap);
+    enforce_cap(value, cap, request_id);
 }
 
 fn hits_json(hits: &[crate::index::SearchHit]) -> Vec<Value> {
