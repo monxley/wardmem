@@ -80,6 +80,22 @@ Without a token, stdio starts as **Agent**. Cline can read and propose only in `
 
 Put that `mcpServers` block in your MCP client's server settings. Use absolute paths. If the client cannot find `wardmem`, set `command` to the full binary path (`~/.cargo/bin/wardmem` after `cargo install`).
 
+## Verified v0.7.0 behaviour
+
+Clean-install stdio checks from [`scripts/release-smoke-0.7.0.sh`](scripts/release-smoke-0.7.0.sh). No token: Agent on `default`, `memory_propose` lands as `PROPOSED`, and `memory_write` is refused. `--owner` prints a stderr warning and writes `ACTIVE`. `WARDMEM_STDIO_ROLE=owner` fails at startup.
+
+![No-token stdio Agent session: memory_propose returns PROPOSED and memory_write is unauthorized](docs/assets/wardmem-v070-agent-propose.png)
+
+No-token Agent session: a read on `default` works, `memory_propose` returns `belief_state: PROPOSED`, and `memory_write` is `unauthorized`.
+
+![Owner stdio session: stderr WARNING and memory_write returns ACTIVE verified](docs/assets/wardmem-v070-owner-write.png)
+
+`--owner` session: stderr shows `WARNING: unauthenticated stdio is running with Owner privileges`, and `memory_write` returns `belief_state: ACTIVE` with `trust_level: verified`.
+
+![WARDMEM_STDIO_ROLE=owner and orchestrator fail at startup](docs/assets/wardmem-v070-env-role-error.png)
+
+`WARDMEM_STDIO_ROLE=owner` and `WARDMEM_STDIO_ROLE=orchestrator` both exit 1 with a clear error. Owner and Orchestrator require CLI flags.
+
 ## Try it in one minute
 
 ```bash

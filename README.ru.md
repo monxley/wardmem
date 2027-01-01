@@ -80,6 +80,22 @@ if ($actual -ne $expected) { throw "SHA256 mismatch for $asset" }
 
 Вставьте этот блок `mcpServers` в настройки MCP-клиента. Используйте абсолютные пути. Если клиент не находит `wardmem`, укажите полный путь к бинарнику (`~/.cargo/bin/wardmem` после `cargo install`).
 
+## Проверенное поведение v0.7.0
+
+Проверки stdio после чистой установки из [`scripts/release-smoke-0.7.0.sh`](scripts/release-smoke-0.7.0.sh). Без токена процесс работает как Agent в `default`: `memory_propose` даёт `PROPOSED`, а `memory_write` отклоняется. `--owner` печатает предупреждение в stderr и пишет `ACTIVE`. `WARDMEM_STDIO_ROLE=owner` завершает запуск с ошибкой.
+
+![Сессия Agent без токена: memory_propose возвращает PROPOSED, memory_write отклоняется как unauthorized](docs/assets/wardmem-v070-agent-propose.png)
+
+Сессия Agent без токена: чтение в `default` проходит, `memory_propose` возвращает `belief_state: PROPOSED`, а `memory_write` — `unauthorized`.
+
+![Сессия Owner: предупреждение в stderr и memory_write возвращает ACTIVE verified](docs/assets/wardmem-v070-owner-write.png)
+
+Сессия `--owner`: в stderr видно `WARNING: unauthenticated stdio is running with Owner privileges`, а `memory_write` возвращает `belief_state: ACTIVE` и `trust_level: verified`.
+
+![WARDMEM_STDIO_ROLE=owner и orchestrator завершают запуск с ошибкой](docs/assets/wardmem-v070-env-role-error.png)
+
+`WARDMEM_STDIO_ROLE=owner` и `WARDMEM_STDIO_ROLE=orchestrator` завершаются с кодом 1 и понятной ошибкой. Роли Owner и Orchestrator задаются только флагами CLI.
+
 ## Попробовать за минуту
 
 ```bash
