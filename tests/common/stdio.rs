@@ -70,6 +70,11 @@ impl StdioClient {
     }
 
     pub fn request(&mut self, method: &str, params: Value) -> Value {
+        let (value, _) = self.request_line(method, params);
+        value
+    }
+
+    pub fn request_line(&mut self, method: &str, params: Value) -> (Value, String) {
         let id = self.next_id;
         self.next_id += 1;
         let msg = json!({"jsonrpc":"2.0","id": id, "method": method, "params": params});
@@ -82,7 +87,7 @@ impl StdioClient {
             let value: Value = serde_json::from_str(&line).expect("json rpc");
             assert_eq!(value["jsonrpc"], "2.0");
             if value.get("id") == Some(&json!(id)) {
-                return value;
+                return (value, line);
             }
         }
     }
@@ -112,11 +117,18 @@ impl StdioClient {
 
     #[allow(dead_code)]
     pub fn call_text(&mut self, name: &str, arguments: Value) -> String {
-        let response = self.request("tools/call", json!({"name": name, "arguments": arguments}));
-        response["result"]["content"][0]["text"]
+        self.call_wire(name, arguments).0
+    }
+
+    #[allow(dead_code)]
+    pub fn call_wire(&mut self, name: &str, arguments: Value) -> (String, String) {
+        let (response, line) =
+            self.request_line("tools/call", json!({"name": name, "arguments": arguments}));
+        let text = response["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or("")
-            .to_string()
+            .to_string();
+        (text, line)
     }
 
     #[allow(dead_code)]

@@ -28,7 +28,7 @@ use crate::error::Error;
 use crate::index::SearchQuery;
 use crate::mcp_page::{
     compact_rule, decode_cursor, enforce_cap, fingerprint, fit_note_payload, page_list,
-    resolve_max_result_chars, stale_cursor_payload, summary_fields_requested, PageSpec,
+    resolve_max_result_bytes, stale_cursor_payload, summary_fields_requested, PageSpec,
 };
 use crate::store::{MemoryStore, WriteRequest};
 use crate::types::{OriginKind, TrustLevel};
@@ -46,7 +46,7 @@ pub struct WardmemServer {
     principal: Option<Principal>,
     transport: TransportKind,
     export_root: Option<PathBuf>,
-    max_result_chars: usize,
+    max_result_bytes: usize,
     #[allow(dead_code)]
     tool_router: ToolRouter<Self>,
 }
@@ -61,7 +61,7 @@ impl WardmemServer {
             store,
             principal,
             export_root,
-            crate::mcp_page::DEFAULT_MAX_RESULT_CHARS,
+            crate::mcp_page::DEFAULT_MAX_RESULT_BYTES,
         )
     }
 
@@ -69,14 +69,14 @@ impl WardmemServer {
         store: Arc<Mutex<MemoryStore>>,
         principal: Principal,
         export_root: Option<PathBuf>,
-        max_result_chars: usize,
+        max_result_bytes: usize,
     ) -> Self {
         Self {
             store,
             principal: Some(principal),
             transport: TransportKind::Stdio,
             export_root,
-            max_result_chars: max_result_chars.max(1),
+            max_result_bytes,
             tool_router: Self::tool_router(),
         }
     }
@@ -85,31 +85,31 @@ impl WardmemServer {
         Self::http_with_cap(
             store,
             export_root,
-            crate::mcp_page::DEFAULT_MAX_RESULT_CHARS,
+            crate::mcp_page::DEFAULT_MAX_RESULT_BYTES,
         )
     }
 
     pub fn http_with_cap(
         store: Arc<Mutex<MemoryStore>>,
         export_root: Option<PathBuf>,
-        max_result_chars: usize,
+        max_result_bytes: usize,
     ) -> Self {
         Self {
             store,
             principal: None,
             transport: TransportKind::Http,
             export_root,
-            max_result_chars: max_result_chars.max(1),
+            max_result_bytes,
             tool_router: Self::tool_router(),
         }
     }
 
     fn result_cap(&self) -> usize {
-        self.max_result_chars
+        self.max_result_bytes
     }
 
     fn ok_capped(&self, mut value: Value) -> Result<CallToolResult, McpError> {
-        enforce_cap(&mut value, self.max_result_chars);
+        enforce_cap(&mut value, self.max_result_bytes);
         ok_json(value)
     }
 
@@ -264,11 +264,19 @@ impl WardmemServer {
         if summary_fields_requested(args.fields.as_deref()) {
             rules = rules.iter().map(compact_rule).collect();
         }
+        let page_limit = args.limit.unwrap_or(50).clamp(1, 200);
+        let fp = fingerprint(&[
+            &args.namespace,
+            args.min_trust.as_deref().unwrap_or("agent_draft"),
+            args.fields.as_deref().unwrap_or("full"),
+            &page_limit.to_string(),
+        ]);
         let offset = match parse_page_cursor(
             args.cursor.as_deref(),
             "active_rules_digest",
             Some(&rules_version),
-            None,
+            Some(&fp),
+            rules.len(),
         ) {
             Ok(offset) => offset,
             Err(PageCursorError::Stale) => {
@@ -281,7 +289,6 @@ impl WardmemServer {
                 return tool_store_error(Error::Message("invalid cursor".to_string()));
             }
         };
-        let page_limit = args.limit.unwrap_or(50).clamp(1, 200);
         let mut envelope = serde_json::Map::new();
         envelope.insert("namespace".into(), json!(args.namespace));
         envelope.insert("rules_version".into(), json!(rules_version.clone()));
@@ -296,7 +303,7 @@ impl WardmemServer {
                 cap,
                 tool: "active_rules_digest",
                 version: Some(&rules_version),
-                fingerprint: None,
+                fingerprint: Some(&fp),
             },
         );
         self.ok_capped(page)
@@ -332,7 +339,7 @@ impl WardmemServer {
     }
 
     #[tool(
-        description = "Search current notes by default. Filter by exact author and literal purpose substring. Set include_superseded to include closed versions. Results are paged to stay under the MCP result-size cap. Follow next_cursor until it is absent. An empty or absent result is not proof that no matching notes exist. Pass fields=summary to list id, title, tags, priority, hash, and trust without snippets.",
+        description = "Search current notes by default. Filter by exact author and literal purpose substring. Set include_superseded to include closed versions. Results are paged to stay under the MCP result-size cap. Follow next_cursor until it is absent. An empty or absent result is not proof that no matching notes exist. If stale_cursor is true, restart from the first page. Pass fields=summary to list id, title, tags, priority, hash, and trust without snippets.",
         annotations(read_only_hint = true)
     )]
     async fn memory_search(
@@ -381,11 +388,22 @@ impl WardmemServer {
                     .iter()
                     .filter_map(|hit| hit.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
                     .collect();
+                let include_superseded = args
+                    .include_superseded
+                    .map(|value| value.to_string())
+                    .unwrap_or_default();
+                let include_quarantined = args.include_quarantined.unwrap_or(false).to_string();
                 let fp = fingerprint(&[
                     &args.query,
                     args.namespace.as_deref().unwrap_or(""),
                     args.min_trust.as_deref().unwrap_or("agent_draft"),
                     args.fields.as_deref().unwrap_or("full"),
+                    &include_superseded,
+                    &include_quarantined,
+                    args.author.as_deref().unwrap_or(""),
+                    args.purpose.as_deref().unwrap_or(""),
+                    args.as_of.as_deref().unwrap_or(""),
+                    &page_limit.to_string(),
                     &ids.join(","),
                 ]);
                 let offset = match parse_page_cursor(
@@ -393,6 +411,7 @@ impl WardmemServer {
                     "memory_search",
                     None,
                     Some(&fp),
+                    payload.len(),
                 ) {
                     Ok(offset) => offset,
                     Err(PageCursorError::Stale) => {
@@ -408,6 +427,7 @@ impl WardmemServer {
                 };
                 drop(store);
                 let mut envelope = serde_json::Map::new();
+                envelope.insert("total".into(), json!(payload.len()));
                 let page = page_list(
                     envelope.clone(),
                     &payload,
@@ -548,7 +568,7 @@ impl WardmemServer {
     }
 
     #[tool(
-        description = "Return audit journal metadata without note bodies. Results are paged to stay under the MCP result-size cap. Follow next_cursor until it is absent. An empty or absent result is not proof that no history exists.",
+        description = "Return audit journal metadata without note bodies. Results are paged to stay under the MCP result-size cap. Follow next_cursor until it is absent. An empty or absent result is not proof that no history exists. If stale_cursor is true, restart from the first page.",
         annotations(read_only_hint = true)
     )]
     async fn memory_history(
@@ -564,20 +584,8 @@ impl WardmemServer {
             args.namespace.as_deref().unwrap_or(""),
             &args.since_seq.unwrap_or(0).to_string(),
             args.as_of.as_deref().unwrap_or(""),
+            &page_limit.to_string(),
         ]);
-        let offset =
-            match parse_page_cursor(args.cursor.as_deref(), "memory_history", None, Some(&fp)) {
-                Ok(offset) => offset,
-                Err(PageCursorError::Stale) => {
-                    return self.ok_capped(stale_cursor_payload(
-                        None,
-                        "history cursor does not match this query; restart from the first page",
-                    ));
-                }
-                Err(PageCursorError::Invalid) => {
-                    return tool_store_error(Error::Message("invalid cursor".to_string()));
-                }
-            };
         let store = self.store.lock().await;
         match store.history_as_of(
             &principal,
@@ -605,8 +613,28 @@ impl WardmemServer {
                     })
                     .collect();
                 drop(store);
+                let offset = match parse_page_cursor(
+                    args.cursor.as_deref(),
+                    "memory_history",
+                    None,
+                    Some(&fp),
+                    items.len(),
+                ) {
+                    Ok(offset) => offset,
+                    Err(PageCursorError::Stale) => {
+                        return self.ok_capped(stale_cursor_payload(
+                            None,
+                            "history cursor does not match this query; restart from the first page",
+                        ));
+                    }
+                    Err(PageCursorError::Invalid) => {
+                        return tool_store_error(Error::Message("invalid cursor".to_string()));
+                    }
+                };
+                let mut envelope = serde_json::Map::new();
+                envelope.insert("total".into(), json!(items.len()));
                 let page = page_list(
-                    serde_json::Map::new(),
+                    envelope,
                     &items,
                     PageSpec {
                         list_key: "entries",
@@ -685,7 +713,7 @@ impl WardmemServer {
     }
 
     #[tool(
-        description = "Pack highest-utility non-redundant facts into a token budget. Results are paged to stay under the MCP result-size cap. Follow next_cursor until it is absent. An empty or absent result is not proof that no facts exist. Pass fields=summary to list id, title, tags, priority, hash, and trust without snippets.",
+        description = "Pack highest-utility non-redundant facts into a token budget. Results are paged to stay under the MCP result-size cap. Follow next_cursor until it is absent. An empty or absent result is not proof that no facts exist. If stale_cursor is true, restart from the first page. Pass fields=summary to list id, title, tags, priority, hash, and trust without snippets.",
         annotations(read_only_hint = true)
     )]
     async fn memory_pack(
@@ -724,6 +752,7 @@ impl WardmemServer {
                     args.namespace.as_deref().unwrap_or(""),
                     &args.budget_tokens.to_string(),
                     args.fields.as_deref().unwrap_or("full"),
+                    &page_limit.to_string(),
                     &ids.join(","),
                 ]);
                 let offset = match parse_page_cursor(
@@ -731,6 +760,7 @@ impl WardmemServer {
                     "memory_pack",
                     None,
                     Some(&fp),
+                    facts.len(),
                 ) {
                     Ok(offset) => offset,
                     Err(PageCursorError::Stale) => {
@@ -878,15 +908,15 @@ pub async fn serve_stdio_with_privacy_and_cap(
     principal: Principal,
     export_root: Option<PathBuf>,
     privacy: crate::privacy::ServePrivacy,
-    cli_max_result_chars: Option<usize>,
+    cli_max_result_bytes: Option<usize>,
 ) -> crate::Result<()> {
     let _ = privacy;
-    let max_result_chars = resolve_max_result_chars(cli_max_result_chars, store.policy());
+    let max_result_bytes = resolve_max_result_bytes(cli_max_result_bytes, store.policy())?;
     let server = WardmemServer::stdio_with_cap(
         Arc::new(Mutex::new(store)),
         principal,
         export_root,
-        max_result_chars,
+        max_result_bytes,
     );
     let service = server
         .serve(rmcp::transport::stdio())
@@ -973,14 +1003,14 @@ pub async fn serve_http_with_privacy_and_cap(
     export_root: Option<PathBuf>,
     allowlist: HttpAllowlist,
     privacy: crate::privacy::ServePrivacy,
-    cli_max_result_chars: Option<usize>,
+    cli_max_result_bytes: Option<usize>,
 ) -> crate::Result<()> {
     if !bind.ip().is_loopback() {
         return Err(Error::Message(
             "refusing non-loopback bind address".to_string(),
         ));
     }
-    let max_result_chars = resolve_max_result_chars(cli_max_result_chars, store.policy());
+    let max_result_bytes = resolve_max_result_bytes(cli_max_result_bytes, store.policy())?;
     let store = Arc::new(Mutex::new(store));
     let factory_store = store.clone();
     let factory_root = export_root.clone();
@@ -997,7 +1027,7 @@ pub async fn serve_http_with_privacy_and_cap(
             Ok(WardmemServer::http_with_cap(
                 factory_store.clone(),
                 factory_root.clone(),
-                max_result_chars,
+                max_result_bytes,
             ))
         },
         LocalSessionManager::default().into(),
@@ -1434,23 +1464,32 @@ fn parse_page_cursor(
     tool: &str,
     version: Option<&str>,
     fingerprint: Option<&str>,
+    item_count: usize,
 ) -> Result<usize, PageCursorError> {
-    let Some(raw) = raw.filter(|value| !value.is_empty()) else {
+    let Some(raw) = raw else {
         return Ok(0);
     };
+    if raw.is_empty() {
+        return Err(PageCursorError::Invalid);
+    }
     let cursor = decode_cursor(raw).map_err(|_| PageCursorError::Invalid)?;
     if cursor.tool != tool {
         return Err(PageCursorError::Invalid);
     }
-    if let (Some(expected), Some(actual)) = (cursor.version.as_deref(), version) {
-        if expected != actual {
-            return Err(PageCursorError::Stale);
-        }
+    match (version, cursor.version.as_deref()) {
+        (Some(expected), Some(actual)) if expected == actual => {}
+        (Some(_), Some(_)) => return Err(PageCursorError::Stale),
+        (Some(_), None) => return Err(PageCursorError::Invalid),
+        (None, _) => {}
     }
-    if let (Some(expected), Some(actual)) = (cursor.fingerprint.as_deref(), fingerprint) {
-        if expected != actual {
-            return Err(PageCursorError::Stale);
-        }
+    match (fingerprint, cursor.fingerprint.as_deref()) {
+        (Some(expected), Some(actual)) if expected == actual => {}
+        (Some(_), Some(_)) => return Err(PageCursorError::Stale),
+        (Some(_), None) => return Err(PageCursorError::Invalid),
+        (None, _) => {}
+    }
+    if cursor.offset > item_count {
+        return Err(PageCursorError::Invalid);
     }
     Ok(cursor.offset)
 }
@@ -1467,7 +1506,7 @@ fn cap_changes_page(value: &mut Value, cap: usize) {
         enforce_cap(value, cap);
         return;
     };
-    if crate::mcp_page::serialized_chars(value) <= cap {
+    if crate::mcp_page::wire_response_bytes(value) <= cap {
         if value.get("truncated").is_none() {
             value["truncated"] = json!(false);
         }
@@ -1479,10 +1518,16 @@ fn cap_changes_page(value: &mut Value, cap: usize) {
         let mut candidate = kept.clone();
         candidate.push(change.clone());
         let mut probe = value.clone();
-        probe["changes"] = json!(candidate);
+        probe["changes"] = json!(candidate.clone());
         probe["truncated"] = json!(true);
         probe["has_more"] = json!(true);
-        if crate::mcp_page::serialized_chars(&probe) <= cap {
+        let next = candidate
+            .last()
+            .and_then(|item| item.get("seq").and_then(Value::as_u64))
+            .unwrap_or(original_cursor);
+        probe["next_cursor"] = json!(next);
+        probe["count"] = json!(candidate.len());
+        if crate::mcp_page::wire_response_bytes(&probe) <= cap {
             kept = candidate;
         } else if kept.is_empty() {
             let mut shrunk = change.clone();
@@ -1496,7 +1541,11 @@ fn cap_changes_page(value: &mut Value, cap: usize) {
                     let mid = (lo + hi).div_ceil(2);
                     shrunk["title"] = json!(chars[..mid].iter().collect::<String>());
                     probe["changes"] = json!([shrunk.clone()]);
-                    if crate::mcp_page::serialized_chars(&probe) <= cap {
+                    probe["next_cursor"] = json!(shrunk
+                        .get("seq")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(original_cursor));
+                    if crate::mcp_page::wire_response_bytes(&probe) <= cap {
                         lo = mid;
                     } else {
                         hi = mid - 1;

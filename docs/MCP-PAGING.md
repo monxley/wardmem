@@ -2,7 +2,7 @@
 
 Some MCP hosts drop a tool result when the serialized JSON is large. The drop can look like an empty success: no text and no error. Treat that as a transport failure, not as an empty vault.
 
-wardmem 0.7.1 caps every MCP tool result. The default cap is 24,000 serialized JSON characters. Override it with `--mcp-max-result-chars`, `WARDMEM_MCP_MAX_RESULT_CHARS`, or `mcp_max_result_chars` in `wardmem.json`.
+wardmem 0.7.1 caps every MCP tool result. The default cap is 24,000 UTF-8 bytes of the serialized JSON-RPC response line. Override it with `--mcp-max-result-bytes`, `WARDMEM_MCP_MAX_RESULT_BYTES`, or `mcp_max_result_bytes` in `wardmem.json`. The allowed range is 2,048 to 200,000 bytes.
 
 ## How to read a full list
 

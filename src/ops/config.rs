@@ -33,9 +33,9 @@ pub struct PolicyConfig {
     pub max_payload_bytes: usize,
     #[serde(default = "default_breaker")]
     pub circuit_breaker_threshold: u32,
-    /// Maximum serialized JSON characters in one MCP tool result.
+    /// Maximum UTF-8 bytes of one MCP tool-result wire response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mcp_max_result_chars: Option<usize>,
+    pub mcp_max_result_bytes: Option<usize>,
 }
 
 fn default_fidelity() -> f64 {
@@ -77,7 +77,7 @@ impl Default for PolicyConfig {
             external_agent_read_rate_limit_per_minute: default_external_agent_read_rate(),
             max_payload_bytes: default_payload(),
             circuit_breaker_threshold: default_breaker(),
-            mcp_max_result_chars: None,
+            mcp_max_result_bytes: None,
         }
     }
 }

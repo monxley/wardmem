@@ -722,7 +722,7 @@ impl MemoryStore {
     }
 
     pub fn get_as(&self, principal: &Principal, id: &str) -> Result<Note> {
-        require(principal, Capability::Read)?;
+        self.check_read_limit(principal)?;
         let note = self.load_note_by_id(id).map_err(|_| Error::Unauthorized)?;
         let namespace = note.namespace().unwrap_or_default();
         if !principal.allows_namespace(&namespace) {
@@ -789,7 +789,7 @@ impl MemoryStore {
     ) -> Result<(String, usize, Vec<serde_json::Value>)> {
         use serde_json::json;
         use std::cmp::Reverse;
-        require(principal, Capability::Read)?;
+        self.check_read_limit(principal)?;
         self.check_policy(principal, Some(namespace), None)?;
         let min_trust = TrustLevel::parse(min_trust.unwrap_or("agent_draft"))?;
         let query = SearchQuery {

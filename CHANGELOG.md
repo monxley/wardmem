@@ -4,7 +4,7 @@
 
 Correctness hotfix: large MCP tool results are dropped by some hosts, so agents that read rules through an MCP connector can receive an empty result and act without those rules.
 
-- Cap every MCP tool result at 24,000 serialized JSON characters by default. Configure the cap with `--mcp-max-result-chars`, `WARDMEM_MCP_MAX_RESULT_CHARS`, or `mcp_max_result_chars` in `wardmem.json`. CLI overrides the environment variable, which overrides the config file.
+- Cap every MCP tool result at 24,000 UTF-8 bytes of the serialized JSON-RPC response. Configure the cap with `--mcp-max-result-bytes`, `WARDMEM_MCP_MAX_RESULT_BYTES`, or `mcp_max_result_bytes` in `wardmem.json`. CLI overrides the environment variable, which overrides the config file. Values outside 2,048–200,000 bytes fail at startup.
 - Page list-returning tools at item boundaries. Responses include `truncated` and, when more items remain, `next_cursor`. Follow `next_cursor` until it is absent. An empty or absent result is not proof that no rules exist.
 - `active_rules_digest` keeps `rules_version` for the whole matching slice, not the current page. If rules change between pages, the next call returns `stale_cursor: true` and the new `rules_version`; restart from the first page.
 - A single item larger than the cap is returned with a truncated body and `oversized: true`. Fetch the full body with `memory_get` using `offset` and `length`.
