@@ -202,29 +202,35 @@ fn pagination_never_advances_to_hidden_activity() {
             .write(draft_write(ns, &format!("note {i}"), "marker"))
             .unwrap();
     }
-    let page = |cursor, ns| {
+    let page = |cursor: Option<&str>, ns| {
         env.store
-            .changes_since(&reader(), Some(cursor), ns, Some(0))
+            .changes_since(&reader(), cursor, ns, Some(0))
             .unwrap()
     };
-    let first = page(0, None);
+    let first = page(None, None);
     assert_eq!(first["changes"].as_array().unwrap().len(), 1);
-    assert_eq!(first["next_cursor"], 1);
+    let first_cursor = first["next_cursor"].as_str().unwrap().to_string();
+    assert!(first_cursor.parse::<u64>().is_err());
     assert_eq!(first["has_more"], true);
-    let last = page(1, None);
-    assert_eq!(last["changes"][0]["seq"], 3);
-    assert_eq!(last["next_cursor"], 3);
+    let last = page(Some(&first_cursor), None);
+    assert!(!last["changes"][0]["id"].as_str().unwrap().is_empty());
+    let last_cursor = last["next_cursor"].as_str().unwrap().to_string();
     assert_eq!(last["has_more"], false);
-    assert_eq!(page(3, None)["next_cursor"], 3);
-    assert_eq!(page(1, Some("rules"))["next_cursor"], 1);
-    assert_eq!(page(u64::MAX, None)["full_resync_required"], true);
-    assert_eq!(page(u64::MAX, None)["next_cursor"], 0);
+    assert_eq!(page(Some(&last_cursor), None)["next_cursor"], last_cursor);
+    assert_eq!(
+        page(Some(&first_cursor), Some("rules"))["changes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(page(Some("ffff"), None)["full_resync_required"], true);
     let all = env
         .store
         .changes_since(&reader(), None, None, None)
         .unwrap();
-    assert_eq!(all["changes"][0]["seq"], 1);
-    assert_eq!(all["changes"][1]["seq"], 3);
+    assert!(all["changes"][0].get("seq").is_none());
+    assert_eq!(all["changes"].as_array().unwrap().len(), 2);
     assert!(!all.to_string().contains("team-b"));
 }
 
@@ -399,7 +405,11 @@ fn large_pages_have_a_hard_upper_bound() {
         .changes_since(&reader(), None, None, Some(usize::MAX))
         .unwrap();
     assert_eq!(page["changes"].as_array().unwrap().len(), 200);
-    assert_eq!(page["next_cursor"], 200);
+    assert!(page["next_cursor"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .is_err());
     assert_eq!(page["has_more"], true);
     let conn = rusqlite::Connection::open(env.store.index_path()).unwrap();
     conn.execute("UPDATE notes SET supersedes=NULL", [])

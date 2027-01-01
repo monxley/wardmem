@@ -167,7 +167,7 @@ pub struct MemoryStore {
     breaker: CircuitBreaker,
     baselines: HashMap<String, NamespaceBaseline>,
     sync_trust: HashMap<String, TrustLevel>,
-    epoch: String,
+    split_fail_after_atom: Option<usize>,
 }
 
 impl MemoryStore {
@@ -190,7 +190,7 @@ impl MemoryStore {
                 }
             }
         }
-        let epoch = load_or_rotate_epoch(&config.data_dir, audit.last_seq()?)?;
+        migrate_legacy_snapshots(&config.data_dir)?;
         Ok(Self {
             config,
             audit,
@@ -204,12 +204,12 @@ impl MemoryStore {
             breaker: CircuitBreaker::default(),
             baselines,
             sync_trust,
-            epoch,
+            split_fail_after_atom: None,
         })
     }
 
-    pub fn epoch(&self) -> &str {
-        &self.epoch
+    pub fn set_split_fail_after_atom(&mut self, value: Option<usize>) {
+        self.split_fail_after_atom = value;
     }
 
     pub fn reload_runtime(&mut self) -> Result<()> {
@@ -964,24 +964,6 @@ impl MemoryStore {
         let slice_limit = request.limit.unwrap_or(50).clamp(1, 200);
         let slice: Vec<_> = notes.into_iter().take(slice_limit).collect();
         let _ = request.cursor;
-        if request
-            .epoch
-            .is_some_and(|epoch| !crate::digest::versions_equal(epoch, &self.epoch))
-        {
-            let rules = slice
-                .iter()
-                .map(|(n, priority)| crate::digest::rule_json(namespace, n, *priority))
-                .collect::<Vec<_>>();
-            let mut value = crate::digest::full_resync(
-                namespace,
-                &crate::digest::hash_slice(namespace, min_trust_raw, slice_limit, "full", &slice),
-                total_active,
-                rules,
-            );
-            value["full_resync_required"] = json!(true);
-            value["epoch"] = json!(self.epoch);
-            return Ok(value);
-        }
 
         if request.mode == Some("core") {
             return self.hard_rules_core(principal, namespace, min_trust, min_trust_raw, &request);
@@ -989,15 +971,16 @@ impl MemoryStore {
 
         let rules_version =
             crate::digest::hash_slice(namespace, min_trust_raw, slice_limit, "full", &slice);
-        for (note, _) in &slice {
-            let _ = self.index.record_access(&note.id, record_now_unix());
-        }
 
         if request
             .if_version
             .is_some_and(|version| crate::digest::versions_equal(version, &rules_version))
         {
             return Ok(crate::digest::not_modified(&rules_version));
+        }
+
+        for (note, _) in &slice {
+            let _ = self.index.record_access(&note.id, record_now_unix());
         }
 
         self.remember_snapshot(
@@ -1239,55 +1222,56 @@ impl MemoryStore {
     pub fn changes_since(
         &self,
         principal: &Principal,
-        cursor: Option<u64>,
+        cursor: Option<&str>,
         namespace: Option<&str>,
         limit: Option<usize>,
-    ) -> Result<serde_json::Value> {
-        self.changes_since_with(principal, cursor, namespace, limit, None)
-    }
-
-    pub fn changes_since_with(
-        &self,
-        principal: &Principal,
-        cursor: Option<u64>,
-        namespace: Option<&str>,
-        limit: Option<usize>,
-        epoch: Option<&str>,
     ) -> Result<serde_json::Value> {
         use serde_json::json;
         self.check_read_limit(principal)?;
         self.check_policy(principal, namespace, None)?;
         let limit = limit.unwrap_or(50).clamp(1, 200);
-        let cursor = cursor.unwrap_or_default();
-        let last_seq = self.audit.last_seq()?;
-        if epoch.is_some_and(|value| !crate::digest::versions_equal(value, &self.epoch))
-            || cursor > last_seq
-        {
-            return Ok(json!({
-                "full_resync_required": true,
-                "epoch": self.epoch,
-                "cursor": 0,
-                "next_cursor": 0,
-                "has_more": false,
-                "changes": [],
-            }));
-        }
-        let mut entries = self.audit.visible_after(cursor, limit + 1, |entry| {
+        let start_seq = match decode_change_cursor(cursor) {
+            Ok(Some((seq, hash))) => {
+                if !self.cursor_matches(seq, &hash)? {
+                    return Ok(full_resync_required());
+                }
+                seq
+            }
+            Ok(None) => 0,
+            Err(_) => return Ok(full_resync_required()),
+        };
+        let mut entries = self.audit.visible_after(start_seq, limit + 1, |entry| {
             entry_visible(principal, namespace, &entry.namespace)
                 && change_visible(principal, entry)
         })?;
         let has_more = entries.len() > limit;
         entries.truncate(limit);
-        let next_cursor = entries.last().map_or(cursor, |entry| entry.seq);
+        let next_cursor = if let Some(last) = entries.last() {
+            encode_change_cursor(last.seq, &last.entry_hash)
+        } else if let Some(token) = cursor {
+            token.to_string()
+        } else {
+            encode_change_cursor(0, &crate::hash::genesis_hash())
+        };
         let mut changes = Vec::with_capacity(entries.len());
         for entry in entries {
+            let tombstone = matches!(entry.op.as_str(), "retract" | "revoke" | "supersede");
+            if tombstone {
+                changes.push(json!({
+                    "op": entry.op,
+                    "id": entry.id,
+                    "namespace": entry.namespace,
+                    "recorded_at": entry.ts,
+                }));
+                continue;
+            }
             let note = self
                 .index
                 .get(&entry.id)?
                 .filter(|n| n.namespace == entry.namespace);
             let n = note.as_ref();
             changes.push(json!({
-                "seq": entry.seq, "op": entry.op, "id": entry.id, "namespace": entry.namespace,
+                "op": entry.op, "id": entry.id, "namespace": entry.namespace,
                 "title": n.map(|v| &v.title),
                 "recorded_at": n.and_then(|v| v.recorded_at.as_ref()).unwrap_or(&entry.ts),
                 "hash": entry.content_hash, "trust_level": entry.trust_level,
@@ -1298,10 +1282,27 @@ impl MemoryStore {
             }));
         }
         Ok(json!({
-            "epoch": self.epoch,
-            "cursor": cursor, "next_cursor": next_cursor,
-            "has_more": has_more, "changes": changes,
+            "cursor": cursor,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+            "changes": changes,
         }))
+    }
+
+    fn cursor_matches(&self, seq: u64, hash: &str) -> Result<bool> {
+        if seq == 0 {
+            return Ok(crate::acl::constant_time_eq(
+                hash.as_bytes(),
+                crate::hash::genesis_hash().as_bytes(),
+            ));
+        }
+        let Some(entry) = self.audit.entry_by_seq(seq)? else {
+            return Ok(false);
+        };
+        Ok(crate::acl::constant_time_eq(
+            hash.as_bytes(),
+            entry.entry_hash.as_bytes(),
+        ))
     }
 
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>> {
@@ -1639,7 +1640,6 @@ impl MemoryStore {
             }
             count += 1;
         }
-        self.epoch = rotate_epoch(&self.config.data_dir, self.audit.last_seq()?)?;
         let warnings = self.index.apply_supersede_windows()?;
         for warning in &warnings {
             eprintln!("{warning}");
@@ -2070,15 +2070,19 @@ impl MemoryStore {
                 if target_ns != namespace {
                     continue;
                 }
-                self.index.set_valid_to(target, &now)?;
-                self.index
-                    .set_belief_state(target, BeliefState::Retracted.as_str())?;
-                self.index
-                    .set_trust_level(target, TrustLevel::Quarantined)?;
+                self.index.with_immediate(|index| {
+                    index.set_valid_to(target, &now)?;
+                    index.set_belief_state(target, BeliefState::Retracted.as_str())?;
+                    index.set_trust_level(target, TrustLevel::Quarantined)?;
+                    Ok(())
+                })?;
                 if let Some(ns) = self.ns_indexes.get_mut(&namespace) {
-                    ns.set_valid_to(target, &now)?;
-                    ns.set_belief_state(target, BeliefState::Retracted.as_str())?;
-                    ns.set_trust_level(target, TrustLevel::Quarantined)?;
+                    ns.with_immediate(|index| {
+                        index.set_valid_to(target, &now)?;
+                        index.set_belief_state(target, BeliefState::Retracted.as_str())?;
+                        index.set_trust_level(target, TrustLevel::Quarantined)?;
+                        Ok(())
+                    })?;
                 }
                 let hash = target_note.get_str("hash").unwrap_or_default();
                 self.audit.append(crate::audit::AuditAppend {
@@ -2257,6 +2261,7 @@ impl MemoryStore {
             .namespace()
             .unwrap_or_else(|| "default".to_string());
         authorize_namespace(principal, Some(&namespace))?;
+        self.check_policy(principal, Some(&namespace), Some(original.origin_kind()))?;
         let original_hash = original.get_str("hash");
         let original_body = original.body.clone();
         let origin = original.origin_kind();
@@ -2266,53 +2271,120 @@ impl MemoryStore {
                 "split_note needs at least two atomic facts".into(),
             ));
         }
-        let mut atom_ids = Vec::new();
-        for (idx, fact) in facts.iter().enumerate() {
-            let mut req = WriteRequest::new(
-                namespace.clone(),
-                format!("{} ({})", original.title(), idx + 1),
-                fact.clone(),
-            );
-            req.origin_kind = origin;
-            req.tags = original.tags();
-            req.derived_from = vec![id.to_string()];
-            req.author = original.get_str("author");
-            req.purpose = purpose
-                .map(ToOwned::to_owned)
-                .or_else(|| original.get_str("purpose"));
-            req.summary = Some(fact.chars().take(160).collect());
-            req.client_id = principal.client_id.clone();
-            match self.write_verified(principal, req) {
-                Ok(written) => atom_ids.push(written.id),
-                Err(err) => {
-                    self.rollback_split(principal, &atom_ids)?;
-                    return Err(err);
-                }
+        if let Some(expected) = &original_hash {
+            let actual = original.content_hash()?;
+            if expected != &actual && original.get_str("hash").as_deref() != Some(expected) {
+                return Err(Error::StaleHash {
+                    id: id.to_string(),
+                    expected: expected.clone(),
+                    actual,
+                });
             }
         }
-        let mut successor = WriteRequest::new(
-            namespace,
-            format!("{} (split)", original.title()),
-            format!("Split into atomic facts: {}", atom_ids.join(", ")),
-        );
-        successor.origin_kind = origin;
-        successor.tags = original.tags();
-        successor.supersedes = Some(id.to_string());
-        successor.expected_hash = original_hash;
-        successor.derived_from = {
-            let mut parents = vec![id.to_string()];
-            parents.extend(atom_ids.iter().cloned());
-            parents
-        };
-        successor.purpose = purpose.map(ToOwned::to_owned);
-        successor.summary = Some(format!("{} atomic facts", atom_ids.len()));
-        let written = match self.write_verified(principal, successor) {
-            Ok(written) => written,
-            Err(err) => {
-                self.rollback_split(principal, &atom_ids)?;
-                return Err(err);
+        let mut staged: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+        for (idx, fact) in facts.iter().enumerate() {
+            check_payload(
+                &format!("{} ({})", original.title(), idx + 1),
+                fact,
+                self.policy.max_payload_bytes,
+            )?;
+            let report = scan_text(
+                &format!("{} ({})\n{fact}", original.title(), idx + 1),
+                self.guard_mode,
+            );
+            if report.has_secrets() && self.guard_mode == GuardMode::Reject {
+                return Err(Error::GuardRejected {
+                    rule_ids: report.secret_rule_ids(),
+                });
             }
-        };
+            staged.push((
+                format!("{} ({})", original.title(), idx + 1),
+                fact.clone(),
+                Some(fact.chars().take(160).collect::<String>()),
+                None,
+            ));
+        }
+        let successor_body = format!(
+            "Split into atomic facts: {}",
+            (1..=facts.len())
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        check_payload(
+            &format!("{} (split)", original.title()),
+            &successor_body,
+            self.policy.max_payload_bytes,
+        )?;
+
+        let mut prepared = Vec::new();
+        for (idx, (title, body, summary, _)) in staged.into_iter().enumerate() {
+            let _ = idx;
+            if self.split_fail_after_atom == Some(idx) {
+                return Err(Error::Message("injected split failure".into()));
+            }
+            prepared.push(self.stage_split_note(SplitStage {
+                principal,
+                original: &original,
+                namespace: &namespace,
+                origin,
+                title,
+                body,
+                summary,
+                purpose,
+                supersedes: None,
+                expected_hash: original_hash.clone(),
+            })?);
+        }
+        if self.split_fail_after_atom == Some(prepared.len()) {
+            return Err(Error::Message("injected split failure".into()));
+        }
+        let atom_ids: Vec<String> = prepared.iter().map(|item| item.id.clone()).collect();
+        let successor = self.stage_split_note(SplitStage {
+            principal,
+            original: &original,
+            namespace: &namespace,
+            origin,
+            title: format!("{} (split)", original.title()),
+            body: format!("Split into atomic facts: {}", atom_ids.join(", ")),
+            summary: Some(format!("{} atomic facts", atom_ids.len())),
+            purpose,
+            supersedes: Some(id.to_string()),
+            expected_hash: original_hash.clone(),
+        })?;
+
+        self.index.with_immediate(|index| {
+            for item in prepared.iter().chain(std::iter::once(&successor)) {
+                index.upsert_note(&item.indexed)?;
+            }
+            index.set_superseded_at(id, &successor.valid_from)?;
+            Ok(())
+        })?;
+        if let Ok(ns) = self.ns_indexes.ensure(&namespace) {
+            ns.with_immediate(|index| {
+                for item in prepared.iter().chain(std::iter::once(&successor)) {
+                    index.upsert_note(&item.indexed)?;
+                }
+                index.set_superseded_at(id, &successor.valid_from)?;
+                Ok(())
+            })?;
+        }
+        for item in prepared.iter().chain(std::iter::once(&successor)) {
+            self.audit.append(crate::audit::AuditAppend {
+                ts: &item.valid_from,
+                op: if item.supersedes.is_some() {
+                    "supersede"
+                } else {
+                    "write"
+                },
+                id: &item.id,
+                namespace: &namespace,
+                client_id: &principal.client_id,
+                trust_level: item.trust,
+                content_hash: &item.hash,
+                rule_ids: &[],
+            })?;
+        }
         let still = self.load_note_by_id(id)?;
         if still.body != original_body {
             return Err(Error::Message(
@@ -2321,17 +2393,76 @@ impl MemoryStore {
         }
         Ok(serde_json::json!({
             "original_id": id,
-            "successor_id": written.id,
+            "successor_id": successor.id,
             "atom_ids": atom_ids,
             "original_unchanged": true,
         }))
     }
 
-    fn rollback_split(&mut self, principal: &Principal, ids: &[String]) -> Result<()> {
-        for id in ids {
-            let _ = self.revoke(principal, id, "split_note rollback");
+    fn stage_split_note(&self, stage: SplitStage<'_>) -> Result<StagedNote> {
+        if let Some(prev) = &stage.supersedes {
+            let previous = self.load_note_by_id(prev)?;
+            let actual = previous.get_str("hash").unwrap_or(previous.content_hash()?);
+            if stage.expected_hash.as_deref() != Some(actual.as_str()) {
+                return Err(Error::StaleHash {
+                    id: prev.clone(),
+                    expected: stage.expected_hash.unwrap_or_default(),
+                    actual,
+                });
+            }
         }
-        Ok(())
+        let id = Ulid::generate().to_string();
+        let now = now_rfc3339();
+        let trust = crate::policy::assign_trust(stage.origin, stage.principal, true, false);
+        let mut note = Note {
+            path: None,
+            has_frontmatter: true,
+            raw: yaml_serde::Mapping::new(),
+            body: ensure_body(&stage.title, &stage.body),
+        };
+        note.set_str("id", id.clone());
+        note.set_str("namespace", stage.namespace);
+        note.set_str("title", stage.title.clone());
+        note.set_tags(&stage.original.tags());
+        note.set_str("trust_level", trust.as_str());
+        note.set_str("origin_kind", stage.origin.as_str());
+        note.set_str("belief_state", BeliefState::Active.as_str());
+        note.set_str("valid_from", now.clone());
+        note.set_str("recorded_at", now.clone());
+        note.set_list("derived_from", &[stage.original.id().unwrap_or_default()]);
+        if let Some(summary) = stage.summary {
+            note.set_str("summary", summary);
+        }
+        if let Some(purpose) = stage
+            .purpose
+            .or(stage.original.get_str("purpose").as_deref())
+        {
+            note.set_str("purpose", purpose);
+        }
+        if let Some(prev) = &stage.supersedes {
+            note.set_str("supersedes", prev.clone());
+        }
+        let preview = Note::parse(&note.render()?)?;
+        let hash = canonical_note_hash(&preview.raw, &preview.body)?;
+        note.set_str("hash", hash.clone());
+        let filename = unique_filename(
+            &self.config.vault_root,
+            stage.namespace,
+            &today_utc(),
+            &slugify(&stage.title),
+            1,
+        )?;
+        let relative = note_relative_path(stage.namespace, &filename)?;
+        write_note(&self.config.vault_root, &relative, &note)?;
+        let indexed = indexed_from_note(&note, &relative.to_string_lossy(), &id)?;
+        Ok(StagedNote {
+            id,
+            hash,
+            trust,
+            valid_from: now,
+            supersedes: stage.supersedes,
+            indexed,
+        })
     }
 
     pub fn conflicts(&self) -> Result<Vec<(String, String)>> {
@@ -3163,6 +3294,28 @@ fn fallback_id(relative: &Path) -> String {
     format!("path-{}", &digest.to_hex()[..26])
 }
 
+struct SplitStage<'a> {
+    principal: &'a Principal,
+    original: &'a Note,
+    namespace: &'a str,
+    origin: OriginKind,
+    title: String,
+    body: String,
+    summary: Option<String>,
+    purpose: Option<&'a str>,
+    supersedes: Option<String>,
+    expected_hash: Option<String>,
+}
+
+struct StagedNote {
+    id: String,
+    hash: String,
+    trust: TrustLevel,
+    valid_from: String,
+    supersedes: Option<String>,
+    indexed: crate::index::IndexedNote,
+}
+
 struct DeltaSlice<'a> {
     min_trust: &'a str,
     limit: usize,
@@ -3172,58 +3325,63 @@ struct DeltaSlice<'a> {
 }
 
 fn change_visible(principal: &Principal, entry: &crate::audit::AuditEntry) -> bool {
+    if matches!(entry.op.as_str(), "retract" | "revoke" | "supersede") {
+        return true;
+    }
     if principal.has(Capability::Promote) {
         return true;
     }
     entry.trust_level != TrustLevel::Quarantined.as_str()
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct EpochFile {
-    id: String,
-    seq: u64,
+fn full_resync_required() -> serde_json::Value {
+    serde_json::json!({
+        "full_resync_required": true,
+        "changes": [],
+        "has_more": false,
+    })
 }
 
-fn epoch_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("epoch.json")
+fn encode_change_cursor(seq: u64, hash: &str) -> String {
+    let raw = format!("{seq}\n{hash}");
+    raw.as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
-fn new_epoch_id() -> Result<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|err| Error::Message(err.to_string()))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-fn persist_epoch(data_dir: &Path, id: &str, seq: u64) -> Result<()> {
-    let path = epoch_path(data_dir);
-    fs::write(
-        &path,
-        serde_json::to_vec_pretty(&EpochFile {
-            id: id.to_string(),
-            seq,
-        })?,
-    )?;
-    crate::fsutil::set_private(&path)?;
-    Ok(())
-}
-
-fn rotate_epoch(data_dir: &Path, seq: u64) -> Result<String> {
-    let id = new_epoch_id()?;
-    persist_epoch(data_dir, &id, seq)?;
-    Ok(id)
-}
-
-fn load_or_rotate_epoch(data_dir: &Path, last_seq: u64) -> Result<String> {
-    let path = epoch_path(data_dir);
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(file) = serde_json::from_str::<EpochFile>(&raw) {
-            if last_seq >= file.seq {
-                persist_epoch(data_dir, &file.id, last_seq)?;
-                return Ok(file.id);
-            }
-        }
+fn decode_change_cursor(cursor: Option<&str>) -> Result<Option<(u64, String)>> {
+    let Some(cursor) = cursor.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if !cursor.len().is_multiple_of(2) || !cursor.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Message("invalid cursor".into()));
     }
-    rotate_epoch(data_dir, last_seq)
+    let mut bytes = Vec::with_capacity(cursor.len() / 2);
+    for chunk in cursor.as_bytes().chunks(2) {
+        let hex =
+            std::str::from_utf8(chunk).map_err(|_| Error::Message("invalid cursor".into()))?;
+        bytes.push(
+            u8::from_str_radix(hex, 16).map_err(|_| Error::Message("invalid cursor".into()))?,
+        );
+    }
+    let raw = String::from_utf8(bytes).map_err(|_| Error::Message("invalid cursor".into()))?;
+    let (seq, hash) = raw
+        .split_once('\n')
+        .ok_or_else(|| Error::Message("invalid cursor".into()))?;
+    let seq = seq
+        .parse::<u64>()
+        .map_err(|_| Error::Message("invalid cursor".into()))?;
+    Ok(Some((seq, hash.to_string())))
+}
+
+fn migrate_legacy_snapshots(data_dir: &Path) -> Result<()> {
+    let path = data_dir.join("rules_versions.json");
+    if path.exists() {
+        let migrated = data_dir.join("rules_versions.json.migrated");
+        fs::rename(&path, migrated)?;
+    }
+    Ok(())
 }
 
 fn pack_tags_match(

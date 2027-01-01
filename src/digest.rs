@@ -36,7 +36,6 @@ pub struct DigestRequest<'a> {
     /// Reserved for a later size-cap pager. Accepted so clients can round-trip
     /// `next_cursor` once that hotfix lands; ignored until then.
     pub cursor: Option<&'a str>,
-    pub epoch: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

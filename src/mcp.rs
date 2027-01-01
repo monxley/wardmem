@@ -160,14 +160,12 @@ struct DigestArgs {
     mode: Option<String>,
     cursor: Option<String>,
     fields: Option<String>,
-    epoch: Option<String>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 struct ChangesArgs {
     namespace: Option<String>,
-    cursor: Option<u64>,
+    cursor: Option<String>,
     limit: Option<usize>,
-    epoch: Option<String>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 struct SearchArgs {
@@ -281,11 +279,7 @@ impl WardmemServer {
         let principal = self.principal_for(&ctx).await?;
         let cap = self.result_cap();
         let request_id = request_id_json(&ctx.id);
-        if args.if_version.is_some()
-            || args.since_version.is_some()
-            || args.mode.is_some()
-            || args.epoch.is_some()
-        {
+        if args.if_version.is_some() || args.since_version.is_some() || args.mode.is_some() {
             let mut value = match self.store.lock().await.active_rules_digest_with(
                 &principal,
                 crate::digest::DigestRequest {
@@ -296,7 +290,6 @@ impl WardmemServer {
                     since_version: args.since_version.as_deref(),
                     mode: args.mode.as_deref(),
                     cursor: args.cursor.as_deref(),
-                    epoch: args.epoch.as_deref(),
                 },
             ) {
                 Ok(value) => value,
@@ -379,12 +372,11 @@ impl WardmemServer {
         let cap = self.result_cap();
         let value = {
             let store = self.store.lock().await;
-            store.changes_since_with(
+            store.changes_since(
                 &principal,
-                args.cursor,
+                args.cursor.as_deref(),
                 args.namespace.as_deref(),
                 args.limit,
-                args.epoch.as_deref(),
             )
         };
         match value {

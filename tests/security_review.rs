@@ -113,9 +113,12 @@ fn not_modified_does_not_rewrite_snapshots() {
         .write(draft_write("rules", "first", "marker one"))
         .unwrap();
     let version = digest(&env)["rules_version"].as_str().unwrap().to_string();
+    let id = digest(&env)["rules"][0]["id"].as_str().unwrap().to_string();
     let before: i64 = rusqlite::Connection::open(env.store.index_path())
         .unwrap()
-        .query_row("SELECT COUNT(*) FROM rules_snapshots", [], |row| row.get(0))
+        .query_row("SELECT COUNT(*) FROM accesses WHERE id=?1", [&id], |row| {
+            row.get(0)
+        })
         .unwrap();
     let warm = env
         .store
@@ -131,7 +134,9 @@ fn not_modified_does_not_rewrite_snapshots() {
     assert_eq!(warm["not_modified"], true);
     let after: i64 = rusqlite::Connection::open(env.store.index_path())
         .unwrap()
-        .query_row("SELECT COUNT(*) FROM rules_snapshots", [], |row| row.get(0))
+        .query_row("SELECT COUNT(*) FROM accesses WHERE id=?1", [&id], |row| {
+            row.get(0)
+        })
         .unwrap();
     assert_eq!(before, after);
 }
@@ -286,7 +291,7 @@ fn changes_since_future_cursor_requires_resync() {
         .unwrap();
     let page = env
         .store
-        .changes_since(&reader(), Some(9_999), Some("rules"), None)
+        .changes_since(&reader(), Some("ffff"), Some("rules"), None)
         .unwrap();
     assert_eq!(page["full_resync_required"], true);
     assert_eq!(page["changes"].as_array().unwrap().len(), 0);
@@ -300,7 +305,7 @@ fn changes_since_epoch_mismatch_requires_resync() {
         .unwrap();
     let page = env
         .store
-        .changes_since_with(&reader(), None, Some("rules"), None, Some("deadbeef"))
+        .changes_since(&reader(), Some("deadbeef"), Some("rules"), None)
         .unwrap();
     assert_eq!(page["full_resync_required"], true);
 }
@@ -425,4 +430,180 @@ fn split_note_inherits_origin_and_rolls_back() {
         .get(report["atom_ids"][0].as_str().unwrap())
         .unwrap();
     assert_eq!(atom.origin_kind(), OriginKind::Agent);
+}
+
+#[test]
+fn agent_sees_retract_tombstone_in_changes_since() {
+    let mut env = TestEnv::new();
+    let owner = Principal::local_owner();
+    let written = env
+        .store
+        .write_verified(&owner, draft_write("rules", "rule", "keep me"))
+        .unwrap();
+    let before = env
+        .store
+        .changes_since(&agent(), None, Some("rules"), None)
+        .unwrap();
+    assert!(before["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["id"] == written.id));
+    env.store.retract(&owner, &written.id, "gone").unwrap();
+    let after = env
+        .store
+        .changes_since(
+            &agent(),
+            before["next_cursor"].as_str(),
+            Some("rules"),
+            None,
+        )
+        .unwrap();
+    let retract = after["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["op"] == "retract" && item["id"] == written.id)
+        .expect("agent must see retract");
+    assert!(retract.get("title").is_none());
+    assert!(retract.get("author").is_none());
+    assert!(retract.get("purpose").is_none());
+    assert!(retract.get("seq").is_none());
+}
+
+#[test]
+fn backup_restore_then_more_writes_requires_resync() {
+    let mut env = TestEnv::new();
+    for i in 0..3 {
+        env.store
+            .write(draft_write("rules", &format!("n{i}"), "marker"))
+            .unwrap();
+    }
+    let audit = std::fs::read(env.store.audit_path()).unwrap();
+    env.store
+        .write(draft_write("rules", "later", "marker"))
+        .unwrap();
+    env.store
+        .write(draft_write("rules", "later-2", "marker"))
+        .unwrap();
+    let page = env
+        .store
+        .changes_since(&reader(), None, Some("rules"), None)
+        .unwrap();
+    let cursor = page["next_cursor"].as_str().unwrap().to_string();
+    std::fs::write(env.store.audit_path(), &audit).unwrap();
+    let vault = env.vault.clone();
+    let data = env.data.clone();
+    env.store = wardmem::store::MemoryStore::open(wardmem::store::StoreConfig {
+        vault_root: vault,
+        data_dir: data,
+    })
+    .unwrap();
+    env.store.reindex().unwrap();
+    for i in 0..3 {
+        env.store
+            .write(draft_write("rules", &format!("restored-{i}"), "other"))
+            .unwrap();
+    }
+    let resumed = env
+        .store
+        .changes_since(&reader(), Some(&cursor), Some("rules"), None)
+        .unwrap();
+    assert_eq!(resumed["full_resync_required"], true);
+}
+
+#[test]
+fn forged_missing_and_large_cursors_are_indistinguishable() {
+    let mut env = TestEnv::new();
+    env.store
+        .write(draft_write("rules", "first", "marker"))
+        .unwrap();
+    let forged = env
+        .store
+        .changes_since(&reader(), Some("00"), Some("rules"), None)
+        .unwrap();
+    let missing = env
+        .store
+        .changes_since(
+            &reader(),
+            Some("39390a626c616b65333a00"),
+            Some("rules"),
+            None,
+        )
+        .unwrap();
+    let huge = env
+        .store
+        .changes_since(&reader(), Some(&"ab".repeat(40)), Some("rules"), None)
+        .unwrap();
+    assert_eq!(forged, missing);
+    assert_eq!(missing, huge);
+    assert_eq!(forged["full_resync_required"], true);
+}
+
+#[test]
+fn change_cursor_is_not_a_plain_global_seq() {
+    let mut env = TestEnv::new();
+    env.store
+        .write(draft_write("rules", "first", "marker"))
+        .unwrap();
+    let page = env
+        .store
+        .changes_since(&reader(), None, Some("rules"), None)
+        .unwrap();
+    let cursor = page["next_cursor"].as_str().unwrap();
+    assert!(cursor.parse::<u64>().is_err());
+    assert!(page["changes"][0].get("seq").is_none());
+}
+
+#[test]
+fn split_note_injected_failure_leaves_no_atoms() {
+    let mut env = TestEnv::new();
+    let owner = Principal::local_owner();
+    let original = env
+        .store
+        .write_verified(
+            &owner,
+            draft_write(
+                "rules",
+                "long",
+                "First atomic fact.\n\nSecond atomic fact.\n\nThird atomic fact.",
+            ),
+        )
+        .unwrap();
+    env.store.set_split_fail_after_atom(Some(1));
+    let err = env
+        .store
+        .split_note(&owner, &original.id, Some("split"))
+        .unwrap_err();
+    assert!(err.to_string().contains("injected split failure"));
+    let indexed = env.store.indexed_notes().unwrap();
+    assert_eq!(indexed.len(), 1);
+    let changes = env
+        .store
+        .changes_since(&reader(), None, Some("rules"), None)
+        .unwrap();
+    assert_eq!(changes["changes"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn orchestrator_without_promote_can_split() {
+    let mut env = TestEnv::new();
+    let writer = Principal {
+        role: Role::Orchestrator,
+        client_id: "writer".into(),
+        namespaces: vec!["rules".into()],
+        capabilities: vec![Capability::Read, Capability::WriteVerified],
+    };
+    let original = env
+        .store
+        .write_verified(
+            &writer,
+            draft_write("rules", "long", "First atomic fact.\n\nSecond atomic fact."),
+        )
+        .unwrap();
+    let report = env
+        .store
+        .split_note(&writer, &original.id, Some("split"))
+        .unwrap();
+    assert_eq!(report["atom_ids"].as_array().unwrap().len(), 2);
 }

@@ -159,6 +159,20 @@ impl AuditLog {
         Ok(self.refresh_tail()?.seq)
     }
 
+    pub fn entry_by_seq(&self, seq: u64) -> Result<Option<AuditEntry>> {
+        let _lock = FileLock::exclusive(&self.lock_path())?;
+        if seq == 0 {
+            return Ok(None);
+        }
+        let last = self.refresh_tail()?.seq;
+        if seq > last {
+            return Ok(None);
+        }
+        Ok(read_all_unlocked(&self.path)?
+            .into_iter()
+            .find(|entry| entry.seq == seq))
+    }
+
     pub fn append(&self, draft: AuditAppend<'_>) -> Result<AuditEntry> {
         let _lock = FileLock::exclusive(&self.lock_path())?;
         let tail = self.refresh_tail()?;

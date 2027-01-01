@@ -781,31 +781,44 @@ impl Index {
         version: &str,
         snapshot: &crate::digest::VersionSnapshot,
     ) -> Result<()> {
-        if self.snapshot_exists(version)? {
-            return Ok(());
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| {
+            if self.snapshot_exists(version)? {
+                return Ok(());
+            }
+            let stamp: i64 = self.conn.query_row(
+                "SELECT COALESCE(MAX(stamp), 0) + 1 FROM rules_snapshots WHERE namespace=?1",
+                params![snapshot.namespace],
+                |row| row.get(0),
+            )?;
+            self.conn.execute(
+                "INSERT OR IGNORE INTO rules_snapshots (version, namespace, stamp, payload) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    version,
+                    snapshot.namespace,
+                    stamp,
+                    serde_json::to_string(snapshot)?
+                ],
+            )?;
+            let keep = crate::digest::SNAPSHOT_KEEP_PER_NAMESPACE as i64;
+            self.conn.execute(
+                "DELETE FROM rules_snapshots WHERE namespace=?1 AND stamp <= (
+                    SELECT COALESCE(MAX(stamp), 0) - ?2 FROM rules_snapshots WHERE namespace=?1
+                )",
+                params![snapshot.namespace, keep],
+            )?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
         }
-        let stamp: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(stamp), 0) + 1 FROM rules_snapshots WHERE namespace=?1",
-            params![snapshot.namespace],
-            |row| row.get(0),
-        )?;
-        self.conn.execute(
-            "INSERT INTO rules_snapshots (version, namespace, stamp, payload) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                version,
-                snapshot.namespace,
-                stamp,
-                serde_json::to_string(snapshot)?
-            ],
-        )?;
-        let keep = crate::digest::SNAPSHOT_KEEP_PER_NAMESPACE as i64;
-        self.conn.execute(
-            "DELETE FROM rules_snapshots WHERE namespace=?1 AND stamp <= (
-                SELECT COALESCE(MAX(stamp), 0) - ?2 FROM rules_snapshots WHERE namespace=?1
-            )",
-            params![snapshot.namespace, keep],
-        )?;
-        Ok(())
     }
 
     pub fn snapshot_count(&self, namespace: &str) -> Result<u64> {
