@@ -1,11 +1,68 @@
 # Changelog
 
-## 0.7.0
+## [0.7.0] - 2027-01-02
 
-- **Breaking change** — Stdio without a token now starts as Agent scoped to `default`. Use `memory_propose` for reviewed writes. Trusted local administrators can opt into Owner with `--owner`, `--trust-local-owner` or `--stdio-role owner`. This prints a warning to stderr.
-- Added Owner, Orchestrator, Agent, External Agent and Auditor. Use `--stdio-role` for any role. `WARDMEM_STDIO_ROLE` accepts only `agent`, `external_agent` and `auditor`. Set namespaces with repeated `--stdio-namespace` or `WARDMEM_STDIO_NAMESPACES`. External agents require named namespaces and have a default limit of 30 quarantined writes and 60 search, change or history requests per minute.
-- Retrying a conflicting active write now returns the original note.
-- Added `--role` to token creation and rotation. Existing tokens retain their capabilities with an inferred role. See the [migration guide](docs/ROLES.md) before upgrading automated writers.
+Security-hardening release: unauthenticated stdio is Agent, five explicit roles, and fail-closed elevation.
+
+### BREAKING
+
+- No-token stdio now runs as **Agent** on namespace `default`. In v0.6.x the same session was the local owner.
+- `WARDMEM_STDIO_ROLE` cannot grant `owner` or `orchestrator`. Those roles require CLI flags (`--owner`, `--trust-local-owner`, `--stdio-role owner`, or `--stdio-role orchestrator`).
+- Legacy `tokens.json` entries without `role` get a role derived from their capabilities:
+  - `promote` + `write_verified` + namespace `*` → Owner
+  - `promote` or `write_verified` → Orchestrator
+  - `propose` → Agent
+  - otherwise → Auditor
+
+  This can narrow rights. For example, a token with `read` + `propose` becomes Agent, and its proposals go to `PROPOSED` instead of `ACTIVE`.
+
+### Migration
+
+Keep previous automated-writer behaviour by issuing an Orchestrator token with the same namespaces and without `promote`:
+
+```bash
+wardmem token rotate --data-dir ./data --client-id writer \
+  --namespace notes --role orchestrator \
+  --capability read --capability propose --capability write_verified
+```
+
+Equivalent stored grant after rotation (plaintext tokens are never written to disk):
+
+```json
+{
+  "role": "orchestrator",
+  "client_id": "writer",
+  "namespaces": ["notes"],
+  "capabilities": ["read", "propose", "write_verified"]
+}
+```
+
+Opt into Owner for a trusted local stdio session:
+
+```bash
+wardmem serve --vault ./vault --data-dir ./data --transport stdio --owner
+```
+
+`--owner` prints `WARNING: unauthenticated stdio is running with Owner privileges` on stderr.
+
+Widen or replace the default Agent namespace list with `--stdio-namespace` (repeatable) or `WARDMEM_STDIO_NAMESPACES`:
+
+```bash
+wardmem serve --vault ./vault --data-dir ./data --transport stdio --stdio-namespace foo
+```
+
+See [`docs/ROLES.md`](docs/ROLES.md) before upgrading automated writers.
+
+### Other changes
+
+- Add five roles: Owner, Orchestrator, Agent, External Agent, and Auditor. `--stdio-role` accepts any role. `WARDMEM_STDIO_ROLE` accepts only `agent`, `external_agent`, and `auditor`.
+- Document the permission matrix and token migration in [`docs/ROLES.md`](docs/ROLES.md).
+- External Agent sessions require named namespaces and default to 30 quarantined writes and 60 search, change, or history requests per minute.
+- Retrying a conflicting active write now returns the original note (idempotency fix).
+- `memory_propose` and `memory_write` ignore `force_trust` unless the forced level is `quarantined`.
+- Add `--role` to `token add` and `token rotate`.
+
+The crate version is `0.7.0`, matching the `v0.7.0` git tag. `wardmem --version` reports `wardmem 0.7.0`.
 
 ## 0.6.1
 
