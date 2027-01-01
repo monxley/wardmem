@@ -9,13 +9,13 @@
     "id": "1513283679"
   },
   "websiteUrl": "https://github.com/monxley/wardmem",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "packages": [
     {
       "registryType": "cargo",
       "registryBaseUrl": "https://crates.io",
       "identifier": "wardmem",
-      "version": "0.7.1",
+      "version": "0.8.0",
       "transport": {
         "type": "stdio"
       },

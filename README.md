@@ -16,7 +16,7 @@ Install a release binary and check it against `SHA256SUMS`, or build the default
 ```bash
 # Linux x86_64. Other assets: wardmem-linux-x86_64-musl, wardmem-linux-aarch64,
 # wardmem-macos-arm64, wardmem-macos-x86_64, wardmem-windows-x86_64.exe
-tag=v0.7.0
+tag=v0.8.0
 asset=wardmem-linux-x86_64
 curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/${asset}"
 curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/SHA256SUMS"
@@ -31,7 +31,7 @@ cargo install wardmem --locked
 
 `cargo install wardmem --locked` builds **core** only: local vault, stdio and loopback HTTP MCP, roles/ACL, quarantine, audit log, and FTS search. GitHub Release binaries are built with `--all-features`. From git (Rust 1.89+): `cargo install --git https://github.com/monxley/wardmem --locked`.
 
-`wardmem --version` reports `wardmem 0.7.1`.
+`wardmem --version` reports `wardmem 0.8.0`.
 
 Point your MCP client (Cline or any client that uses an `mcpServers` block) at stdio:
 
@@ -80,7 +80,7 @@ A successful verify prints `ok entries=… head_hash=blake3:…`.
 
 ![wardmem demo: write, search, secret rejected, owner injection stored with a warning, untrusted note quarantined, audit chain verified](docs/assets/wardmem-demo.gif)
 
-The recording is a live run of the `wardmem 0.6.1` release binary over MCP stdio. An owner paste that matches an injection heuristic is stored as `verified` with warning `SG-INJ-001`. The same class of untrusted write is quarantined when the origin is `web`.
+The recording is a live MCP stdio demo: write, search, secret rejection, an owner injection stored with a warning, an untrusted note quarantined, and the audit chain verified. An owner paste that matches an injection heuristic is stored as `verified` with warning `SG-INJ-001`. The same class of untrusted write is quarantined when the origin is `web`.
 
 ## Advanced
 
@@ -116,7 +116,7 @@ A loopback HTTP deployment with Bearer tokens and roles needs **core only**. Add
 
 ### Other install notes
 
-macOS: use `wardmem-macos-arm64` or `wardmem-macos-x86_64` and `shasum -a 256 -c -`. Windows: download `wardmem-windows-x86_64.exe` and compare `(Get-FileHash …).Hash` with `SHA256SUMS`. `wardmem --version` reports `wardmem 0.7.0`.
+macOS: use `wardmem-macos-arm64` or `wardmem-macos-x86_64` and `shasum -a 256 -c -`. Windows: download `wardmem-windows-x86_64.exe` and compare `(Get-FileHash …).Hash` with `SHA256SUMS`. `wardmem --version` reports `wardmem 0.8.0`.
 
 ## Why wardmem
 
@@ -140,6 +140,8 @@ macOS: use `wardmem-macos-arm64` or `wardmem-macos-x86_64` and `shasum -a 256 -c
 wardmem keeps agent memory as plain files on the local machine, records who wrote what, and holds untrusted writes until an Owner or Orchestrator promotes them.
 
 ## Status
+
+**v0.8.0** splits the default install to **core** and adds digest delta sync, a hard-rule core, a budgeted `memory_pack`, and `split_note`. `changes_since` cursors are opaque audit entry hashes. See [`docs/TOKEN_ECONOMY.md`](docs/TOKEN_ECONOMY.md).
 
 **v0.7.1** caps MCP tool results and pages large lists so hosts that drop oversized payloads still deliver rules. Agents must follow `next_cursor` until it is absent. An empty or absent result is not proof that no rules exist. See [paging for agents](docs/MCP-PAGING.md).
 
@@ -249,7 +251,7 @@ For a trusted Owner session, append `--owner` to `args`. The server warns on std
 
 `active_rules_digest` requires a namespace. It returns active rules ordered by pin, highest integer `priority:N` tag (default 0), recording time, then ID. `rules_version` covers the whole matching slice. Minimum trust defaults to `agent_draft`, as in search. Each page holds at most 50 rules by default (`limit` 1–200) and never exceeds the MCP result-size cap. Follow `next_cursor` until it is absent. Optional `if_version` returns `not_modified` when the slice is unchanged. Optional `since_version` returns added or changed bodies plus superseded, retracted, and revoked ids. `mode: "core"` returns the hard-rule core. See [`docs/TOKEN_ECONOMY.md`](docs/TOKEN_ECONOMY.md).
 
-`changes_since` accepts an optional namespace and a cursor (default 0). Pass back `next_cursor` for the same scope. It advances only to the last visible change. Both tools clamp `limit` to 1–200 and default to 50. The size cap can return fewer items than `limit`; keep paging while `has_more` is true or `next_cursor` is present.
+`changes_since` accepts an optional namespace and an opaque cursor (the previous `next_cursor`, an audit entry hash). Pass back `next_cursor` for the same scope. It advances only to the last visible change. A missing, invisible, or forged cursor returns `full_resync_required`. Both tools clamp `limit` to 1–200 and default to 50. The size cap can return fewer items than `limit`; keep paging while `has_more` is true or `next_cursor` is present.
 
 Paging details for agents: [`docs/MCP-PAGING.md`](docs/MCP-PAGING.md).
 
@@ -299,7 +301,7 @@ Override the directory with `--config-dir` or `WARDMEM_CONFIG_DIR`, and the prof
 
 ## Earlier live transcripts
 
-The header GIF is the v0.6.1 demo. Older throwaway-stand transcripts remain in `docs/assets/`:
+The header GIF is the stdio demo above. Older throwaway-stand transcripts remain in `docs/assets/`:
 
 - v0.5.0: [`docs/assets/wardmem-v050-live-demo.txt`](docs/assets/wardmem-v050-live-demo.txt)
 - v0.4.0: [`docs/assets/wardmem-v040-live-demo.txt`](docs/assets/wardmem-v040-live-demo.txt)
@@ -434,7 +436,7 @@ cargo run --locked --example bench -- 10000
 - Anomaly scores, KL drift, and SimHash distances are classical heuristics. Empty or tiny namespaces stay on a conservative untrusted prior until at least two baseline samples exist.
 - Published smoke numbers in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) include a 10,000-note write of 116015 ms on the machine used for that run. Search stayed well under 1 ms in the same table. Treat those figures as one-run measurements.
 - `cargo install wardmem --locked` builds the default `core` feature set. Release binaries ship with `--all-features`.
-- The install commands target the `v0.7.0` release assets.
+- The install commands target the `v0.8.0` release assets.
 
 ## Layout
 

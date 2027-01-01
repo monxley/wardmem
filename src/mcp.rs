@@ -376,7 +376,7 @@ impl WardmemServer {
     }
 
     #[tool(
-        description = "List visible audit changes after cursor (default 0). Results are paged to stay under the MCP result-size cap. Follow next_cursor until has_more is false. An empty or absent result is not proof that no changes exist. Limit defaults to 50 (1-200).",
+        description = "List visible audit changes after an opaque cursor (the previous next_cursor, an audit entry hash). Results are paged to stay under the MCP result-size cap. Follow next_cursor until has_more is false. An empty or absent result is not proof that no changes exist. A missing, invisible, or forged cursor returns full_resync_required. Limit defaults to 50 (1-200).",
         annotations(read_only_hint = true)
     )]
     async fn changes_since(
