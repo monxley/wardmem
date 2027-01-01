@@ -4,10 +4,10 @@ Agents pay for every rule body they load at start. This document describes the
 0.8.0 startup path: keep a `rules_version`, fetch a hard-rule core, pack only
 what the current task needs, and apply deltas on later starts.
 
-Pagination, a server-side response size cap, and compact `fields=summary` mode
-are a separate 0.7.1 hotfix. Delta and core responses already include
-`truncated` and `next_cursor` so a later pager can wrap them without changing
-the membership protocol.
+MCP responses stay under the 0.7.1 result-size cap. Delta, core, and
+`changes_since` pages set `truncated` and `next_cursor` when more items remain.
+Follow `next_cursor` until it is absent. An empty page is not proof that no
+rules or changes exist.
 
 ## Tokenizer
 

@@ -989,3 +989,67 @@ fn property_wire_cap_holds_for_meta_fields_and_string_ids() {
     );
     assert!(wire_len(&line) <= 2048, "{}", wire_len(&line));
 }
+
+#[test]
+fn large_delta_pages_under_cap_without_loss() {
+    let tmp = TempDir::new().unwrap();
+    let mut client = spawn(&tmp, &["--mcp-max-result-bytes", "2048"], &[]);
+    let mut ids = Vec::new();
+    for i in 0..8 {
+        ids.push(write_rule(
+            &mut client,
+            "rules",
+            &format!("rule {i}"),
+            &format!("body {i} {}", "z".repeat(120)),
+            &[],
+        ));
+    }
+    let first = client.call(
+        "active_rules_digest",
+        json!({"namespace": "rules", "limit": 50, "since_version": "blake3:missing"}),
+    );
+    let version = first["rules_version"].as_str().unwrap().to_string();
+    for (i, id) in ids.iter().enumerate() {
+        client.call(
+            "memory_write",
+            json!({
+                "namespace": "rules",
+                "title": format!("rule {i} updated"),
+                "body": format!("changed {i} {}", "q".repeat(160)),
+                "origin_kind": "agent",
+                "supersedes": id,
+            }),
+        );
+    }
+    let mut cursor = None;
+    let mut seen = BTreeSet::new();
+    let mut pages = 0;
+    loop {
+        let mut args = json!({
+            "namespace": "rules",
+            "since_version": version,
+            "limit": 50,
+        });
+        if let Some(cursor) = &cursor {
+            args["cursor"] = json!(cursor);
+        }
+        let (text, line) = client.call_wire("active_rules_digest", args);
+        assert!(wire_len(&line) <= 2048, "{}", wire_len(&line));
+        let page: Value = serde_json::from_str(&text).unwrap();
+        pages += 1;
+        for key in ["added", "changed"] {
+            if let Some(items) = page[key].as_array() {
+                for item in items {
+                    seen.insert(item["id"].as_str().unwrap().to_string());
+                }
+            }
+        }
+        if page["next_cursor"].is_null() || page["next_cursor"].as_str() == Some("") {
+            break;
+        }
+        cursor = page["next_cursor"].as_str().map(ToOwned::to_owned);
+        assert!(pages < 40, "delta paging did not terminate");
+    }
+    assert!(pages > 1, "expected a large delta to page");
+    assert_eq!(seen.len(), 8);
+}

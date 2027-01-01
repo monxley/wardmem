@@ -1272,6 +1272,7 @@ impl MemoryStore {
                     "id": entry.id,
                     "namespace": entry.namespace,
                     "recorded_at": entry.ts,
+                    "cursor": entry.entry_hash,
                 }));
                 continue;
             }
@@ -1282,6 +1283,7 @@ impl MemoryStore {
             let n = note.as_ref();
             changes.push(json!({
                 "op": entry.op, "id": entry.id, "namespace": entry.namespace,
+                "cursor": entry.entry_hash,
                 "title": n.map(|v| &v.title),
                 "recorded_at": n.and_then(|v| v.recorded_at.as_ref()).unwrap_or(&entry.ts),
                 "hash": entry.content_hash, "trust_level": entry.trust_level,

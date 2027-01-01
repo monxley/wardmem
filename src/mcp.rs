@@ -298,8 +298,22 @@ impl WardmemServer {
                 }
             };
             self.attach_stdio_hint(&principal, &args.namespace, &mut value);
-            enforce_cap(&mut value, cap, &request_id);
-            return self.ok_capped(value, &ctx);
+            let page_limit = args.limit.unwrap_or(50).clamp(1, 200);
+            match page_digest_payload(value, args.cursor.as_deref(), page_limit, cap, &request_id) {
+                Ok(page) => return self.ok_capped(page, &ctx),
+                Err(PageCursorError::Stale) => {
+                    return self.ok_capped(
+                        stale_cursor_payload(
+                            None,
+                            "rules changed since this cursor was issued; restart from the first page",
+                        ),
+                        &ctx,
+                    );
+                }
+                Err(PageCursorError::Invalid) => {
+                    return tool_store_error(Error::Message("invalid cursor".to_string()));
+                }
+            }
         }
         let snapshot = {
             let store = self.store.lock().await;
@@ -307,7 +321,7 @@ impl WardmemServer {
         };
         let (rules_version, total_active, mut rules) = match snapshot {
             Ok(value) => value,
-            Err(err) => return tool_store_error(err),
+            Err(err) => return self.tool_error_with_hint(&principal, Some(&args.namespace), err),
         };
         if summary_fields_requested(args.fields.as_deref()) {
             rules = rules.iter().map(compact_rule).collect();
@@ -356,6 +370,8 @@ impl WardmemServer {
                 request_id: &request_id,
             },
         );
+        let mut page = page;
+        self.attach_stdio_hint(&principal, &args.namespace, &mut page);
         self.ok_capped(page, &ctx)
     }
 
@@ -1612,6 +1628,136 @@ enum PageCursorError {
     Stale,
 }
 
+fn page_digest_payload(
+    mut value: Value,
+    cursor: Option<&str>,
+    limit: usize,
+    cap: usize,
+    request_id: &Value,
+) -> Result<Value, PageCursorError> {
+    if value.get("not_modified") == Some(&json!(true)) {
+        enforce_cap(&mut value, cap, request_id);
+        return Ok(value);
+    }
+    let version = value
+        .get("rules_version")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if let Some(rules) = value.get("rules").and_then(Value::as_array).cloned() {
+        let offset = parse_page_cursor(
+            cursor,
+            "active_rules_digest",
+            Some(&version),
+            None,
+            rules.len(),
+        )?;
+        let mut envelope = value.as_object().cloned().unwrap_or_default();
+        envelope.remove("rules");
+        envelope.remove("count");
+        return Ok(page_list(
+            envelope,
+            &rules,
+            PageSpec {
+                list_key: "rules",
+                offset,
+                max_items: limit,
+                cap,
+                tool: "active_rules_digest",
+                version: Some(&version),
+                fingerprint: None,
+                request_id,
+            },
+        ));
+    }
+    let mut items = Vec::new();
+    for key in ["superseded", "retracted", "revoked", "removed"] {
+        if let Some(ids) = value.get(key).and_then(Value::as_array) {
+            for id in ids {
+                items.push(json!({"list": key, "id": id}));
+            }
+        }
+    }
+    for key in ["added", "changed"] {
+        if let Some(rules) = value.get(key).and_then(Value::as_array) {
+            for rule in rules {
+                let mut item = rule.clone();
+                item["list"] = json!(key);
+                items.push(item);
+            }
+        }
+    }
+    if items.is_empty() {
+        enforce_cap(&mut value, cap, request_id);
+        return Ok(value);
+    }
+    let offset = parse_page_cursor(
+        cursor,
+        "active_rules_digest_delta",
+        Some(&version),
+        None,
+        items.len(),
+    )?;
+    let mut envelope = value.as_object().cloned().unwrap_or_default();
+    for key in [
+        "added",
+        "changed",
+        "superseded",
+        "retracted",
+        "revoked",
+        "removed",
+    ] {
+        envelope.insert(key.into(), json!([]));
+    }
+    let page = page_list(
+        envelope,
+        &items,
+        PageSpec {
+            list_key: "items",
+            offset,
+            max_items: limit,
+            cap,
+            tool: "active_rules_digest_delta",
+            version: Some(&version),
+            fingerprint: None,
+            request_id,
+        },
+    );
+    let mut page = page;
+    let taken = page
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(obj) = page.as_object_mut() {
+        obj.remove("items");
+        for item in taken {
+            let list = item
+                .get("list")
+                .and_then(Value::as_str)
+                .unwrap_or("added")
+                .to_string();
+            let mut item = item;
+            if let Some(map) = item.as_object_mut() {
+                map.remove("list");
+            }
+            let entry = if matches!(
+                list.as_str(),
+                "superseded" | "retracted" | "revoked" | "removed"
+            ) {
+                item.get("id").cloned().unwrap_or(item)
+            } else {
+                item
+            };
+            if let Some(arr) = obj.get_mut(&list).and_then(Value::as_array_mut) {
+                arr.push(entry);
+            }
+        }
+    }
+    enforce_cap(&mut page, cap, request_id);
+    Ok(page)
+}
+
 fn parse_page_cursor(
     raw: Option<&str>,
     tool: &str,
@@ -1665,7 +1811,11 @@ fn cap_changes_page(value: &mut Value, cap: usize, request_id: &Value) {
         }
         return;
     }
-    let original_cursor = value.get("cursor").and_then(Value::as_u64).unwrap_or(0);
+    let original_cursor = value
+        .get("cursor")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let mut kept = Vec::new();
     for change in &changes {
         let mut candidate = kept.clone();
@@ -1676,8 +1826,8 @@ fn cap_changes_page(value: &mut Value, cap: usize, request_id: &Value) {
         probe["has_more"] = json!(true);
         let next = candidate
             .last()
-            .and_then(|item| item.get("seq").and_then(Value::as_u64))
-            .unwrap_or(original_cursor);
+            .and_then(|item| item.get("cursor").and_then(Value::as_str))
+            .unwrap_or(original_cursor.as_str());
         probe["next_cursor"] = json!(next);
         probe["count"] = json!(candidate.len());
         if crate::mcp_page::wire_response_bytes(&probe, request_id) <= cap {
@@ -1695,9 +1845,9 @@ fn cap_changes_page(value: &mut Value, cap: usize, request_id: &Value) {
                     shrunk["title"] = json!(chars[..mid].iter().collect::<String>());
                     probe["changes"] = json!([shrunk.clone()]);
                     probe["next_cursor"] = json!(shrunk
-                        .get("seq")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(original_cursor));
+                        .get("cursor")
+                        .and_then(Value::as_str)
+                        .unwrap_or(original_cursor.as_str()));
                     if crate::mcp_page::wire_response_bytes(&probe, request_id) <= cap {
                         lo = mid;
                     } else {
@@ -1719,8 +1869,8 @@ fn cap_changes_page(value: &mut Value, cap: usize, request_id: &Value) {
         value["has_more"] = json!(true);
         let next = kept
             .last()
-            .and_then(|change| change.get("seq").and_then(Value::as_u64))
-            .unwrap_or(original_cursor);
+            .and_then(|change| change.get("cursor").and_then(Value::as_str))
+            .unwrap_or(original_cursor.as_str());
         value["next_cursor"] = json!(next);
     } else if value.get("truncated").is_none() {
         value["truncated"] = json!(value.get("has_more") == Some(&json!(true)));
