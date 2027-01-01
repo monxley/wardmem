@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use wardmem::acl::Principal;
+use wardmem::acl::{Capability, Principal, Role};
 use wardmem::import::{import_obsidian, ImportOptions};
 use wardmem::mcp::{generate_token, parse_bind, parse_capability, parse_guard_mode, HttpAllowlist};
 use wardmem::store::{MemoryStore, StoreConfig};
@@ -39,6 +39,21 @@ enum Command {
         export_root: Option<PathBuf>,
         #[arg(long)]
         token_env: Option<String>,
+        #[arg(
+            long,
+            visible_alias = "trust-local-owner",
+            conflicts_with = "token_env"
+        )]
+        owner: bool,
+        #[arg(long, env = "WARDMEM_STDIO_ROLE", conflicts_with = "token_env")]
+        stdio_role: Option<Role>,
+        #[arg(
+            long = "stdio-namespace",
+            env = "WARDMEM_STDIO_NAMESPACES",
+            value_delimiter = ',',
+            conflicts_with = "token_env"
+        )]
+        stdio_namespaces: Vec<String>,
         #[arg(long = "allowed-host")]
         allowed_hosts: Vec<String>,
         #[arg(long = "allowed-origin")]
@@ -264,7 +279,9 @@ enum TokenCommand {
         client_id: String,
         #[arg(long = "namespace", required = true)]
         namespaces: Vec<String>,
-        #[arg(long = "capability", required = true)]
+        #[arg(long)]
+        role: Option<Role>,
+        #[arg(long = "capability", required_unless_present = "role")]
         capabilities: Vec<String>,
         #[arg(long)]
         expires_at: Option<String>,
@@ -284,7 +301,9 @@ enum TokenCommand {
         client_id: String,
         #[arg(long = "namespace", required = true)]
         namespaces: Vec<String>,
-        #[arg(long = "capability", required = true)]
+        #[arg(long)]
+        role: Option<Role>,
+        #[arg(long = "capability", required_unless_present = "role")]
         capabilities: Vec<String>,
         #[arg(long)]
         expires_at: Option<String>,
@@ -319,6 +338,9 @@ fn run() -> wardmem::Result<ExitCode> {
             guard_mode,
             export_root,
             token_env,
+            owner,
+            stdio_role,
+            stdio_namespaces,
             allowed_hosts,
             allowed_origins,
             noise_bind,
@@ -345,7 +367,13 @@ fn run() -> wardmem::Result<ExitCode> {
             store.set_guard_mode(parse_guard_mode(&guard_mode)?);
             match transport.as_str() {
                 "stdio" => {
-                    let principal = stdio_principal(&store, token_env.as_deref())?;
+                    let principal = stdio_principal(
+                        &store,
+                        token_env.as_deref(),
+                        owner,
+                        stdio_role,
+                        stdio_namespaces,
+                    )?;
                     tokio_block(wardmem::mcp::serve_stdio_with_privacy(
                         store,
                         principal,
@@ -540,17 +568,16 @@ fn run() -> wardmem::Result<ExitCode> {
                 client_id,
                 namespaces,
                 capabilities,
+                role,
                 expires_at,
                 token_env,
             } => {
                 std::fs::create_dir_all(&data_dir)?;
                 let mut tokens = wardmem::TokenStore::open(data_dir.join("tokens.json"))?;
                 let (token, generated) = read_or_generate_token(token_env.as_deref())?;
-                let caps = capabilities
-                    .iter()
-                    .map(|cap| parse_capability(cap))
-                    .collect::<wardmem::Result<Vec<_>>>()?;
-                tokens.add_token(&token, &client_id, namespaces, caps, expires_at)?;
+                let caps = token_capabilities(role, &capabilities)?;
+                tokens
+                    .add_token_with_role(&token, &client_id, namespaces, caps, role, expires_at)?;
                 if generated {
                     println!("{token}");
                 }
@@ -570,16 +597,16 @@ fn run() -> wardmem::Result<ExitCode> {
                 client_id,
                 namespaces,
                 capabilities,
+                role,
                 expires_at,
                 token_env,
             } => {
                 let mut tokens = wardmem::TokenStore::open(data_dir.join("tokens.json"))?;
                 let (token, generated) = read_or_generate_token(token_env.as_deref())?;
-                let caps = capabilities
-                    .iter()
-                    .map(|cap| parse_capability(cap))
-                    .collect::<wardmem::Result<Vec<_>>>()?;
-                tokens.rotate_client(&client_id, &token, namespaces, caps, expires_at)?;
+                let caps = token_capabilities(role, &capabilities)?;
+                tokens.rotate_client_with_role(
+                    &client_id, &token, namespaces, caps, role, expires_at,
+                )?;
                 if generated {
                     println!("{token}");
                 }
@@ -798,12 +825,51 @@ fn open_store(vault: PathBuf, data_dir: PathBuf) -> wardmem::Result<MemoryStore>
     })
 }
 
-fn stdio_principal(store: &MemoryStore, token_env: Option<&str>) -> wardmem::Result<Principal> {
-    let Some(var) = token_env else {
-        return Ok(Principal::local_owner());
-    };
-    let token = std::env::var(var).map_err(|_| wardmem::Error::Unauthorized)?;
-    store.authenticate(&token)
+fn token_capabilities(role: Option<Role>, caps: &[String]) -> wardmem::Result<Vec<Capability>> {
+    if caps.is_empty() {
+        return role
+            .map(Role::default_capabilities)
+            .ok_or(wardmem::Error::Unauthorized);
+    }
+    caps.iter().map(|cap| parse_capability(cap)).collect()
+}
+
+fn stdio_principal(
+    store: &MemoryStore,
+    token_env: Option<&str>,
+    owner: bool,
+    role: Option<Role>,
+    mut namespaces: Vec<String>,
+) -> wardmem::Result<Principal> {
+    if let Some(var) = token_env {
+        let token = std::env::var(var).map_err(|_| wardmem::Error::Unauthorized)?;
+        return store.authenticate(&token);
+    }
+    if owner && role.is_some_and(|r| r != Role::Owner) {
+        return Err(wardmem::Error::Message(
+            "--owner conflicts with non-owner --stdio-role".into(),
+        ));
+    }
+    let role = role.unwrap_or(if owner { Role::Owner } else { Role::Agent });
+    if namespaces.is_empty() {
+        namespaces.push("*".into());
+    }
+    role.validate_namespaces(&namespaces)?;
+    for ns in &namespaces {
+        if ns != "*" {
+            wardmem::path::validate_namespace(ns)?;
+        }
+    }
+    if role == Role::Owner {
+        eprintln!("WARNING: unauthenticated stdio is running with Owner privileges");
+    }
+    let name = clap::ValueEnum::to_possible_value(&role).expect("all roles are CLI values");
+    Ok(Principal {
+        role,
+        client_id: format!("local-{}", name.get_name()),
+        namespaces,
+        capabilities: role.default_capabilities(),
+    })
 }
 
 fn read_or_generate_token(token_env: Option<&str>) -> wardmem::Result<(String, bool)> {

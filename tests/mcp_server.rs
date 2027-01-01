@@ -1,4 +1,3 @@
-use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -13,101 +12,9 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_wardmem")
 }
 
-struct StdioClient {
-    child: Child,
-    stdin: std::process::ChildStdin,
-    stdout: BufReader<std::process::ChildStdout>,
-    next_id: u64,
-}
-
-impl StdioClient {
-    fn spawn(
-        vault: &std::path::Path,
-        data: &std::path::Path,
-        export_root: &std::path::Path,
-    ) -> Self {
-        let mut child = Command::new(bin())
-            .args([
-                "serve",
-                "--vault",
-                vault.to_str().unwrap(),
-                "--data-dir",
-                data.to_str().unwrap(),
-                "--transport",
-                "stdio",
-                "--export-root",
-                export_root.to_str().unwrap(),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn stdio server");
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut client = Self {
-            child,
-            stdin,
-            stdout,
-            next_id: 1,
-        };
-        client.initialize();
-        client
-    }
-
-    fn initialize(&mut self) {
-        let _ = self.request(
-            "initialize",
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "wardmem-test", "version": "0"}
-            }),
-        );
-        self.notify("notifications/initialized", json!({}));
-    }
-
-    fn notify(&mut self, method: &str, params: Value) {
-        let msg = json!({"jsonrpc":"2.0","method": method, "params": params});
-        writeln!(self.stdin, "{msg}").unwrap();
-        self.stdin.flush().unwrap();
-    }
-
-    fn request(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        let msg = json!({"jsonrpc":"2.0","id": id, "method": method, "params": params});
-        writeln!(self.stdin, "{msg}").unwrap();
-        self.stdin.flush().unwrap();
-        loop {
-            let mut line = String::new();
-            self.stdout.read_line(&mut line).expect("read mcp line");
-            if line.trim().is_empty() {
-                continue;
-            }
-            let value: Value = serde_json::from_str(&line).expect("json rpc");
-            if value.get("id") == Some(&json!(id)) {
-                return value;
-            }
-        }
-    }
-
-    fn call(&mut self, name: &str, arguments: Value) -> Value {
-        let response = self.request("tools/call", json!({"name": name, "arguments": arguments}));
-        let text = response["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
-        serde_json::from_str(&text).unwrap_or(json!({"raw": text, "response": response}))
-    }
-}
-
-impl Drop for StdioClient {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+#[path = "common/stdio.rs"]
+mod stdio;
+use stdio::StdioClient;
 
 #[test]
 fn stdio_tools_cover_search_promote_history_verify_export_and_secrets() {
@@ -119,7 +26,7 @@ fn stdio_tools_cover_search_promote_history_verify_export_and_secrets() {
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(&export_root).unwrap();
 
-    let mut client = StdioClient::spawn(&vault, &data, &export_root);
+    let mut client = StdioClient::spawn(&vault, &data, &export_root, &["--owner"], &[]);
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().expect("tools");
     assert_eq!(tools.len(), 14);
@@ -223,6 +130,7 @@ fn stdio_tools_cover_search_promote_history_verify_export_and_secrets() {
     );
     let escaped_text = escaped.to_string();
     assert!(escaped_text.contains("path rejected") || escaped_text.contains("unauthorized"));
+    assert!(client.stderr().contains("WARNING:"));
 }
 
 fn free_port() -> u16 {
@@ -690,6 +598,8 @@ fn stdio_attribution_survives_reindex_and_filters_are_literal() {
         &tmp.path().join("vault"),
         &tmp.path().join("data"),
         tmp.path(),
+        &["--owner"],
+        &[],
     );
     for (tool, author) in [("memory_write", "alice"), ("memory_propose", "bob")] {
         let args = json!({"namespace":"rules","title":author,"body":"marker","origin_kind":"agent","author":author,"purpose":r"notes: %_\ ---","local_time":"2026-01-01T10:00"});

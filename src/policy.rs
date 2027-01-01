@@ -1,4 +1,4 @@
-use crate::acl::{Capability, Principal};
+use crate::acl::{Capability, Principal, Role};
 use crate::types::{OriginKind, TrustLevel};
 
 pub fn assign_trust(
@@ -7,7 +7,7 @@ pub fn assign_trust(
     requested_verified: bool,
     injection_or_unicode: bool,
 ) -> TrustLevel {
-    if origin.forces_quarantine() {
+    if principal.role == Role::ExternalAgent || origin.forces_quarantine() {
         return TrustLevel::Quarantined;
     }
     if requested_verified && principal.has(Capability::WriteVerified) {

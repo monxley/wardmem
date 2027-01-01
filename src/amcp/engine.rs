@@ -360,6 +360,7 @@ impl AmcpEngine {
             capabilities.push(Capability::Propose);
         }
         Principal {
+            role: crate::Role::Agent,
             client_id: "amcp-anonymous".to_string(),
             namespaces: vec![ns.to_string()],
             capabilities,

@@ -23,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use crate::acl::{Capability, Principal};
+use crate::acl::{Capability, Principal, Role};
 use crate::error::Error;
 use crate::index::SearchQuery;
 use crate::store::{MemoryStore, WriteRequest};
@@ -84,7 +84,10 @@ impl WardmemServer {
         if self.transport != TransportKind::Stdio {
             return Err(mcp_unauthorized());
         }
-        if principal.namespaces.iter().any(|ns| ns == "*") && principal.has(Capability::Promote) {
+        if principal.role == Role::Owner
+            && principal.namespaces.iter().any(|ns| ns == "*")
+            && principal.has(Capability::Promote)
+        {
             Ok(())
         } else {
             Err(mcp_unauthorized())

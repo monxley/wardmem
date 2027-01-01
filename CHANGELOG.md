@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.0
+
+- **Breaking change** — Stdio without a token now starts as Agent. Use `memory_propose` for reviewed writes. Trusted local administrators can opt into Owner with `--owner`, `--trust-local-owner`, `--stdio-role owner` or `WARDMEM_STDIO_ROLE=owner`. This prints a warning to stderr.
+- Added Owner, Orchestrator, Agent, External Agent and Auditor. Select a role with `--stdio-role` or `WARDMEM_STDIO_ROLE`. Restrict access with repeated `--stdio-namespace` or `WARDMEM_STDIO_NAMESPACES`. External agents require named namespaces and have a default limit of 30 quarantined writes per minute.
+- Added `--role` to token creation and rotation. Existing tokens retain their capabilities with an inferred role. See the [migration guide](docs/ROLES.md) before upgrading automated writers.
+
 ## 0.6.1
 
 Rule-retrieval, change-tracking, and policy-ergonomics release on top of v0.6.0.

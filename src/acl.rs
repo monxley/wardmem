@@ -28,8 +28,73 @@ impl Capability {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+#[value(rename_all = "snake_case")]
+pub enum Role {
+    Owner,
+    Orchestrator,
+    Agent,
+    ExternalAgent,
+    Auditor,
+}
+
+impl Role {
+    pub fn allows_capability(self, cap: Capability) -> bool {
+        match cap {
+            Capability::Read => true,
+            Capability::Propose => self != Self::Auditor,
+            Capability::WriteVerified | Capability::Promote => {
+                matches!(self, Self::Owner | Self::Orchestrator)
+            }
+        }
+    }
+
+    pub fn default_capabilities(self) -> Vec<Capability> {
+        [
+            Capability::Read,
+            Capability::Propose,
+            Capability::WriteVerified,
+            Capability::Promote,
+        ]
+        .into_iter()
+        .filter(|&cap| self.allows_capability(cap))
+        .collect()
+    }
+
+    pub fn validate_namespaces(self, namespaces: &[String]) -> Result<()> {
+        if self == Self::ExternalAgent
+            && (namespaces.is_empty()
+                || namespaces
+                    .iter()
+                    .any(|ns| crate::path::validate_namespace(ns).is_err()))
+        {
+            return Err(Error::Message(
+                "external_agent requires explicit non-wildcard namespaces".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn infer(caps: &[Capability], namespaces: &[String]) -> Self {
+        let promote = caps.contains(&Capability::Promote);
+        let verified = caps.contains(&Capability::WriteVerified);
+        if promote && verified && namespaces.iter().any(|ns| ns == "*") {
+            Self::Owner
+        } else if promote || verified {
+            Self::Orchestrator
+        } else if caps.contains(&Capability::Propose) {
+            Self::Agent
+        } else {
+            Self::Auditor
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Role>,
     pub token_hash: String,
     pub client_id: String,
     pub namespaces: Vec<String>,
@@ -39,6 +104,7 @@ pub struct TokenRecord {
 
 #[derive(Debug, Clone)]
 pub struct Principal {
+    pub role: Role,
     pub client_id: String,
     pub namespaces: Vec<String>,
     pub capabilities: Vec<Capability>,
@@ -47,25 +113,21 @@ pub struct Principal {
 impl Principal {
     pub fn local_owner() -> Self {
         Self {
+            role: Role::Owner,
             client_id: "local-owner".to_string(),
             namespaces: vec!["*".to_string()],
-            capabilities: vec![
-                Capability::Read,
-                Capability::Propose,
-                Capability::WriteVerified,
-                Capability::Promote,
-            ],
+            capabilities: Role::Owner.default_capabilities(),
         }
     }
 
     pub fn has(&self, capability: Capability) -> bool {
-        self.capabilities.contains(&capability)
+        self.role.allows_capability(capability) && self.capabilities.contains(&capability)
     }
 
     pub fn allows_namespace(&self, namespace: &str) -> bool {
         self.namespaces
             .iter()
-            .any(|ns| ns == "*" || ns == namespace)
+            .any(|ns| (ns == "*" && self.role != Role::ExternalAgent) || ns == namespace)
     }
 }
 
@@ -111,17 +173,36 @@ impl TokenStore {
         capabilities: Vec<Capability>,
         expires_at: Option<String>,
     ) -> Result<()> {
-        let token_hash = hash_token(plaintext);
-        self.records
-            .retain(|record| record.token_hash != token_hash);
-        self.records.push(TokenRecord {
-            token_hash,
-            client_id: client_id.to_string(),
+        self.add_token_with_role(
+            plaintext,
+            client_id,
             namespaces,
             capabilities,
+            None,
             expires_at,
-        });
-        self.persist()
+        )
+    }
+
+    pub fn add_token_with_role(
+        &mut self,
+        plaintext: &str,
+        client_id: &str,
+        namespaces: Vec<String>,
+        capabilities: Vec<Capability>,
+        role: Option<Role>,
+        expires_at: Option<String>,
+    ) -> Result<()> {
+        self.store_record(
+            TokenRecord {
+                role,
+                token_hash: hash_token(plaintext),
+                client_id: client_id.to_string(),
+                namespaces,
+                capabilities,
+                expires_at,
+            },
+            false,
+        )
     }
 
     pub fn reload(&mut self) -> Result<()> {
@@ -148,8 +229,54 @@ impl TokenStore {
         capabilities: Vec<Capability>,
         expires_at: Option<String>,
     ) -> Result<()> {
-        self.records.retain(|record| record.client_id != client_id);
-        self.add_token(plaintext, client_id, namespaces, capabilities, expires_at)
+        self.rotate_client_with_role(
+            client_id,
+            plaintext,
+            namespaces,
+            capabilities,
+            None,
+            expires_at,
+        )
+    }
+
+    pub fn rotate_client_with_role(
+        &mut self,
+        client_id: &str,
+        plaintext: &str,
+        namespaces: Vec<String>,
+        capabilities: Vec<Capability>,
+        role: Option<Role>,
+        expires_at: Option<String>,
+    ) -> Result<()> {
+        self.store_record(
+            TokenRecord {
+                role,
+                token_hash: hash_token(plaintext),
+                client_id: client_id.to_string(),
+                namespaces,
+                capabilities,
+                expires_at,
+            },
+            true,
+        )
+    }
+
+    fn store_record(&mut self, record: TokenRecord, rotate: bool) -> Result<()> {
+        if let Some(role) = record.role {
+            role.validate_namespaces(&record.namespaces)?;
+            if record
+                .capabilities
+                .iter()
+                .any(|&cap| !role.allows_capability(cap))
+            {
+                return Err(Error::Unauthorized);
+            }
+        }
+        self.records.retain(|old| {
+            old.token_hash != record.token_hash && (!rotate || old.client_id != record.client_id)
+        });
+        self.records.push(record);
+        self.persist()
     }
 
     pub fn authenticate(&self, plaintext: &str) -> Result<Principal> {
@@ -168,10 +295,21 @@ impl TokenStore {
                 return Err(Error::Unauthorized);
             }
         }
+        let role = record
+            .role
+            .unwrap_or_else(|| Role::infer(&record.capabilities, &record.namespaces));
+        role.validate_namespaces(&record.namespaces)
+            .map_err(|_| Error::Unauthorized)?;
         Ok(Principal {
+            role,
             client_id: record.client_id.clone(),
             namespaces: record.namespaces.clone(),
-            capabilities: record.capabilities.clone(),
+            capabilities: record
+                .capabilities
+                .iter()
+                .copied()
+                .filter(|&cap| role.allows_capability(cap))
+                .collect(),
         })
     }
 
