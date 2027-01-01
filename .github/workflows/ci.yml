@@ -12,8 +12,27 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked -- -D warnings
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --all-targets --locked --no-default-features --features core -- -D warnings
+      - run: cargo clippy --all-targets --locked --features sync -- -D warnings
+      - run: cargo clippy --all-targets --locked --features privacy -- -D warnings
+      - run: cargo clippy --all-targets --locked --features advanced -- -D warnings
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --locked --no-default-features --features core
       - run: cargo test --locked
+      - run: cargo test --locked --features sync
+      - run: cargo test --locked --features privacy
+      - run: cargo test --locked --features advanced
+      - run: cargo test --locked --all-features
       - run: cargo test --locked --features psd-drift
+      - run: cargo install cargo-hack --locked
+      - run: cargo hack --locked --each-feature --all-targets test
+      - name: Default build must not pull PQNoise or AMCP crypto crates
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree --locked -e normal --prefix none)"
+          if echo "$tree" | awk '{print $1}' | grep -E '^(ml-kem|snow|curve25519-dalek|x25519-dalek|ed25519-dalek|chacha20poly1305|ciborium|sha2)$'; then
+            echo "default feature set pulled optional crypto crates"
+            exit 1
+          fi
       - run: cargo build --locked
       - run: python3 contrib/wardmem_bridge_test.py

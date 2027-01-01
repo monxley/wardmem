@@ -87,7 +87,7 @@ To build from source with Git and Rust 1.89+, run
 cargo install --git https://github.com/monxley/wardmem --tag v0.7.0 --locked
 ```
 
-Check that `wardmem --version` reports `wardmem 0.7.0`.
+That git install, like `cargo install wardmem --locked`, builds the default `core` feature set: local vault, stdio MCP, roles, quarantine, audit, and FTS. GitHub Release binaries are built with `--all-features`. Check that `wardmem --version` reports `wardmem 0.7.0`.
 
 ## 3. Configure Cline
 

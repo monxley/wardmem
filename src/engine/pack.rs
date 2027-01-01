@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
 
 use super::info::{bhattacharyya_fidelity, note_distribution, SparseDist};
+#[cfg(feature = "advanced")]
 use crate::amcp::cell::seal_cell;
+#[cfg(feature = "advanced")]
 use crate::amcp::constants::CELL_SIZE;
+#[cfg(feature = "advanced")]
 use crate::amcp::messages::AmcpResponse;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -110,6 +113,7 @@ fn snippet_for(body: &str, query: &str) -> String {
 }
 
 /// True when a compact pack can be sealed into one AMCP/1 4096-byte cell.
+#[cfg(feature = "advanced")]
 pub fn packed_amcp_bytes(pack: &PackResult) -> crate::Result<usize> {
     let mut resp = AmcpResponse::status(crate::amcp::constants::STATUS_OK);
     resp.hits = pack
@@ -127,6 +131,7 @@ pub fn packed_amcp_bytes(pack: &PackResult) -> crate::Result<usize> {
     Ok(cell.len())
 }
 
+#[cfg(feature = "advanced")]
 pub fn compact_budget_fits_cell(pack: &PackResult) -> bool {
     packed_amcp_bytes(pack)
         .map(|len| len == CELL_SIZE)
@@ -166,6 +171,7 @@ mod tests {
         assert!(ids.contains(&"1"));
     }
 
+    #[cfg(feature = "advanced")]
     #[test]
     fn compact_pack_fits_amcp_cell() {
         let packed = pack_facts(
