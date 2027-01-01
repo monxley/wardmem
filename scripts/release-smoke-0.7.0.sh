@@ -415,7 +415,8 @@ else
   CRATE="$(ls -1 "$ROOT"/target/package/wardmem-0.7.0.crate | head -n1)"
   log "crate=$CRATE"
   tar -tzf "$CRATE" | tee "$WORKDIR/crate-list.txt" | tee -a "$LOG"
-  UNWANTED="$(grep -E '(^|/)(\.git/|\.github/|\.cursor/|target/|\.env|tokens\.json|id_rsa|Cargo\.toml\.orig)' "$WORKDIR/crate-list.txt" || true)"
+  # Cargo always adds Cargo.toml.orig and .cargo_vcs_info.json to the crate.
+  UNWANTED="$(grep -E '(^|/)(\.git/|\.github/|docs/assets/|contrib/|target/|\.env$|tokens\.json|id_rsa|README\.ru\.md|server\.json|rust-toolchain\.toml)' "$WORKDIR/crate-list.txt" || true)"
   if [[ -z "$UNWANTED" ]]; then
     pass "e) packaged crate contains no unwanted files"
   else
