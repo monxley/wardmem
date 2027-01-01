@@ -294,6 +294,29 @@ impl MemoryStore {
             req.purpose.as_deref(),
             req.local_time.as_deref(),
         )?;
+        if req
+            .source_ref
+            .as_deref()
+            .is_some_and(|value| value.len() > 512)
+        {
+            return Err(Error::Message(
+                "source_ref must be at most 512 bytes".to_string(),
+            ));
+        }
+        if req.author.as_deref().is_some_and(|value| value.len() > 512) {
+            return Err(Error::Message(
+                "author must be at most 512 bytes".to_string(),
+            ));
+        }
+        if req
+            .purpose
+            .as_deref()
+            .is_some_and(|value| value.len() > 512)
+        {
+            return Err(Error::Message(
+                "purpose must be at most 512 bytes".to_string(),
+            ));
+        }
         if req.write_verified {
             require(principal, Capability::WriteVerified)?;
         } else if !principal.has(Capability::Propose) && !principal.has(Capability::WriteVerified) {
@@ -722,7 +745,7 @@ impl MemoryStore {
     }
 
     pub fn get_as(&self, principal: &Principal, id: &str) -> Result<Note> {
-        require(principal, Capability::Read)?;
+        self.check_read_limit(principal)?;
         let note = self.load_note_by_id(id).map_err(|_| Error::Unauthorized)?;
         let namespace = note.namespace().unwrap_or_default();
         if !principal.allows_namespace(&namespace) {
@@ -781,16 +804,15 @@ impl MemoryStore {
         })
     }
 
-    pub fn active_rules_digest(
+    pub fn active_rules_snapshot(
         &self,
         principal: &Principal,
         namespace: &str,
         min_trust: Option<&str>,
-        limit: Option<usize>,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<(String, usize, Vec<serde_json::Value>)> {
         use serde_json::json;
         use std::cmp::Reverse;
-        require(principal, Capability::Read)?;
+        self.check_read_limit(principal)?;
         self.check_policy(principal, Some(namespace), None)?;
         let min_trust = TrustLevel::parse(min_trust.unwrap_or("agent_draft"))?;
         let query = SearchQuery {
@@ -834,7 +856,7 @@ impl MemoryStore {
         let total_active = notes.len();
         let mut hasher = blake3::Hasher::new_derive_key("wardmem.active_rules_digest.v1");
         let mut rules = Vec::new();
-        for (n, priority) in notes.into_iter().take(limit.unwrap_or(50).clamp(1, 200)) {
+        for (n, priority) in notes {
             for field in [
                 namespace,
                 &n.id,
@@ -854,9 +876,27 @@ impl MemoryStore {
                 "author": n.author, "purpose": n.purpose, "local_time": n.local_time,
             }));
         }
+        Ok((
+            format!("blake3:{}", hasher.finalize().to_hex()),
+            total_active,
+            rules,
+        ))
+    }
+
+    pub fn active_rules_digest(
+        &self,
+        principal: &Principal,
+        namespace: &str,
+        min_trust: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<serde_json::Value> {
+        use serde_json::json;
+        let (rules_version, total_active, mut rules) =
+            self.active_rules_snapshot(principal, namespace, min_trust)?;
+        rules.truncate(limit.unwrap_or(50).clamp(1, 200));
         Ok(json!({
             "namespace": namespace,
-            "rules_version": format!("blake3:{}", hasher.finalize().to_hex()),
+            "rules_version": rules_version,
             "total_active": total_active, "count": rules.len(), "rules": rules,
         }))
     }

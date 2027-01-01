@@ -70,8 +70,23 @@ impl StdioClient {
     }
 
     pub fn request(&mut self, method: &str, params: Value) -> Value {
+        let (value, _) = self.request_line(method, params);
+        value
+    }
+
+    pub fn request_line(&mut self, method: &str, params: Value) -> (Value, String) {
         let id = self.next_id;
         self.next_id += 1;
+        self.request_line_with_id(json!(id), method, params)
+    }
+
+    #[allow(dead_code)]
+    pub fn request_line_with_id(
+        &mut self,
+        id: Value,
+        method: &str,
+        params: Value,
+    ) -> (Value, String) {
         let msg = json!({"jsonrpc":"2.0","id": id, "method": method, "params": params});
         writeln!(self.stdin, "{msg}").unwrap();
         self.stdin.flush().unwrap();
@@ -81,12 +96,13 @@ impl StdioClient {
             assert!(!line.is_empty(), "unexpected EOF");
             let value: Value = serde_json::from_str(&line).expect("json rpc");
             assert_eq!(value["jsonrpc"], "2.0");
-            if value.get("id") == Some(&json!(id)) {
-                return value;
+            if value.get("id") == Some(&id) {
+                return (value, line);
             }
         }
     }
 
+    #[allow(dead_code)]
     pub fn stderr(&mut self) -> String {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
@@ -107,6 +123,42 @@ impl StdioClient {
             .unwrap_or("")
             .to_string();
         serde_json::from_str(&text).unwrap_or(json!({"raw": text, "response": response}))
+    }
+
+    #[allow(dead_code)]
+    pub fn call_text(&mut self, name: &str, arguments: Value) -> String {
+        self.call_wire(name, arguments).0
+    }
+
+    #[allow(dead_code)]
+    pub fn call_wire(&mut self, name: &str, arguments: Value) -> (String, String) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.call_wire_with_id(json!(id), name, arguments)
+    }
+
+    #[allow(dead_code)]
+    pub fn call_wire_with_id(
+        &mut self,
+        id: Value,
+        name: &str,
+        arguments: Value,
+    ) -> (String, String) {
+        let (response, line) = self.request_line_with_id(
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        );
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        (text, line)
+    }
+
+    #[allow(dead_code)]
+    pub fn list_tools(&mut self) -> Value {
+        self.request("tools/list", json!({}))
     }
 }
 

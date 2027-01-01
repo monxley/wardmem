@@ -56,7 +56,7 @@ if ($actual -ne $expected) { throw "SHA256 mismatch for $asset" }
 
 From git (Rust 1.89+): `cargo install --git https://github.com/monxley/wardmem --locked`.
 
-`wardmem --version` reports `wardmem 0.7.0`.
+`wardmem --version` reports `wardmem 0.7.1`.
 
 ## Connect your MCP client
 
@@ -130,6 +130,8 @@ A successful verify prints `ok entries=… head_hash=blake3:…`. Notes are ordi
 wardmem keeps agent memory as plain files on the local machine, records who wrote what, and holds untrusted writes until an Owner or Orchestrator promotes them.
 
 ## Status
+
+**v0.7.1** caps MCP tool results and pages large lists so hosts that drop oversized payloads still deliver rules. Agents must follow `next_cursor` until it is absent. An empty or absent result is not proof that no rules exist. See [paging for agents](docs/MCP-PAGING.md).
 
 **v0.7.0** introduces [five roles](docs/ROLES.md) and makes Agent the stdio default. Existing tokens inherit a role from their grants. Review automated writers before upgrading.
 
@@ -229,9 +231,11 @@ For a trusted Owner session, append `--owner` to `args`. The server warns on std
 
 `memory_search`, `memory_get`, and `memory_history` accept `as_of` for point-in-time reads.
 
-`active_rules_digest` requires a namespace. It returns up to 50 active rules by default, ordered by pin, highest integer `priority:N` tag (default 0), recording time, then ID. The version covers only the returned rules. Minimum trust defaults to `agent_draft`, as in search.
+`active_rules_digest` requires a namespace. It returns active rules ordered by pin, highest integer `priority:N` tag (default 0), recording time, then ID. `rules_version` covers the whole matching slice. Minimum trust defaults to `agent_draft`, as in search. Each page holds at most 50 rules by default (`limit` 1–200) and never exceeds the MCP result-size cap. Follow `next_cursor` until it is absent.
 
-`changes_since` accepts an optional namespace and a cursor (default 0). Pass back `next_cursor` for the same scope. It advances only to the last visible change. Both tools clamp `limit` to 1–200 and default to 50.
+`changes_since` accepts an optional namespace and a cursor (default 0). Pass back `next_cursor` for the same scope. It advances only to the last visible change. Both tools clamp `limit` to 1–200 and default to 50. The size cap can return fewer items than `limit`; keep paging while `has_more` is true or `next_cursor` is present.
+
+Paging details for agents: [`docs/MCP-PAGING.md`](docs/MCP-PAGING.md).
 
 Current search hides closed notes and notes replaced by an active rule meeting the requested trust threshold in the same namespace. Use `include_superseded: true` to include older versions. Search matches `author` exactly and `purpose` as a literal substring.
 
@@ -419,6 +423,7 @@ cargo run --locked --example bench -- 10000
 
 ```text
 src/mcp.rs          rmcp server, stdio + loopback HTTP, /metrics
+src/mcp_page.rs     MCP result-size cap, paging cursors, oversized items
 contrib/            self-healing SSH-tunnel MCP bridge and tests
 src/main.rs         full CLI
 src/engine/         v0.3 Memory Engine + v0.5 information metrics / trust channels

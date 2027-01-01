@@ -12,6 +12,7 @@ pub mod hash;
 pub mod import;
 pub mod index;
 pub mod mcp;
+pub mod mcp_page;
 pub mod metrics;
 pub mod ops;
 pub mod path;
