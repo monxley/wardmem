@@ -1,0 +1,42 @@
+{
+  "namespaces": {
+    "ns-rules": 0.41,
+    "ns-content": 0.24,
+    "ns-sales": 0.13,
+    "ns-profile": 0.11,
+    "ns-metrics": 0.05,
+    "ns-knowledge": 0.03,
+    "ns-rnd": 0.03
+  },
+  "operations": {
+    "memory_search": 55,
+    "active_rules_digest": 15,
+    "memory_get": 12,
+    "changes_since": 5,
+    "memory_write": 10,
+    "memory_propose": 2,
+    "memory_verify": 1
+  },
+  "sizes": [
+    [
+      0,
+      320
+    ],
+    [
+      0.5,
+      2500
+    ],
+    [
+      0.9,
+      7300
+    ],
+    [
+      0.99,
+      16600
+    ],
+    [
+      1,
+      25600
+    ]
+  ]
+}

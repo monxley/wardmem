@@ -1,0 +1,211 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "created_at",
+    "wardmem",
+    "environment",
+    "config",
+    "results"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "kind": {
+      "enum": [
+        "baseline",
+        "guard",
+        "latency",
+        "memory",
+        "throughput",
+        "soak"
+      ]
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "wardmem": {
+      "type": "object",
+      "required": [
+        "version",
+        "git_sha"
+      ],
+      "properties": {
+        "version": {
+          "type": "string"
+        },
+        "git_sha": {
+          "type": "string"
+        }
+      }
+    },
+    "environment": {
+      "type": "object",
+      "required": [
+        "cpu_model",
+        "cpu_count",
+        "cpu_affinity",
+        "mem_total_mb",
+        "os",
+        "kernel",
+        "rustc",
+        "python",
+        "load_before",
+        "notes"
+      ],
+      "properties": {
+        "cpu_model": {
+          "type": "string"
+        },
+        "cpu_count": {
+          "type": "integer"
+        },
+        "cpu_affinity": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          }
+        },
+        "mem_total_mb": {
+          "type": "number"
+        },
+        "os": {
+          "type": "string"
+        },
+        "kernel": {
+          "type": "string"
+        },
+        "rustc": {
+          "type": "string"
+        },
+        "python": {
+          "type": "string"
+        },
+        "load_before": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    },
+    "config": {
+      "type": "object"
+    },
+    "results": {
+      "type": "object",
+      "minProperties": 1
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "baseline"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "results": {
+            "required": [
+              "guard",
+              "latency",
+              "memory",
+              "throughput"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "guard"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "results": {
+            "required": [
+              "agent_propose",
+              "owner_write",
+              "external_propose"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "memory"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "results": {
+            "required": [
+              "idle_kib",
+              "samples_kib",
+              "peak_kib"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "throughput"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "results": {
+            "required": [
+              "runs"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "soak"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "results": {
+            "required": [
+              "windows",
+              "ops",
+              "errors",
+              "verify"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}
