@@ -91,8 +91,16 @@ Optional Cargo features stay in the tree. A core build returns a clear error if 
 | `core` (default) | Local vault, stdio + loopback HTTP MCP, roles/ACL, quarantine, BLAKE3 audit, FTS5 | none beyond the core server |
 | `sync` | E2EE namespace delta-sync (`wardmem sync`, `wardmem fleet`) | `chacha20poly1305`, `ciborium`, `ed25519-dalek` |
 | `privacy` | Tor SOCKS5, OHTTP relay lists, Poisson multiplexer | in-tree; no extra crates |
-| `advanced` | AMCP/1 and PQNoise / ML-KEM-768 (`--transport amcp`, `--pqnoise`, invite/bridge) | `ml-kem`, `snow`, `curve25519-dalek`, `sha2`, `x25519-dalek`, plus shared sync crypto crates |
+| `advanced` | AMCP/1 and PQNoise / ML-KEM-768 (`--transport amcp`, `--pqnoise`, `invite`, `bridge`, `quarantine-reset`) | `ml-kem`, `snow`, `curve25519-dalek`, `sha2`, `x25519-dalek`, plus shared sync crypto crates |
 | `psd-drift` | Optional density snapshot | none |
+
+**BREAKING:** cryptography and networking moved behind Cargo features. `cargo install wardmem` now installs `core` only, without sync, AMCP, Tor/OHTTP or ML-KEM/Noise. To restore the previous behaviour, use `cargo install wardmem --features sync,privacy,advanced` or `--all-features`. Commands and flags of missing features exit with an error; there is no silent downgrade.
+
+| Command or flag | Feature |
+|---|---|
+| `wardmem sync`, `wardmem fleet` | `sync` |
+| `--ohttp-relay`, `--tor-socks`, `--poisson-mean`, `--poisson-zero-ms` | `privacy` |
+| `--transport amcp`, `invite`, `connect`, `bridge`, `delegate`, `quarantine-reset`, `--pqnoise` | `advanced` |
 
 ```bash
 cargo install wardmem --locked --features sync

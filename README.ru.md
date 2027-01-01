@@ -89,8 +89,16 @@ wardmem verify --vault "$HOME/.wardmem/vault" --data-dir "$HOME/.wardmem/data"
 | `core` (по умолчанию) | Локальное хранилище, MCP stdio + loopback HTTP, роли/ACL, карантин, аудит BLAKE3, FTS5 | нет сверх сервера core |
 | `sync` | E2EE delta-sync пространств (`wardmem sync`, `wardmem fleet`) | `chacha20poly1305`, `ciborium`, `ed25519-dalek` |
 | `privacy` | Tor SOCKS5, списки реле OHTTP, пуассоновский мультиплексор | внутри репозитория; отдельных crates нет |
-| `advanced` | AMCP/1 и PQNoise / ML-KEM-768 (`--transport amcp`, `--pqnoise`, invite/bridge) | `ml-kem`, `snow`, `curve25519-dalek`, `sha2`, `x25519-dalek` плюс crypto crates sync |
+| `advanced` | AMCP/1 и PQNoise / ML-KEM-768 (`--transport amcp`, `--pqnoise`, `invite`, `bridge`, `quarantine-reset`) | `ml-kem`, `snow`, `curve25519-dalek`, `sha2`, `x25519-dalek` плюс crypto crates sync |
 | `psd-drift` | Необязательный снимок плотности | нет |
+
+**BREAKING:** криптография и сеть вынесены в Cargo features. `cargo install wardmem` теперь ставит только `core`, без sync, AMCP, Tor/OHTTP и ML-KEM/Noise. Чтобы вернуть прежнее поведение, используйте `cargo install wardmem --features sync,privacy,advanced` или `--all-features`. Команды и флаги отсутствующих features завершаются ошибкой; скрытого отката нет.
+
+| Команда или флаг | Feature |
+|---|---|
+| `wardmem sync`, `wardmem fleet` | `sync` |
+| `--ohttp-relay`, `--tor-socks`, `--poisson-mean`, `--poisson-zero-ms` | `privacy` |
+| `--transport amcp`, `invite`, `connect`, `bridge`, `delegate`, `quarantine-reset`, `--pqnoise` | `advanced` |
 
 ```bash
 cargo install wardmem --locked --features sync

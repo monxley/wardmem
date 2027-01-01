@@ -342,7 +342,6 @@ async fn client_handshake(
     hello.extend_from_slice(&signature);
     write_raw(stream, &hello).await?;
     if pq {
-        features::require(features::ADVANCED, "advanced", "PQNoise sync")?;
         #[cfg(feature = "advanced")]
         {
             let offer = read_raw(stream).await?;
@@ -366,7 +365,10 @@ async fn client_handshake(
         #[cfg(not(feature = "advanced"))]
         {
             let _ = stream;
-            unreachable!("PQNoise sync requires the advanced feature");
+            return Err(Error::Message(
+                "PqRequiredButUnavailable: PQNoise sync requires the `advanced` feature"
+                    .to_string(),
+            ));
         }
     }
     Ok(derive_session(ns_key, &nonce, true, None))
@@ -401,7 +403,6 @@ async fn serve_peer(
     signature.copy_from_slice(&hello[53..117]);
     verify_sync_hello(&author_pk, &signature, namespace, &nonce_check)?;
     let pq_material = if pq && peer_pq {
-        features::require(features::ADVANCED, "advanced", "PQNoise sync")?;
         #[cfg(feature = "advanced")]
         {
             let kem = pqnoise::PqKeypair::generate()?;
@@ -424,7 +425,10 @@ async fn serve_peer(
         }
         #[cfg(not(feature = "advanced"))]
         {
-            None
+            return Err(Error::Message(
+                "PqRequiredButUnavailable: PQNoise sync requires the `advanced` feature"
+                    .to_string(),
+            ));
         }
     } else if peer_pq && !pq {
         return Err(Error::Message(
@@ -941,6 +945,8 @@ pub fn ciphertext_hides_plaintext(frame: &[u8], needle: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "advanced"))]
+    use crate::store::StoreConfig;
 
     #[test]
     fn missing_nodes_are_hash_deltas_only() {
@@ -1054,6 +1060,58 @@ mod tests {
             dropped.to_string().to_lowercase().contains("seq")
                 || dropped.to_string().to_lowercase().contains("decrypt")
                 || dropped.to_string().to_lowercase().contains("drop")
+        );
+    }
+
+    #[cfg(not(feature = "advanced"))]
+    #[tokio::test]
+    async fn server_without_advanced_rejects_hybrid_session_request() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let vault = tmp.path().join("vault");
+        let data = tmp.path().join("data");
+        let store = MemoryStore::open(StoreConfig {
+            vault_root: vault,
+            data_dir: data.clone(),
+        })
+        .unwrap();
+        let key = load_or_create_key(&data, "notes").unwrap();
+        let author = load_or_create_author(&data, "notes").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            serve_peer(
+                Arc::new(Mutex::new(store)),
+                "notes",
+                key,
+                author,
+                stream,
+                true,
+            )
+            .await
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let nonce = [3u8; 16];
+        let (author_pk, signature) = sign_sync_hello(&author, "notes", &nonce).unwrap();
+        let mut hello = Vec::from(b"PQSYN" as &[u8]);
+        hello.extend_from_slice(&nonce);
+        hello.extend_from_slice(&author_pk);
+        hello.extend_from_slice(&signature);
+        write_raw(&mut client, &hello).await.unwrap();
+
+        let server_err = server.await.unwrap().unwrap_err();
+        assert!(
+            server_err.to_string().contains("PqRequiredButUnavailable"),
+            "hybrid request must be rejected, got {server_err}"
+        );
+        let mut buf = [0u8; 8];
+        let read = timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("server should close instead of offering a classic session");
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "server must not continue a classic session after a PQSYN hello"
         );
     }
 }

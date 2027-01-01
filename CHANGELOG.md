@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- **BREAKING:** cryptography and networking moved behind Cargo features. `cargo install wardmem` now installs `core` only, without sync, AMCP, Tor/OHTTP or ML-KEM/Noise. To restore the previous behaviour, use `cargo install wardmem --features sync,privacy,advanced` or `--all-features`. Commands and flags of missing features exit with an error; there is no silent downgrade.
 - Split the crate into Cargo features: default `core` (local vault, stdio and loopback HTTP MCP, roles/ACL, quarantine, audit, FTS), plus optional `sync`, `privacy`, and `advanced`. `cargo install wardmem --locked` builds core only and does not pull ML-KEM, Noise, or the AMCP crypto crates. Tor, OHTTP, and the Poisson multiplexer stay in-tree behind `privacy`.
 - Keep CLI subcommands and flags for optional features. A core binary returns a rebuild hint naming the missing Cargo feature when those commands are invoked.
 - GitHub Release binaries are built with `--all-features` so existing installs keep sync, privacy, AMCP, and PQNoise.

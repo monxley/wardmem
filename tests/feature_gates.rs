@@ -88,6 +88,25 @@ fn amcp_transport_without_feature_explains_rebuild() {
 
 #[cfg(not(feature = "advanced"))]
 #[test]
+fn quarantine_reset_without_feature_explains_rebuild() {
+    let tmp = TempDir::new().unwrap();
+    let output = run(&[
+        "quarantine-reset",
+        "--data-dir",
+        tmp.path().join("data").to_str().unwrap(),
+        "--namespace",
+        "notes",
+    ]);
+    assert!(!output.status.success(), "{output:?}");
+    let err = stderr(&output);
+    assert!(
+        err.contains("`advanced`") && err.contains("--features advanced"),
+        "unexpected error: {err}"
+    );
+}
+
+#[cfg(not(feature = "advanced"))]
+#[test]
 fn invite_without_feature_explains_rebuild() {
     let tmp = TempDir::new().unwrap();
     let output = run(&[
