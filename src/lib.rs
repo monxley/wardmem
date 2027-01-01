@@ -23,7 +23,7 @@ pub mod types;
 pub mod vault;
 pub mod version;
 
-pub use acl::{Capability, Principal, TokenStore};
+pub use acl::{Capability, Principal, Role, TokenStore};
 pub use audit::{AuditEntry, AuditLog, VerifyFailure, VerifyReport};
 pub use engine::{ConsolidateReport, DriftReport, PackResult, RetractReport};
 pub use error::{Error, Result};

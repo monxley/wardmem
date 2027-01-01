@@ -23,6 +23,16 @@ fn bin() -> &'static str {
 
 fn agent(ns: &str) -> Principal {
     Principal {
+        role: wardmem::Role::Agent,
+        client_id: "agent-a".into(),
+        namespaces: vec![ns.into()],
+        capabilities: wardmem::Role::Agent.default_capabilities(),
+    }
+}
+
+fn scoped_writer(ns: &str) -> Principal {
+    Principal {
+        role: wardmem::Role::Orchestrator,
         client_id: "agent-a".into(),
         namespaces: vec![ns.into()],
         capabilities: vec![
@@ -34,11 +44,11 @@ fn agent(ns: &str) -> Principal {
 }
 
 #[test]
-fn version_flag_reports_061() {
+fn version_flag_reports_070() {
     let output = Command::new(bin()).arg("--version").output().unwrap();
     assert!(output.status.success(), "{:?}", output);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("0.6.1"), "{stdout}");
+    assert!(stdout.contains("0.7.0"), "{stdout}");
 }
 
 #[test]
@@ -96,7 +106,7 @@ fn quarantine_first_forces_proposed_until_promote() {
     let written = env
         .store
         .write_verified(
-            &agent("protected"),
+            &scoped_writer("protected"),
             draft_write("protected", "Hold", "needs owner promote"),
         )
         .unwrap();

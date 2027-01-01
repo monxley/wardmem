@@ -2,7 +2,7 @@
 
 ## 1. Download the release (recommended)
 
-From [wardmem v0.6.1](https://github.com/monxley/wardmem/releases/tag/v0.6.1), download `SHA256SUMS` and **one** binary into an empty folder. Open a terminal there.
+From [wardmem v0.7.0](https://github.com/monxley/wardmem/releases/tag/v0.7.0), download `SHA256SUMS` and **one** binary into an empty folder. Open a terminal there.
 
 | System | Binary |
 | --- | --- |
@@ -17,15 +17,15 @@ For example, on Linux or macOS (replace `asset` with the file for your system):
 
 ```sh
 asset=wardmem-linux-x86_64
-curl -fsSLO "https://github.com/monxley/wardmem/releases/download/v0.6.1/$asset"
-curl -fsSLO "https://github.com/monxley/wardmem/releases/download/v0.6.1/SHA256SUMS"
+curl -fsSLO "https://github.com/monxley/wardmem/releases/download/v0.7.0/$asset"
+curl -fsSLO "https://github.com/monxley/wardmem/releases/download/v0.7.0/SHA256SUMS"
 ```
 
 On Windows PowerShell:
 
 ```powershell
-Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/v0.6.1/wardmem-windows-x86_64.exe" -OutFile wardmem-windows-x86_64.exe
-Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/v0.6.1/SHA256SUMS" -OutFile SHA256SUMS
+Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/v0.7.0/wardmem-windows-x86_64.exe" -OutFile wardmem-windows-x86_64.exe
+Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/v0.7.0/SHA256SUMS" -OutFile SHA256SUMS
 ```
 
 ## 2. Verify and install
@@ -84,12 +84,10 @@ Add `export PATH="$HOME/.local/bin:$PATH"` to your shell startup file for future
 To build from source with Git and Rust 1.89+, run
 
 ```sh
-cargo install --git https://github.com/monxley/wardmem --tag v0.6.1 --locked
+cargo install --git https://github.com/monxley/wardmem --tag v0.7.0 --locked
 ```
 
-Note: the `v0.6.1` tag points to a commit whose `Cargo.toml` still declares 0.6.0, so this build reports `wardmem 0.6.0`. Its runtime source is the same as in the v0.6.1 release binary.
-
-wardmem 0.6.1 is published on crates.io, so you can also run `cargo install wardmem --locked`.
+Check that `wardmem --version` reports `wardmem 0.7.0`.
 
 ## 3. Configure Cline
 
@@ -118,7 +116,11 @@ Merge the `wardmem` entry into the existing `mcpServers` object in `cline_mcp_se
 
 On macOS use `/Users/you` as the home directory. On Windows use `C:/Users/you/.local/bin/wardmem.exe` and `C:/Users/you/.wardmem/` for the vault and data parent. For Cargo installs, the executable is normally in `.cargo/bin` under your home directory.
 
-Save and reconnect in Cline. Cline starts wardmem over stdio as the local owner. The server creates missing directories automatically. No environment variables, token, or profile are required.
+Save and reconnect in Cline. Without a token, stdio starts as **Agent**. Its initial scope is the `default` namespace. Use `memory_propose` for writes. Notes await review or enter quarantine. For trusted administration only, append `--owner` to `args` for this server. See [roles](docs/ROLES.md).
+
+For access to both `default` and `work`, append `"--stdio-namespace", "default", "--stdio-namespace", "work"` to Cline’s `args`.
+
+The server creates missing directories automatically. No environment variables, token, or profile are required.
 
 ## 4. Check the first connection
 

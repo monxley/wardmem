@@ -7,6 +7,7 @@
 [![CI](https://github.com/monxley/wardmem/actions/workflows/ci.yml/badge.svg)](https://github.com/monxley/wardmem/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/monxley/wardmem)](https://github.com/monxley/wardmem/releases/latest)
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/monxley/wardmem)
 
 ![wardmem demo: write, search, secret rejected, owner injection stored with a warning, untrusted note quarantined, audit chain verified](docs/assets/wardmem-demo.gif)
 
@@ -22,7 +23,7 @@ Prebuilt binaries are on [GitHub Releases](https://github.com/monxley/wardmem/re
 
 ```bash
 # Linux x86_64 (use wardmem-linux-x86_64-musl or wardmem-linux-aarch64 as needed)
-tag=v0.6.1
+tag=v0.7.0
 asset=wardmem-linux-x86_64
 curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/${asset}"
 curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/SHA256SUMS"
@@ -33,7 +34,7 @@ sudo install -m 0755 "$asset" /usr/local/bin/wardmem
 
 ```bash
 # macOS arm64 (use wardmem-macos-x86_64 on Intel)
-tag=v0.6.1
+tag=v0.7.0
 asset=wardmem-macos-arm64
 curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/${asset}"
 curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/SHA256SUMS"
@@ -44,7 +45,7 @@ sudo install -m 0755 "$asset" /usr/local/bin/wardmem
 
 ```powershell
 # Windows x86_64
-$tag = "v0.6.1"
+$tag = "v0.7.0"
 $asset = "wardmem-windows-x86_64.exe"
 Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/$tag/$asset" -OutFile $asset
 Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/$tag/SHA256SUMS" -OutFile SHA256SUMS
@@ -55,11 +56,11 @@ if ($actual -ne $expected) { throw "SHA256 mismatch for $asset" }
 
 From git (Rust 1.89+): `cargo install --git https://github.com/monxley/wardmem --locked`.
 
-`wardmem --version` reports `wardmem 0.6.1`.
+`wardmem --version` reports `wardmem 0.7.0`.
 
 ## Connect your MCP client
 
-wardmem talks MCP over stdio. On stdio it acts as the local owner unless you pass `--token-env`.
+Without a token, stdio starts as **Agent**. Cline can read and propose only in `default`. Set the namespace list with repeated `--stdio-namespace` or `WARDMEM_STDIO_NAMESPACES`. Use `memory_propose` for writes. Notes await review (`PROPOSED`) or enter quarantine (`QUARANTINED`).
 
 ```json
 {
@@ -95,7 +96,7 @@ A successful verify prints `ok entries=… head_hash=blake3:…`. Notes are ordi
 
 - Markdown is the source of truth. SQLite FTS5 is a rebuildable index.
 - Trust levels are `verified`, `agent_draft`, and `quarantined`. Search hides quarantined notes unless you ask for them.
-- Origins `web`, `email`, and `external_agent` are stored as `quarantined` until an owner promotes them.
+- Origins `web`, `email`, and `external_agent` are stored as `quarantined` until an Owner or Orchestrator promotes them.
 - Default write guards reject secrets and PII (`WM-SEC-*`). Injection and Unicode heuristics add warning IDs such as `SG-INJ-001`.
 - Every accepted write, rejection, promote, revoke, and retract is appended to a BLAKE3 hash-chained `audit.jsonl`.
 - Namespace ACL uses hashed tokens. Loopback HTTP requires a Bearer token.
@@ -110,11 +111,13 @@ A successful verify prints `ok entries=… head_hash=blake3:…`. Notes are ordi
 | [mem0](https://github.com/mem0ai/mem0) | Memory layer with library, self-hosted server, and managed platform | Library / server / cloud | Drop-in memory for apps and agents |
 | [Letta](https://github.com/letta-ai/letta-code) | Stateful agent runtime with memory | Local CLI, App Server, or hosted apps | Building agents that keep and update their own memory |
 
-wardmem keeps agent memory as plain files on the local machine, records who wrote what, and holds untrusted writes until an owner promotes them.
+wardmem keeps agent memory as plain files on the local machine, records who wrote what, and holds untrusted writes until an Owner or Orchestrator promotes them.
 
 ## Status
 
-**v0.6.1** adds `active_rules_digest`, `changes_since`, default hiding of superseded notes, policy hints on permission denials, and structured `author` / `purpose` / `local_time` attribution. It stays compatible with v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1, v0.3 Memory Engine, v0.4 sync/ops, v0.5 metrics, and v0.6.0 correctness work. Historical `dag_hash` values written by v0.3–v0.5 remain accepted on verify and sync.
+**v0.7.0** introduces [five roles](docs/ROLES.md) and makes Agent the stdio default. Existing tokens inherit a role from their grants. Review automated writers before upgrading.
+
+**v0.6.1** added `active_rules_digest`, `changes_since`, default hiding of superseded notes, policy hints on permission denials, and structured `author` / `purpose` / `local_time` attribution. It stays compatible with v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1, v0.3 Memory Engine, v0.4 sync/ops, v0.5 metrics, and v0.6.0 correctness work. Historical `dag_hash` values written by v0.3–v0.5 remain accepted on verify and sync.
 
 Release notes: [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -152,7 +155,7 @@ Untrusted relays see only ciphertext. Metrics export counters and gauges, never 
 ## CLI
 
 ```bash
-wardmem serve --vault ./vault --data-dir ./data --transport stdio --export-root ./export
+wardmem serve --vault ./vault --data-dir ./data --transport stdio --owner --export-root ./export
 wardmem serve --vault ./vault --data-dir ./data --transport http --bind 127.0.0.1:8765
 wardmem verify --vault ./vault --data-dir ./data
 wardmem reindex --vault ./vault --data-dir ./data
@@ -185,7 +188,7 @@ wardmem verify --vault ./vault --data-dir ./data --json
 
 `token add` reads a token from `--token-env`, stdin, or generates one and prints it once. Plaintext tokens are never stored.
 
-`stdio` authenticates as the local owner unless `--token-env` is set. Loopback HTTP requires a Bearer token and rejects non-loopback binds. Public Host/Origin values are accepted only when listed with `--allowed-host` / `--allowed-origin`.
+For a trusted Owner session, append `--owner` to `args`. The server warns on stderr. See [roles and migration](docs/ROLES.md). Loopback HTTP requires a Bearer token and rejects non-loopback binds. Public Host/Origin values are accepted only when listed with `--allowed-host` / `--allowed-origin`.
 
 `import-obsidian` walks the source vault with `follow_links(false)`, skips hidden directories, rejects escaping symlinks, runs the write guard, and leaves source files unchanged. Default trust is `agent_draft`. `--trust verified` is owner-only. `--dry-run` reports counts and skipped rule IDs without writing.
 
@@ -204,7 +207,7 @@ wardmem verify --vault ./vault --data-dir ./data --json
 | `memory_revoke` | `promote` | false |
 | `memory_retract` | `promote` | false |
 | `memory_history` | `read` | true |
-| `memory_verify` | `read` | true |
+| `memory_verify` | `read` except `external_agent` | true |
 | `memory_export_md` | owner, `stdio` only | false |
 | `memory_reindex` | owner, `stdio` only | false |
 
@@ -260,7 +263,7 @@ Override the directory with `--config-dir` or `WARDMEM_CONFIG_DIR`, and the prof
 
 ## Earlier live transcripts
 
-The header GIF is the current v0.6.1 demo. Older throwaway-stand transcripts remain in `docs/assets/`:
+The header GIF is the v0.6.1 demo. Older throwaway-stand transcripts remain in `docs/assets/`:
 
 - v0.5.0: [`docs/assets/wardmem-v050-live-demo.txt`](docs/assets/wardmem-v050-live-demo.txt)
 - v0.4.0: [`docs/assets/wardmem-v040-live-demo.txt`](docs/assets/wardmem-v040-live-demo.txt)
@@ -271,7 +274,7 @@ All values below are synthetic placeholders (`127.0.0.1`, `example.com`, `<YOUR_
 
 ### Write, search `as_of`, pack, retract
 
-Start the local MCP server, then send JSON-RPC on `stdio` (or Streamable HTTP `/mcp` with `Authorization: Bearer <YOUR_TOKEN>`):
+Start the local MCP server with `--stdio-role orchestrator --stdio-namespace notes`, then send JSON-RPC on `stdio` (or Streamable HTTP `/mcp` with `Authorization: Bearer <YOUR_TOKEN>`):
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_write","arguments":{"namespace":"notes","title":"Standup 2026-03-01","body":"Ship the notes index and keep Markdown as source of truth.","origin_kind":"owner"}}}
@@ -334,7 +337,7 @@ wardmem sync --vault ./vault-b --data-dir ./data-b --namespace notes --peer 127.
 | Stolen Markdown or SQLite files | Local-first vault; tokens stored as hashes |
 | Secret or PII in a write | Default `--guard-mode reject` refuses the write (`write rejected by guard: WM-SEC-…`) and records `reject_secret` in the audit log |
 | Injection or Unicode heuristic match | Adds warning IDs such as `SG-INJ-001`. An owner `memory_write` can still store the note as `verified` with those warnings. A non-owner propose/write with a heuristic match is stored as `quarantined` |
-| Untrusted origin (`web`, `email`, `external_agent`) | Stored as `quarantined` / `QUARANTINED` until an owner promotes the note |
+| Untrusted origin (`web`, `email`, `external_agent`) | Stored as `quarantined` / `QUARANTINED` until an Owner or Orchestrator promotes the note |
 | Namespace leak across clients | Hashed token ACL |
 | Network observer linking MCP calls | AMCP/1 4096-byte cells, VOPRF, Noise_NK |
 | Untrusted sync relay | E2EE ChaCha20-Poly1305 with monotonic `seq` and AAD `(seq \|\| direction \|\| version)`; relay sees ciphertext |
@@ -394,7 +397,7 @@ cargo run --locked --example bench -- 10000
 - Anomaly scores, KL drift, and SimHash distances are classical heuristics. Empty or tiny namespaces stay on a conservative untrusted prior until at least two baseline samples exist.
 - Published smoke numbers in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) include a 10,000-note write of 116015 ms on the machine used for that run. Search stayed well under 1 ms in the same table. Treat those figures as one-run measurements.
 - Install with `cargo install wardmem --locked` after the crate is on crates.io, or use a GitHub Releases binary / git install.
-- GitHub release `v0.6.1` ships prebuilt binaries listed in the Install section.
+- The Install commands target the `v0.7.0` release assets.
 
 ## Layout
 

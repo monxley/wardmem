@@ -195,6 +195,8 @@ cycle b
             data.to_str().unwrap(),
             "--transport",
             "stdio",
+            "--stdio-namespace",
+            "alpha",
             "--export-root",
             export_root.to_str().unwrap(),
         ])

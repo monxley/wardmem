@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use ulid::Ulid;
 use walkdir::WalkDir;
 
-use crate::acl::{authorize_namespace, require, Capability, Principal, TokenStore};
+use crate::acl::{authorize_namespace, require, Capability, Principal, Role, TokenStore};
 use crate::audit::{verify_notes, AuditEntry, AuditLog, VerifyReport};
 use crate::clock::{now_rfc3339, today_utc};
 use crate::engine::trust::{apply_verify, consolidation_gate, TrustVector};
@@ -161,6 +161,7 @@ pub struct MemoryStore {
     guard_mode: GuardMode,
     policy: PolicyConfig,
     limiter: RateLimiter,
+    read_limiter: std::sync::Mutex<RateLimiter>,
     breaker: CircuitBreaker,
     baselines: HashMap<String, NamespaceBaseline>,
     sync_trust: HashMap<String, TrustLevel>,
@@ -195,6 +196,7 @@ impl MemoryStore {
             guard_mode: GuardMode::Reject,
             policy,
             limiter: RateLimiter::default(),
+            read_limiter: Default::default(),
             breaker: CircuitBreaker::default(),
             baselines,
             sync_trust,
@@ -265,6 +267,9 @@ impl MemoryStore {
         require(principal, Capability::Propose)?;
         let mut req = req;
         req.write_verified = false;
+        req.force_trust = req
+            .force_trust
+            .filter(|level| *level == TrustLevel::Quarantined);
         self.write_as(principal, req)
     }
 
@@ -276,6 +281,9 @@ impl MemoryStore {
         require(principal, Capability::WriteVerified)?;
         let mut req = req;
         req.write_verified = true;
+        req.force_trust = req
+            .force_trust
+            .filter(|level| *level == TrustLevel::Quarantined);
         self.write_as(principal, req)
     }
 
@@ -293,19 +301,19 @@ impl MemoryStore {
         }
         req.client_id = principal.client_id.clone();
         check_payload(&req.title, &req.body, self.policy.max_payload_bytes)?;
-        self.limiter
-            .check(&principal.client_id, self.policy.rate_limit_per_minute)?;
+        let mut limit = self.policy.rate_limit_per_minute;
+        if principal.role == Role::ExternalAgent {
+            let external = self.policy.external_agent_rate_limit_per_minute;
+            if limit == 0 || (external != 0 && external < limit) {
+                limit = external;
+            }
+        }
+        self.limiter.check(&principal.client_id, limit)?;
         if self.breaker.is_open(&req.namespace) && !principal_is_owner(principal) {
             crate::metrics::global().inc_acl_denied();
             self.breaker
                 .record_reject(&req.namespace, self.policy.circuit_breaker_threshold);
             return Err(Error::Unauthorized);
-        }
-
-        if req.supersedes.is_none() {
-            if let Some(existing) = self.find_idempotent(&req)? {
-                return Ok(existing);
-            }
         }
 
         let mut report = scan_text(&format!("{}\n{}", req.title, req.body), self.guard_mode);
@@ -373,6 +381,7 @@ impl MemoryStore {
         };
         let owner = principal_is_owner(principal);
         let mut anomaly_score = None;
+        let mut observation = None;
         let score_anomaly = !owner && (!req.write_verified || req.origin_kind != OriginKind::Owner);
         if score_anomaly {
             let baseline = self
@@ -403,19 +412,38 @@ impl MemoryStore {
                 crate::metrics::global().inc_anomaly_reject();
                 self.breaker
                     .record_reject(&req.namespace, self.policy.circuit_breaker_threshold);
+            } else {
+                observation = Some(features);
             }
-            if !scored.flagged {
+        }
+        let quarantine_first = self.policy.quarantine_first(&req.namespace)
+            && !owner
+            && !principal.has(Capability::Promote);
+        let mut belief_state = if trust == TrustLevel::Quarantined {
+            BeliefState::Quarantined
+        } else if principal.role == Role::Agent || quarantine_first {
+            BeliefState::Proposed
+        } else {
+            BeliefState::Active
+        };
+
+        // A retry can only reuse a note with the same authorization outcome.
+        if req.supersedes.is_none() {
+            if let Some(existing) = self.find_idempotent(&req, trust, belief_state)? {
+                return Ok(existing);
+            }
+        }
+        if let Some(features) = observation {
+            self.baselines
+                .entry(req.namespace.clone())
+                .or_default()
+                .observe(&features);
+            if let Ok(payload) = serde_json::to_string(
                 self.baselines
-                    .entry(req.namespace.clone())
-                    .or_default()
-                    .observe(&features);
-                if let Ok(payload) = serde_json::to_string(
-                    self.baselines
-                        .get(&req.namespace)
-                        .unwrap_or(&NamespaceBaseline::default()),
-                ) {
-                    let _ = self.index.save_baseline(&req.namespace, &payload);
-                }
+                    .get(&req.namespace)
+                    .unwrap_or(&NamespaceBaseline::default()),
+            ) {
+                let _ = self.index.save_baseline(&req.namespace, &payload);
             }
         }
         let warnings = report.heuristic_rule_ids();
@@ -527,16 +555,6 @@ impl MemoryStore {
         note.set_str("phase", phase.as_str());
         note.set_bool("pinned", pinned);
 
-        let quarantine_first = self.policy.quarantine_first(&req.namespace)
-            && !owner
-            && !principal.has(Capability::Promote);
-        let mut belief_state = if trust == TrustLevel::Quarantined {
-            BeliefState::Quarantined
-        } else if quarantine_first {
-            BeliefState::Proposed
-        } else {
-            BeliefState::Active
-        };
         let mut trust_vector = TrustVector::from_trust_level(trust);
         if taint {
             trust_vector = crate::engine::taint::apply_untrusted_taint(
@@ -588,6 +606,7 @@ impl MemoryStore {
                     }
                 }
                 BeliefDecision::KeepExisting => {}
+                BeliefDecision::Conflict { .. } if belief_state != BeliefState::Active => {}
                 BeliefDecision::Conflict { peers } => {
                     belief_state = BeliefState::Conflict;
                     conflict_peers = peers;
@@ -842,6 +861,20 @@ impl MemoryStore {
         }))
     }
 
+    fn check_read_limit(&self, principal: &Principal) -> Result<()> {
+        require(principal, Capability::Read)?;
+        if principal.role == Role::ExternalAgent {
+            self.read_limiter
+                .lock()
+                .map_err(|_| Error::Message("read limiter unavailable".into()))?
+                .check(
+                    &principal.client_id,
+                    self.policy.external_agent_read_rate_limit_per_minute,
+                )?;
+        }
+        Ok(())
+    }
+
     pub fn changes_since(
         &self,
         principal: &Principal,
@@ -850,7 +883,7 @@ impl MemoryStore {
         limit: Option<usize>,
     ) -> Result<serde_json::Value> {
         use serde_json::json;
-        require(principal, Capability::Read)?;
+        self.check_read_limit(principal)?;
         self.check_policy(principal, namespace, None)?;
         let limit = limit.unwrap_or(50).clamp(1, 200);
         let cursor = cursor.unwrap_or_default();
@@ -898,7 +931,7 @@ impl MemoryStore {
         query: SearchQuery,
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<SearchHit>> {
-        require(principal, Capability::Read)?;
+        self.check_read_limit(principal)?;
         self.check_policy(principal, query.namespace.as_deref(), None)?;
         if query.include_quarantined && !principal.has(Capability::Promote) {
             return Err(Error::Unauthorized);
@@ -933,8 +966,19 @@ impl MemoryStore {
         since_seq: Option<u64>,
         limit: usize,
     ) -> Result<Vec<AuditEntry>> {
-        require(principal, Capability::Read)?;
+        self.check_read_limit(principal)?;
         authorize_namespace(principal, namespace)?;
+        self.read_history_entries(principal, id, namespace, since_seq, limit)
+    }
+
+    fn read_history_entries(
+        &self,
+        principal: &Principal,
+        id: Option<&str>,
+        namespace: Option<&str>,
+        since_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>> {
         let mut entries = self.audit.read_all()?;
         entries.retain(|entry| {
             principal.allows_namespace(&entry.namespace)
@@ -966,7 +1010,7 @@ impl MemoryStore {
         export_root: &Path,
     ) -> Result<usize> {
         require(principal, Capability::Promote)?;
-        if !principal_is_wildcard(principal) {
+        if !principal_is_owner(principal) {
             return Err(Error::Unauthorized);
         }
         authorize_namespace(principal, Some(namespace))?;
@@ -1047,6 +1091,9 @@ impl MemoryStore {
     ) -> Result<VerifyReport> {
         require(principal, Capability::Read)?;
         authorize_namespace(principal, namespace)?;
+        if principal.role == Role::ExternalAgent {
+            return Err(Error::Unauthorized);
+        }
         let mut report = self.verify_scoped(principal, namespace)?;
         if !principal_is_owner(principal) {
             report.head_hash = self.scoped_head_hash(principal, namespace)?;
@@ -1055,7 +1102,7 @@ impl MemoryStore {
         let mut edges = Vec::new();
         for (id, note) in &notes {
             let ns = note.namespace().unwrap_or_default();
-            if !principal.allows_namespace(&ns) {
+            if !entry_visible(principal, namespace, &ns) {
                 continue;
             }
             if let Some(prev) = note.get_str("supersedes") {
@@ -1599,12 +1646,12 @@ impl MemoryStore {
         limit: usize,
         as_of: Option<&str>,
     ) -> Result<Vec<AuditEntry>> {
+        self.check_read_limit(principal)?;
+        authorize_namespace(principal, namespace)?;
         if let Some(id) = id {
-            require(principal, Capability::Read)?;
-            authorize_namespace(principal, namespace)?;
             self.indexed_as(principal, id)?;
         }
-        let mut entries = self.history_as_filtered(principal, id, namespace, since_seq, limit)?;
+        let mut entries = self.read_history_entries(principal, id, namespace, since_seq, limit)?;
         if let Some(as_of) = as_of {
             let as_of = crate::clock::normalize_timestamp(as_of);
             entries.retain(|entry| crate::clock::normalize_timestamp(&entry.ts) <= as_of);
@@ -2150,14 +2197,24 @@ impl MemoryStore {
         }
     }
 
-    fn find_idempotent(&self, req: &WriteRequest) -> Result<Option<WriteResult>> {
+    fn find_idempotent(
+        &self,
+        req: &WriteRequest,
+        trust: TrustLevel,
+        state: BeliefState,
+    ) -> Result<Option<WriteResult>> {
         let namespace = &req.namespace;
         let fingerprint = content_fingerprint(namespace, &req.title, &req.body);
         for note in self.index.candidates(&SearchQuery {
             namespace: Some(namespace.clone()),
             ..Default::default()
         })? {
-            if note.author != req.author
+            if note.trust_level != trust
+                || (note.belief_state != state.as_str()
+                    && !(state == BeliefState::Active
+                        && note.belief_state == BeliefState::Conflict.as_str()))
+                || note.origin_kind != req.origin_kind.as_str()
+                || note.author != req.author
                 || note.purpose != req.purpose
                 || note.local_time != req.local_time
             {
@@ -2247,7 +2304,9 @@ impl MemoryStore {
 }
 
 fn principal_is_owner(principal: &Principal) -> bool {
-    principal_is_wildcard(principal) && principal.has(Capability::Promote)
+    principal.role == Role::Owner
+        && principal_is_wildcard(principal)
+        && principal.has(Capability::Promote)
 }
 
 fn strip_generated_heading(title: &str, body: &str) -> String {

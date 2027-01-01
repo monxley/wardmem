@@ -24,7 +24,7 @@
 
 | Проект | Что это (по README/докам) | Хранение | Лицензия | Звёзды GitHub, 25.12.2026 | Чего нет для нашей задачи |
 |---|---|---|---|---|---|
-| **Mem0** (`mem0ai/mem0`) | «The Memory Layer for AI Agents». Библиотека `pip install mem0ai`, self-hosted сервер через `docker compose` (FastAPI + Postgres/pgvector, нужен `OPENAI_API_KEY`), облачная платформа | БД, не Markdown | Apache-2.0 | 70 973 | Локальный MCP-сервер OpenMemory удалён из репозитория Mem0 29.07.2026 как sunset (по разбору Pryzm от 22.12.2026; каталог `openmemory` в `mem0ai/mem0` сейчас отдаёт 404). Репозиторий `mem0ai/openmemory` теперь описывает другой инструмент: перенос сессий между Claude Code, Codex и OpenCode. Карантин и уровни доверия в README не заявлены |
+| **Mem0** (`mem0ai/mem0`) | «The Memory Layer for AI Agents». Библиотека `pip install mem0ai`, self-hosted сервер через `docker compose` (FastAPI + Postgres/pgvector, нужен `OPENAI_API_KEY`), облачная платформа | БД, не Markdown | Apache-2.0 | 70 973 | Локальный MCP-сервер OpenMemory удалён из репозитория Mem0 29.07.2026 как sunset (по разбору Pryzm от 22.12.2026; каталог `openmemory` в `mem0ai/mem0` сейчас отдаёт 404). Репозиторий `mem0ai/openmemory` теперь описывает другой инструмент: перенос сессий между Codex и OpenCode. Карантин и уровни доверия в README не заявлены |
 | **Zep / Graphiti** (`getzep/graphiti`) | Фреймворк темпоральных графов контекста: факты с окнами валидности, эпизоды как provenance, bi-temporal tracking | Графовая БД: Neo4j 5.26, FalkorDB, Amazon Neptune, Relate | Apache-2.0 | Graphiti 33 913; `getzep/zep` 5 058 | Нужна графовая БД или отдельный embedded-бэкенд. Это фреймворк, а не готовый защищённый сервер памяти. Zep описан как unified context layer для предприятий на собственной БД Konig |
 | **Cognee** (`topoteretes/cognee`) | Платформа памяти: документы превращаются в граф знаний; с cognee 1.0 весь слой можно держать на одном Postgres; есть MCP, Docker-профили, Cognee Cloud | Граф + векторы + реляционная БД | Apache-2.0 | 34 174 | Ориентирован на извлечение знаний и retrieval, а не на контроль доверия к записи. Без `LLM_API_KEY` работает локальная модель GLiNER, которая скачивается при первом запуске |
 | **Letta** (`letta-ai/letta`) | Платформа stateful-агентов (бывший MemGPT). README сообщает, что актуальный код переехал в `letta-ai/letta-code` | Состояние агента, memory blocks | Apache-2.0 | `letta-ai/letta` 25 823; `letta-ai/letta-code` 4 072 | Это среда исполнения агентов, а не нейтральное хранилище для чужих клиентов |
@@ -41,12 +41,11 @@
 
 | Клиент | Как подключается | Что проверено | Следствие для `wardmem` |
 |---|---|---|---|
-| **Claude Code** | `stdio`, HTTP, SSE (`claude mcp add --transport stdio/http/sse`) | Документация Claude Code | `stdio`, основной локальный путь |
 | **Grok Build** | `stdio`, SSE, Streamable HTTP; OAuth или статический заголовок `Authorization: Bearer` | Документация Grok Build MCP | Подходит и `stdio`, и remote с Bearer |
 | **LM Studio** | Локальные и удалённые MCP с версии 0.3.17, стандартный формат `mcp.json` | Документация LM Studio | `stdio` или loopback HTTP |
 | **OpenCode** | Локальные серверы по `stdio`, удалённые по URL, OAuth по умолчанию | Документация OpenCode | `stdio` или remote |
 | **Ollama** | Публичной документации Ollama как MCP-клиента не найдено; у сайта документации есть собственный MCP-сервер | Не подтверждено | Локальные модели подключаются через клиент-обёртку (LM Studio, OpenCode и т. п.) |
-| **Claude (custom connectors)** | Remote MCP из облака Anthropic, публичный HTTPS на порту 443. Доступно на Free (один коннектор), Pro, Max, Ultra, Team, Enterprise. Способы входа: OAuth, API key (в том числе `Authorization: Bearer`), без входа | Claude Help Center | Remote-режим обязан поддерживать статический Bearer, порт 443, публичный TLS |
+| **Cloud MCP connectors** | Remote MCP из облачного клиента по публичному HTTPS на порту 443. Вход через OAuth, API key (в том числе `Authorization: Bearer`) или без авторизации | Документация облачных клиентов MCP | Remote-режим обязан поддерживать статический Bearer, порт 443, публичный TLS |
 | **ChatGPT (custom MCP)** | Публичный HTTPS endpoint или Secure MCP Tunnel. Аутентификация: OAuth, без аутентификации, смешанная. Поддерживаются SSE и streaming HTTP | OpenAI Help Center, обновлено около 17.12.2026 | См. оговорку ниже |
 | **Grok (коннекторы)** | Custom MCP connector: URL сервера, нужная аутентификация; сервер должен быть доступен из публичного интернета, для локального нужен туннель | Документация Grok Connectors, 10.10.2026 | Remote + Bearer/OAuth |
 | **Grok Bot** | Отдельной публичной документации о подключении произвольного custom MCP не найдено | Не подтверждено | Проверить отдельно, в RFC не обещать |
@@ -86,8 +85,8 @@
 
 ```mermaid
 flowchart LR
-    L["Локальные клиенты: Claude Code, Grok Build, LM Studio, OpenCode"] -->|"stdio"| W["wardgate (опционально)"]
-    C["Облачные клиенты: Claude connectors, ChatGPT, Grok"] -->|"HTTPS Streamable HTTP"| P["Reverse proxy / Cloudflare Tunnel / Tailscale"]
+    L["Локальные клиенты: Grok Build, LM Studio, OpenCode"] -->|"stdio"| W["wardgate (опционально)"]
+    C["Облачные клиенты: ChatGPT, Grok"] -->|"HTTPS Streamable HTTP"| P["Reverse proxy / Cloudflare Tunnel / Tailscale"]
     P --> W
     W --> S["wardmem: MCP + ACL + guards"]
     L -. "stdio напрямую" .-> S
@@ -300,8 +299,6 @@ SQLite через `rusqlite` с `bundled` (сборка включает `SQLITE
 - Unified Memory MCP: https://github.com/MlkBlk-IT/Unified-Memory-MCP
 - SharedBrain: https://github.com/GodSeason/sharedbrain , https://github.com/zoeymakes/sharedbrain
 - ChatGPT custom MCP: https://help.openai.com/en/articles/12584461-developer-mode-and-mcp-apps-in-chatgpt-beta , https://platform.openai.com/docs/guides/developer-mode ; вторичный разбор планов: https://glasp.co/posts/mcp-how-to-connect-an-mcp-server-to-chatgpt
-- Claude custom connectors: https://support.claude.com/en/articles/11175166-getting-started-with-custom-connectors-using-remote-mcp
-- Claude Code MCP: https://code.claude.com/docs/en/mcp
 - Grok connectors: https://x.ai/docs/grok/connectors , https://x.ai/docs/grok/connectors/custom-mcp-tunneling
 - Grok Build MCP: https://x.ai/docs/build/features/mcp-servers
 - LM Studio MCP: https://lmstudio.ai/docs/app/plugins/mcp

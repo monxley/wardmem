@@ -2,11 +2,12 @@
 
 # wardmem
 
-**Общая память для ИИ-агентов: сначала безопасность, данные остаются локально.** Заметки остаются обычным Markdown, который можно читать и править. Каждая запись попадает в журнал аудита с цепочкой хешей BLAKE3, секреты отклоняются при записи, а заметки из недоверенных источников ждут в карантине, пока владелец их не повысит.
+**Общая память для ИИ-агентов: сначала безопасность, данные остаются локально.** Заметки остаются обычным Markdown, который можно читать и править. Каждая запись попадает в журнал аудита с цепочкой хешей BLAKE3, секреты отклоняются при записи, а заметки из недоверенных источников ждут в карантине, пока их не одобрит владелец или оркестратор.
 
 [![CI](https://github.com/monxley/wardmem/actions/workflows/ci.yml/badge.svg)](https://github.com/monxley/wardmem/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/monxley/wardmem)](https://github.com/monxley/wardmem/releases/latest)
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/monxley/wardmem)
 
 ![демо wardmem: запись, поиск, отказ секрета, предупреждение на владельческой вставке, карантин недоверенной заметки, проверка журнала](docs/assets/wardmem-demo.gif)
 
@@ -22,7 +23,7 @@ cargo install wardmem --locked
 
 ```bash
 # Linux x86_64 (при необходимости: wardmem-linux-x86_64-musl или wardmem-linux-aarch64)
-tag=v0.6.1
+tag=v0.7.0
 asset=wardmem-linux-x86_64
 curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/${asset}"
 curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/SHA256SUMS"
@@ -33,7 +34,7 @@ sudo install -m 0755 "$asset" /usr/local/bin/wardmem
 
 ```bash
 # macOS arm64 (на Intel: wardmem-macos-x86_64)
-tag=v0.6.1
+tag=v0.7.0
 asset=wardmem-macos-arm64
 curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/${asset}"
 curl -fsSLO "https://github.com/monxley/wardmem/releases/download/${tag}/SHA256SUMS"
@@ -44,7 +45,7 @@ sudo install -m 0755 "$asset" /usr/local/bin/wardmem
 
 ```powershell
 # Windows x86_64
-$tag = "v0.6.1"
+$tag = "v0.7.0"
 $asset = "wardmem-windows-x86_64.exe"
 Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/$tag/$asset" -OutFile $asset
 Invoke-WebRequest "https://github.com/monxley/wardmem/releases/download/$tag/SHA256SUMS" -OutFile SHA256SUMS
@@ -55,11 +56,11 @@ if ($actual -ne $expected) { throw "SHA256 mismatch for $asset" }
 
 Из git (Rust 1.89+): `cargo install --git https://github.com/monxley/wardmem --locked`.
 
-`wardmem --version` печатает `wardmem 0.6.1`.
+`wardmem --version` печатает `wardmem 0.7.0`.
 
 ## Подключение MCP-клиента
 
-wardmem говорит по MCP через stdio. На stdio процесс работает как локальный владелец, если не задан `--token-env`.
+Без токена stdio запускается с ролью **Agent**. По умолчанию Cline может читать и предлагать записи только в пространстве имён `default`. Задайте список пространств через повторяемый параметр `--stdio-namespace` либо `WARDMEM_STDIO_NAMESPACES`. Для записи используйте `memory_propose`. Заметка ждёт проверки (`PROPOSED`) или попадает в карантин (`QUARANTINED`).
 
 ```json
 {
@@ -95,7 +96,7 @@ wardmem verify --vault "$HOME/.wardmem/vault" --data-dir "$HOME/.wardmem/data"
 
 - Markdown — источник истины. SQLite FTS5 — индекс, который можно пересобрать.
 - Уровни доверия: `verified`, `agent_draft` и `quarantined`. Поиск скрывает карантин, пока его явно не запросят.
-- Источники `web`, `email` и `external_agent` сохраняются как `quarantined`, пока владелец их не повысит.
+- Источники `web`, `email` и `external_agent` сохраняются как `quarantined`, пока их не одобрит владелец или оркестратор.
 - Проверки записи по умолчанию отклоняют секреты и PII (`WM-SEC-*`). Эвристики инъекций и Unicode добавляют предупреждения вроде `SG-INJ-001`.
 - Каждая принятая запись, отказ, promote, revoke и retract дописывается в `audit.jsonl` с цепочкой хешей BLAKE3.
 - ACL пространств имён использует хешированные токены. Loopback HTTP требует Bearer-токен.
@@ -110,11 +111,13 @@ wardmem verify --vault "$HOME/.wardmem/vault" --data-dir "$HOME/.wardmem/data"
 | [mem0](https://github.com/mem0ai/mem0) | Слой памяти: библиотека, свой сервер и облачная платформа | Библиотека / сервер / облако | Готовая память для приложений и агентов |
 | [Letta](https://github.com/letta-ai/letta-code) | Среда агентов с памятью | Локальный CLI, App Server или размещённые приложения | Агенты, которые хранят и обновляют свою память |
 
-wardmem хранит память агента обычными файлами на своей машине, записывает, кто что написал, и удерживает недоверенные записи, пока владелец их не повысит.
+wardmem хранит память агента обычными файлами на своей машине, записывает, кто что написал, и удерживает недоверенные записи, пока их не одобрит владелец или оркестратор.
 
 ## Статус
 
-**v0.6.1** добавляет `active_rules_digest`, `changes_since`, скрытие заменённых заметок в обычном поиске, подсказки политики при отказе в доступе и поля `author` / `purpose` / `local_time`. Совместимость с v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1, v0.3 Memory Engine, v0.4 sync/ops, метриками v0.5 и исправлениями v0.6.0 сохранена. Исторические значения `dag_hash` из v0.3–v0.5 по-прежнему принимаются при verify и sync.
+В **v0.7.0** появились [пять ролей](docs/ROLES.md). По умолчанию stdio использует роль Agent. Для старых токенов роль определяется по их правам. Перед обновлением проверьте автоматическую запись заметок.
+
+В **v0.6.1** появились `active_rules_digest`, `changes_since`, скрытие заменённых заметок в обычном поиске, подсказки политики при отказе в доступе и поля `author` / `purpose` / `local_time`. Совместимость с v0.1 Markdown / `stdio` / loopback HTTP, v0.2 AMCP/1, v0.3 Memory Engine, v0.4 sync/ops, метриками v0.5 и исправлениями v0.6.0 сохранена. Исторические значения `dag_hash` из v0.3–v0.5 по-прежнему принимаются при verify и sync.
 
 Заметки о выпусках: [`CHANGELOG.md`](CHANGELOG.md).
 
@@ -152,7 +155,7 @@ cargo test --locked --features psd-drift
 ## CLI
 
 ```bash
-wardmem serve --vault ./vault --data-dir ./data --transport stdio --export-root ./export
+wardmem serve --vault ./vault --data-dir ./data --transport stdio --owner --export-root ./export
 wardmem serve --vault ./vault --data-dir ./data --transport http --bind 127.0.0.1:8765
 wardmem verify --vault ./vault --data-dir ./data
 wardmem reindex --vault ./vault --data-dir ./data
@@ -185,7 +188,7 @@ wardmem verify --vault ./vault --data-dir ./data --json
 
 `token add` читает токен из `--token-env`, stdin либо генерирует его и печатает один раз. Токены в открытом виде никогда не хранятся.
 
-`stdio` аутентифицирует как локального владельца, если не задан `--token-env`. Loopback HTTP требует Bearer-токен и отклоняет bind не на loopback. Публичные значения Host/Origin принимаются только если они указаны через `--allowed-host` / `--allowed-origin`.
+Для доверенной сессии Owner добавьте `--owner` в массив `args`. Сервер выдаст предупреждение в stderr. [Роли и переход с 0.6.x](docs/ROLES.md). Loopback HTTP требует Bearer-токен и отклоняет bind не на loopback. Публичные значения Host/Origin принимаются только если они указаны через `--allowed-host` / `--allowed-origin`.
 
 `import-obsidian` обходит исходное хранилище с `follow_links(false)`, пропускает скрытые каталоги, отклоняет symlink, выходящие за пределы, запускает проверку записи и не изменяет исходные файлы. Уровень доверия по умолчанию — `agent_draft`. `--trust verified` доступен только владельцу. `--dry-run` сообщает количества и ID пропущенных правил без записи.
 
@@ -204,7 +207,7 @@ wardmem verify --vault ./vault --data-dir ./data --json
 | `memory_revoke` | `promote` | false |
 | `memory_retract` | `promote` | false |
 | `memory_history` | `read` | true |
-| `memory_verify` | `read` | true |
+| `memory_verify` | `read` кроме `external_agent` | true |
 | `memory_export_md` | владелец, только `stdio` | false |
 | `memory_reindex` | владелец, только `stdio` | false |
 
@@ -256,7 +259,7 @@ python3 contrib/wardmem_bridge.py --profile default --config-dir ~/.config/wardm
 
 ## Более ранние транскрипты
 
-GIF в шапке — текущее демо v0.6.1. Старые транскрипты одноразовых стендов лежат в `docs/assets/`:
+GIF в шапке — демо v0.6.1. Старые транскрипты одноразовых стендов лежат в `docs/assets/`:
 
 - v0.5.0: [`docs/assets/wardmem-v050-live-demo.txt`](docs/assets/wardmem-v050-live-demo.txt)
 - v0.4.0: [`docs/assets/wardmem-v040-live-demo.txt`](docs/assets/wardmem-v040-live-demo.txt)
@@ -267,7 +270,7 @@ GIF в шапке — текущее демо v0.6.1. Старые транск�
 
 ### Запись, поиск `as_of`, pack, retract
 
-Запустите локальный MCP-сервер и отправьте JSON-RPC по `stdio` (или Streamable HTTP `/mcp` с `Authorization: Bearer <YOUR_TOKEN>`):
+Запустите локальный MCP-сервер с `--stdio-role orchestrator --stdio-namespace notes` и отправьте JSON-RPC по `stdio` (или Streamable HTTP `/mcp` с `Authorization: Bearer <YOUR_TOKEN>`):
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_write","arguments":{"namespace":"notes","title":"Standup 2026-03-01","body":"Ship the notes index and keep Markdown as source of truth.","origin_kind":"owner"}}}
@@ -352,7 +355,7 @@ cargo run --locked --example bench -- 10000
 - Оценки аномалий, KL drift и расстояния SimHash — классические эвристики. Пустые или крошечные namespace остаются на консервативном недоверенном prior, пока нет хотя бы двух базовых образцов.
 - Опубликованные smoke-цифры в [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) включают запись 10 000 заметок за 116015 мс на машине того прогона. Поиск в той же таблице оставался заметно ниже 1 мс. Это измерения одного запуска.
 - После публикации на crates.io ставьте через `cargo install wardmem --locked`; иначе используйте бинарник из GitHub Releases или установку из git.
-- Релиз GitHub `v0.6.1` содержит готовые бинарники из раздела «Установка».
+- Команды в разделе «Установка» рассчитаны на файлы релиза `v0.7.0`.
 
 ## Структура
 

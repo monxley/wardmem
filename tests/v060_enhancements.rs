@@ -5,6 +5,7 @@ use wardmem::{index::Index, Capability, Error, OriginKind, Principal, SearchQuer
 
 fn reader() -> Principal {
     Principal {
+        role: wardmem::Role::Orchestrator,
         client_id: "reader".into(),
         namespaces: vec!["rules".into(), "notes".into(), "rules".into()],
         capabilities: vec![
