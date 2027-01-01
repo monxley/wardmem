@@ -146,7 +146,7 @@ jobs:
       - name: Build
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
-        run: cargo build --locked --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --all-features --target ${{ matrix.target }}
       - name: Stage artifact
         env:
           EXPECTED_VERSION: ${{ needs.prepare.outputs.expected_version }}

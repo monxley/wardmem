@@ -3,9 +3,9 @@ mod common;
 use std::collections::HashMap;
 use std::fs;
 
-use wardmem::engine::{
-    activation, compact_budget_fits_cell, detect_kl_drift, pack_facts, packed_amcp_bytes,
-};
+use wardmem::engine::{activation, detect_kl_drift, pack_facts};
+#[cfg(feature = "advanced")]
+use wardmem::engine::{compact_budget_fits_cell, packed_amcp_bytes};
 use wardmem::index::SearchQuery;
 use wardmem::store::WriteRequest;
 use wardmem::{namespace_index_path, Authority, BeliefState, MemoryPhase, OriginKind, TrustLevel};
@@ -240,8 +240,11 @@ fn hybrid_search_and_pack_respect_budget_and_amcp_cell() {
         .unwrap();
     assert!(packed.used_tokens <= 32);
     assert!(!packed.facts.is_empty());
-    assert_eq!(packed_amcp_bytes(&packed).unwrap(), 4096);
-    assert!(compact_budget_fits_cell(&packed));
+    #[cfg(feature = "advanced")]
+    {
+        assert_eq!(packed_amcp_bytes(&packed).unwrap(), 4096);
+        assert!(compact_budget_fits_cell(&packed));
+    }
 
     let ns_path = namespace_index_path(&env.data, "team-a");
     assert!(ns_path.exists(), "per-namespace index missing: {ns_path:?}");

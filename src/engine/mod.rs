@@ -20,10 +20,9 @@ pub use crdt::{belief_key, resolve_belief, AuthorityWrite, BeliefDecision};
 pub use info::{
     bhattacharyya_fidelity, fuchs_van_de_graaf_holds, note_distribution, trace_distance, SparseDist,
 };
-pub use pack::{
-    compact_budget_fits_cell, estimate_tokens, pack_facts, packed_amcp_bytes, PackResult,
-    PackedFact,
-};
+#[cfg(feature = "advanced")]
+pub use pack::{compact_budget_fits_cell, packed_amcp_bytes};
+pub use pack::{estimate_tokens, pack_facts, PackResult, PackedFact};
 pub use retrieve::{hybrid_fuse, HybridCandidate, RRF_K};
 pub use taint::{derived_closure, RetractReport};
 pub use temporal::merkle_root;

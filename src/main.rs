@@ -400,26 +400,51 @@ fn run() -> wardmem::Result<ExitCode> {
                     Ok(ExitCode::SUCCESS)
                 }
                 "amcp" => {
-                    let http_addr: SocketAddr = parse_bind(&bind)?;
-                    let noise_addr: SocketAddr = parse_bind(&noise_bind)?;
-                    let config = wardmem::amcp::AmcpConfig {
-                        epoch_secs: amcp_epoch_secs,
-                        grace_secs: amcp_grace_secs,
-                        quota: amcp_quota,
-                        slot_ms: amcp_slot_ms,
-                        jitter_ms: amcp_jitter_ms,
-                        search_deadline_ms: amcp_search_deadline_ms,
-                        http_endpoint: format!("http://{http_addr}/amcp"),
-                        noise_endpoint: noise_addr.to_string(),
-                    };
-                    let engine = wardmem::amcp::AmcpEngine::new(store, data_dir, config)?;
-                    engine.set_privacy(privacy);
-                    tokio_block(wardmem::amcp::serve_amcp(
-                        std::sync::Arc::new(engine),
-                        http_addr,
-                        noise_addr,
-                    ))?;
-                    Ok(ExitCode::SUCCESS)
+                    wardmem::features::require(
+                        wardmem::features::ADVANCED,
+                        "advanced",
+                        "AMCP transport",
+                    )?;
+                    #[cfg(feature = "advanced")]
+                    {
+                        let http_addr: SocketAddr = parse_bind(&bind)?;
+                        let noise_addr: SocketAddr = parse_bind(&noise_bind)?;
+                        let config = wardmem::amcp::AmcpConfig {
+                            epoch_secs: amcp_epoch_secs,
+                            grace_secs: amcp_grace_secs,
+                            quota: amcp_quota,
+                            slot_ms: amcp_slot_ms,
+                            jitter_ms: amcp_jitter_ms,
+                            search_deadline_ms: amcp_search_deadline_ms,
+                            http_endpoint: format!("http://{http_addr}/amcp"),
+                            noise_endpoint: noise_addr.to_string(),
+                        };
+                        let engine = wardmem::amcp::AmcpEngine::new(store, data_dir, config)?;
+                        engine.set_privacy(privacy);
+                        tokio_block(wardmem::amcp::serve_amcp(
+                            std::sync::Arc::new(engine),
+                            http_addr,
+                            noise_addr,
+                        ))?;
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    #[cfg(not(feature = "advanced"))]
+                    {
+                        let _ = (
+                            store,
+                            data_dir,
+                            bind,
+                            noise_bind,
+                            amcp_epoch_secs,
+                            amcp_grace_secs,
+                            amcp_quota,
+                            amcp_slot_ms,
+                            amcp_jitter_ms,
+                            amcp_search_deadline_ms,
+                            privacy,
+                        );
+                        unreachable!("AMCP transport requires the advanced feature")
+                    }
                 }
                 other => Err(wardmem::Error::Message(format!(
                     "unknown transport {other}"
@@ -427,8 +452,17 @@ fn run() -> wardmem::Result<ExitCode> {
             }
         }
         Command::Bridge { profile, store } => {
-            tokio_block(wardmem::amcp::serve_bridge(&profile, store))?;
-            Ok(ExitCode::SUCCESS)
+            wardmem::features::require(wardmem::features::ADVANCED, "advanced", "wardmem bridge")?;
+            #[cfg(feature = "advanced")]
+            {
+                tokio_block(wardmem::amcp::serve_bridge(&profile, store))?;
+                Ok(ExitCode::SUCCESS)
+            }
+            #[cfg(not(feature = "advanced"))]
+            {
+                let _ = (profile, store);
+                unreachable!("wardmem bridge requires the advanced feature")
+            }
         }
         Command::Invite {
             data_dir,
@@ -438,24 +472,42 @@ fn run() -> wardmem::Result<ExitCode> {
             http_endpoint,
             noise_endpoint,
         } => {
-            let uri = wardmem::amcp::cli::invite(
-                &data_dir,
-                &namespace,
-                &cap,
-                &ttl,
-                &http_endpoint,
-                &noise_endpoint,
-            )?;
-            println!("{uri}");
-            Ok(ExitCode::SUCCESS)
+            wardmem::features::require(wardmem::features::ADVANCED, "advanced", "wardmem invite")?;
+            #[cfg(feature = "advanced")]
+            {
+                let uri = wardmem::amcp::cli::invite(
+                    &data_dir,
+                    &namespace,
+                    &cap,
+                    &ttl,
+                    &http_endpoint,
+                    &noise_endpoint,
+                )?;
+                println!("{uri}");
+                Ok(ExitCode::SUCCESS)
+            }
+            #[cfg(not(feature = "advanced"))]
+            {
+                let _ = (data_dir, namespace, cap, ttl, http_endpoint, noise_endpoint);
+                unreachable!("wardmem invite requires the advanced feature")
+            }
         }
         Command::Connect {
             uri,
             profile,
             store,
         } => {
-            tokio_block(wardmem::amcp::cli::connect(&uri, &profile, &store))?;
-            Ok(ExitCode::SUCCESS)
+            wardmem::features::require(wardmem::features::ADVANCED, "advanced", "wardmem connect")?;
+            #[cfg(feature = "advanced")]
+            {
+                tokio_block(wardmem::amcp::cli::connect(&uri, &profile, &store))?;
+                Ok(ExitCode::SUCCESS)
+            }
+            #[cfg(not(feature = "advanced"))]
+            {
+                let _ = (uri, profile, store);
+                unreachable!("wardmem connect requires the advanced feature")
+            }
         }
         Command::Delegate {
             store,
@@ -463,18 +515,44 @@ fn run() -> wardmem::Result<ExitCode> {
             count,
             cap,
         } => {
-            let exported =
-                tokio_block_value(wardmem::amcp::cli::delegate(&store, &profile, count, &cap))?;
-            println!("{exported}");
-            Ok(ExitCode::SUCCESS)
+            wardmem::features::require(
+                wardmem::features::ADVANCED,
+                "advanced",
+                "wardmem delegate",
+            )?;
+            #[cfg(feature = "advanced")]
+            {
+                let exported =
+                    tokio_block_value(wardmem::amcp::cli::delegate(&store, &profile, count, &cap))?;
+                println!("{exported}");
+                Ok(ExitCode::SUCCESS)
+            }
+            #[cfg(not(feature = "advanced"))]
+            {
+                let _ = (store, profile, count, cap);
+                unreachable!("wardmem delegate requires the advanced feature")
+            }
         }
         Command::QuarantineReset {
             data_dir,
             namespace,
         } => {
-            wardmem::amcp::cli::quarantine_reset(&data_dir, &namespace)?;
-            println!("reset {namespace}");
-            Ok(ExitCode::SUCCESS)
+            wardmem::features::require(
+                wardmem::features::ADVANCED,
+                "advanced",
+                "wardmem quarantine-reset",
+            )?;
+            #[cfg(feature = "advanced")]
+            {
+                wardmem::amcp::cli::quarantine_reset(&data_dir, &namespace)?;
+                println!("reset {namespace}");
+                Ok(ExitCode::SUCCESS)
+            }
+            #[cfg(not(feature = "advanced"))]
+            {
+                let _ = (data_dir, namespace);
+                unreachable!("wardmem quarantine-reset requires the advanced feature")
+            }
         }
         Command::ImportObsidian {
             src,
@@ -682,40 +760,60 @@ fn run() -> wardmem::Result<ExitCode> {
             keygen,
             pqnoise,
         } => {
-            if keygen {
-                let key = wardmem::sync::load_or_create_key(&data_dir, &namespace)?;
-                println!(
-                    "sync key ready path={} fingerprint={}",
-                    wardmem::sync::key_path(&data_dir, &namespace).display(),
-                    blake3::hash(&key).to_hex()
-                );
-                return Ok(ExitCode::SUCCESS);
+            wardmem::features::require(wardmem::features::SYNC, "sync", "wardmem sync")?;
+            if pqnoise {
+                wardmem::features::require(
+                    wardmem::features::ADVANCED,
+                    "advanced",
+                    "wardmem sync --pqnoise",
+                )?;
             }
-            if let Some(bind) = listen {
-                let store = open_store(vault, data_dir.clone())?;
-                let addr: SocketAddr = wardmem::mcp::parse_bind(&bind)?;
-                tokio_block(wardmem::sync::listen(
-                    store, data_dir, namespace, addr, pqnoise,
-                ))?;
-                return Ok(ExitCode::SUCCESS);
+            #[cfg(feature = "sync")]
+            {
+                if keygen {
+                    let key = wardmem::sync::load_or_create_key(&data_dir, &namespace)?;
+                    println!(
+                        "sync key ready path={} fingerprint={}",
+                        wardmem::sync::key_path(&data_dir, &namespace).display(),
+                        blake3::hash(&key).to_hex()
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+                if let Some(bind) = listen {
+                    let store = open_store(vault, data_dir.clone())?;
+                    let addr: SocketAddr = wardmem::mcp::parse_bind(&bind)?;
+                    tokio_block(wardmem::sync::listen(
+                        store, data_dir, namespace, addr, pqnoise,
+                    ))?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                if let Some(peer) = peer {
+                    let mut store = open_store(vault, data_dir.clone())?;
+                    let addr: SocketAddr = peer.parse().map_err(|_| {
+                        wardmem::Error::Message("invalid --peer address".to_string())
+                    })?;
+                    let report = tokio_block_value(wardmem::sync::pull(
+                        &mut store, &data_dir, &namespace, addr, pqnoise,
+                    ))?;
+                    println!(
+                        "synced namespace={} pulled={} pushed={} lag={} local_head={}",
+                        report.namespace,
+                        report.pulled,
+                        report.pushed,
+                        report.lag,
+                        report.local_head
+                    );
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Err(wardmem::Error::Message(
+                    "sync requires --keygen, --listen, or --peer".to_string(),
+                ))
             }
-            if let Some(peer) = peer {
-                let mut store = open_store(vault, data_dir.clone())?;
-                let addr: SocketAddr = peer
-                    .parse()
-                    .map_err(|_| wardmem::Error::Message("invalid --peer address".to_string()))?;
-                let report = tokio_block_value(wardmem::sync::pull(
-                    &mut store, &data_dir, &namespace, addr, pqnoise,
-                ))?;
-                println!(
-                    "synced namespace={} pulled={} pushed={} lag={} local_head={}",
-                    report.namespace, report.pulled, report.pushed, report.lag, report.local_head
-                );
-                return Ok(ExitCode::SUCCESS);
+            #[cfg(not(feature = "sync"))]
+            {
+                let _ = (vault, data_dir, namespace, listen, peer, keygen, pqnoise);
+                unreachable!("wardmem sync requires the sync feature")
             }
-            Err(wardmem::Error::Message(
-                "sync requires --keygen, --listen, or --peer".to_string(),
-            ))
         }
         Command::Migrate {
             vault,
@@ -740,17 +838,26 @@ fn run() -> wardmem::Result<ExitCode> {
             config,
             health,
         } => {
-            let fleet = wardmem::ops::fleet::load_fleet_config(config.as_deref())?;
-            let report = if health {
-                tokio_block_value(wardmem::ops::fleet_health(&vault, &data_dir, &fleet))?
-            } else {
-                wardmem::ops::fleet_status(&vault, &data_dir, &fleet)?
-            };
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            if health && !report.healthy {
-                Ok(ExitCode::from(2))
-            } else {
-                Ok(ExitCode::SUCCESS)
+            wardmem::features::require(wardmem::features::SYNC, "sync", "wardmem fleet")?;
+            #[cfg(feature = "sync")]
+            {
+                let fleet = wardmem::ops::fleet::load_fleet_config(config.as_deref())?;
+                let report = if health {
+                    tokio_block_value(wardmem::ops::fleet_health(&vault, &data_dir, &fleet))?
+                } else {
+                    wardmem::ops::fleet_status(&vault, &data_dir, &fleet)?
+                };
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                if health && !report.healthy {
+                    Ok(ExitCode::from(2))
+                } else {
+                    Ok(ExitCode::SUCCESS)
+                }
+            }
+            #[cfg(not(feature = "sync"))]
+            {
+                let _ = (vault, data_dir, config, health);
+                unreachable!("wardmem fleet requires the sync feature")
             }
         }
         Command::Backup {
@@ -908,6 +1015,7 @@ where
     runtime.block_on(future)
 }
 
+#[cfg(any(feature = "sync", feature = "advanced"))]
 fn tokio_block_value<F, T>(future: F) -> wardmem::Result<T>
 where
     F: std::future::Future<Output = wardmem::Result<T>>,

@@ -217,6 +217,7 @@ fn token_revoke_and_rotate_cli() {
     assert!(revoke.status.success(), "{:?}", revoke);
 }
 
+#[cfg(all(feature = "privacy", feature = "advanced"))]
 #[test]
 fn serve_privacy_flags_are_accepted() {
     let privacy = wardmem::privacy::ServePrivacy::parse(
