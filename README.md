@@ -397,6 +397,20 @@ Policy lives in `data/wardmem.json`:
 - **v0.4–v0.6:** E2EE sync, PQNoise, migrate/fleet/metrics, tombstone-preserving reindex, RFC 6962 Merkle trees. See [`CHANGELOG.md`](CHANGELOG.md)
 - Remote HTTPS only behind a TLS reverse proxy: [`docs/REMOTE_HTTPS.md`](docs/REMOTE_HTTPS.md)
 
+## Measured
+
+Figures from 2027-01-01 on `wardmem 0.6.1` (4 vCPU / 16 GiB Linux). Full method, Wilson intervals and weak spots: [`docs/METRICS.md`](docs/METRICS.md).
+
+| Metric | Value |
+| --- | --- |
+| Guard FPR / FNR (`agent_propose`, n=322) | 10.7% (6.7–16.6) / 16.9% (12.0–23.2) |
+| Secrets / PII / Unicode FNR | 0.0% on this corpus |
+| Search p50 stdio / HTTP | 42.7 ms / 43.9 ms |
+| Propose p50 stdio / HTTP | 25.2 ms / 26.1 ms |
+| Digest p50 stdio / HTTP | 2.6 ms / 3.3 ms |
+| RSS idle / peak | 55 MiB / 83 MiB |
+| 45 min soak | 5,400 ops, 0 errors, RSS +22 MiB |
+
 ## Benchmarks
 
 Reproducible smoke numbers live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).

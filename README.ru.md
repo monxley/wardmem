@@ -355,6 +355,20 @@ wardmem promote --vault ./vault --data-dir ./data --id <id> --to verified --reas
 - **v0.4–v0.6:** E2EE sync, PQNoise, migrate/fleet/metrics, tombstone при reindex, деревья Merkle RFC 6962. См. [`CHANGELOG.md`](CHANGELOG.md)
 - Удалённый HTTPS только за TLS reverse-proxy: [`docs/REMOTE_HTTPS.md`](docs/REMOTE_HTTPS.md)
 
+## Измерения
+
+Цифры от 2027-01-01 на `wardmem 0.6.1` (4 vCPU / 16 ГиБ Linux). Метод, интервалы Уилсона и слабые места: [`docs/METRICS.md`](docs/METRICS.md).
+
+| Метрика | Значение |
+| --- | --- |
+| Guard FPR / FNR (`agent_propose`, n=322) | 10.7% (6.7–16.6) / 16.9% (12.0–23.2) |
+| FNR секретов / PII / Unicode | 0.0% на этом корпусе |
+| Search p50 stdio / HTTP | 42.7 мс / 43.9 мс |
+| Propose p50 stdio / HTTP | 25.2 мс / 26.1 мс |
+| Digest p50 stdio / HTTP | 2.6 мс / 3.3 мс |
+| RSS idle / peak | 55 МиБ / 83 МиБ |
+| Soak 45 мин | 5 400 вызовов, 0 ошибок, RSS +22 МиБ |
+
 ## Бенчмарки
 
 Воспроизводимые smoke-цифры находятся в [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).

@@ -43,8 +43,19 @@ The harness registers fresh random credentials through the CLI environment optio
 ```sh
 BINARY=./target/release/wardmem bench/run_soak.sh --duration 45m --rate 2 --clients 40
 nohup bench/run_soak.sh --duration 8h --output bench/results/night.json >bench/results/night.log 2>&1 &
-systemd-run --user --unit=wardmem-bench --working-directory="$PWD" -p CPUQuota=150% -p KillMode=mixed --setenv=BINARY="$PWD/target/release/wardmem" "$PWD/bench/run_soak.sh" --duration 24h --output bench/results/day.json
 ```
+
+### 24-hour soak
+
+`bench/run_soak_24h.sh` runs a 24-hour soak against a disposable local instance. It builds on `run_soak.sh`: nice level 19, idle I/O priority, affinity to at most two CPUs, a temporary vault and data directory, and loopback HTTP on a separate port (default `18765`). Port 8765 is refused. The harness never opens `/var/lib/wardmem`. Do not point the script at a production store. This repository documents the command; the 24-hour run itself is not part of the published 45-minute proof.
+
+```sh
+cargo build --locked --release
+BINARY=./target/release/wardmem PORT=18765 bench/run_soak_24h.sh
+# optional: OUTPUT=bench/results/soak-24h.json CPUS=1 BINARY=./target/release/wardmem bench/run_soak_24h.sh
+```
+
+Stop with SIGTERM on the wrapper PID. The harness finishes the current window and verifies the temporary store.
 
 The service example caps CPU time at 1.5 cores in addition to the wrapper priorities and affinity. Send SIGTERM to the wrapper PID, or stop the service, to finish the current window and verify the store. Allow enough time for in-flight calls and final verification.
 
@@ -75,5 +86,6 @@ Each window (default `--window 5m`) appends a flushed line to the adjacent `.sam
 
 ## Baseline
 
-`results/baseline-<date>.json` holds the first baseline from a staging instance of
-the `main` binary. It is a measurement record, not a published report.
+Published measurement JSON is under [`results/2027-01-02/`](results/2027-01-02/).
+The public write-up is [`docs/METRICS.md`](../docs/METRICS.md). Namespace labels
+in the committed JSON use generic `ns-*` names; weights match the original run.
