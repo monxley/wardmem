@@ -7,6 +7,7 @@
 [![CI](https://github.com/monxley/wardmem/actions/workflows/ci.yml/badge.svg)](https://github.com/monxley/wardmem/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/monxley/wardmem)](https://github.com/monxley/wardmem/releases/latest)
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/monxley/wardmem)
 
 ![демо wardmem: запись, поиск, отказ секрета, предупреждение на владельческой вставке, карантин недоверенной заметки, проверка журнала](docs/assets/wardmem-demo.gif)
 
