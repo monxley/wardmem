@@ -6,7 +6,10 @@
 - `full_resync` returns the whole matching slice and pages with `next_cursor` and `truncated: true` when the default limit or the result cap cannot hold every rule.
 - `wardmem doctor` does not create a missing vault or data directory. It reports a hint and exits 2 until those directories exist.
 - `docs/MCP-PAGING.md` documents `changes_since` cursors as opaque audit entry hashes.
-- Crash recovery removes staging lock files and `split_tx_notes` rows. `split_note` updates anomaly baselines. A staged file tampered after commit is moved to `.staging/quarantine/`, and `verify` reports that quarantine. Redact mode masks a secret that was already on disk.
+- Crash recovery removes staging lock files and `split_tx_notes` rows. `split_note` updates anomaly baselines. A staged file tampered after commit is moved to `.staging-quarantine/`, and `verify` reports that quarantine. Redact mode masks a secret that was already on disk.
+- `split_note` reads the raw source note. Read masking applies only to caller-visible results. The source hash is checked before commit, and a retry after a successful split writes nothing.
+- Doctor opens the vault read-only, does not run staging recovery, and reports staging leftovers without deleting them.
+- A missing split transaction folder leaves `split_tx_notes` in place, quarantines any file that can still be found, and makes `verify` fail.
 
 ## [0.8.0] - 2027-01-02
 

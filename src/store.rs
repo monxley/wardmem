@@ -221,6 +221,61 @@ impl MemoryStore {
         Ok(store)
     }
 
+    /// Open an existing vault without creating files, recovering staging, or flushing the outbox.
+    pub fn open_readonly(config: StoreConfig) -> Result<Self> {
+        if !config.vault_root.exists() || !config.data_dir.exists() {
+            return Err(Error::Message(
+                "vault or data directory is missing".to_string(),
+            ));
+        }
+        let audit = AuditLog::open_readonly(config.audit_path())?;
+        let index = Index::open_readonly(config.index_path())?;
+        let tokens = TokenStore::open(config.data_dir.join("tokens.json"))?;
+        let policy = PolicyConfig::load(&config.data_dir)?;
+        let sync_trust = load_sync_trust(&config.data_dir)?;
+        let mut baselines = HashMap::new();
+        if let Ok(stored) = index.load_baselines() {
+            for (ns, payload) in stored {
+                if let Ok(baseline) = serde_json::from_str::<NamespaceBaseline>(&payload) {
+                    baselines.insert(ns, baseline);
+                }
+            }
+        }
+        Ok(Self {
+            config: config.clone(),
+            audit,
+            index,
+            ns_indexes: NamespaceIndexes::empty(&config.data_dir),
+            tokens,
+            guard_mode: GuardMode::Reject,
+            policy,
+            limiter: RateLimiter::default(),
+            read_limiter: Default::default(),
+            breaker: CircuitBreaker::default(),
+            baselines,
+            sync_trust,
+            #[cfg(feature = "test-hooks")]
+            split_fail_after_atom: None,
+            #[cfg(feature = "test-hooks")]
+            audit_fail_flush: false,
+            #[cfg(feature = "test-hooks")]
+            split_crash_after_commit: false,
+        })
+    }
+
+    pub fn staging_leftovers(&self) -> Result<Vec<String>> {
+        let mut leftovers = Vec::new();
+        let staging = self.config.vault_root.join(".staging");
+        if staging.is_dir() {
+            for entry in fs::read_dir(&staging)? {
+                let entry = entry?;
+                leftovers.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        leftovers.sort();
+        Ok(leftovers)
+    }
+
     #[cfg(feature = "test-hooks")]
     pub fn set_split_fail_after_atom(&mut self, value: Option<usize>) {
         self.split_fail_after_atom = value;
@@ -906,9 +961,9 @@ impl MemoryStore {
         }
     }
 
-    pub fn get_as(&self, principal: &Principal, id: &str) -> Result<Note> {
+    fn load_note_authorized(&self, principal: &Principal, id: &str) -> Result<Note> {
         self.check_read_limit(principal)?;
-        let mut note = self.load_note_by_id(id).map_err(|_| Error::Unauthorized)?;
+        let note = self.load_note_by_id(id).map_err(|_| Error::Unauthorized)?;
         let namespace = note.namespace().unwrap_or_default();
         if !principal.allows_namespace(&namespace) {
             return Err(Error::Unauthorized);
@@ -916,6 +971,11 @@ impl MemoryStore {
         if note.trust_level() == TrustLevel::Quarantined && !principal.has(Capability::Promote) {
             return Err(Error::Unauthorized);
         }
+        Ok(note)
+    }
+
+    pub fn get_as(&self, principal: &Principal, id: &str) -> Result<Note> {
+        let mut note = self.load_note_authorized(principal, id)?;
         self.redact_note_for_read(&mut note);
         let _ = self.index.record_access(id, record_now_unix());
         if let Some(ns) = note.namespace() {
@@ -1473,19 +1533,33 @@ impl MemoryStore {
                 continue;
             }
             if !dir.is_dir() {
-                let _ = fs::remove_file(&dir);
                 continue;
             }
-            let txid = dir.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            let txid = dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("")
+                .to_string();
+            if txid == "quarantine" {
+                continue;
+            }
             let lock_path = staging.join(format!("{txid}.lock"));
-            let Some(_lock) = crate::fsutil::FileLock::try_exclusive(&lock_path)? else {
+            let Some(lock) = crate::fsutil::FileLock::try_exclusive(&lock_path)? else {
                 continue;
             };
             let _ = self.recover_staging_dir(&dir);
+            let unresolved = self
+                .index
+                .split_tx_rows(&txid)?
+                .into_iter()
+                .any(|(_, _, path)| !self.config.vault_root.join(&path).is_file());
+            if unresolved {
+                let _ = lock.unlink_held(&lock_path);
+                continue;
+            }
             let _ = fs::remove_dir_all(&dir);
-            let _ = self.index.clear_split_tx(txid);
-            drop(_lock);
-            let _ = fs::remove_file(&lock_path);
+            let _ = self.index.clear_split_tx(&txid);
+            let _ = lock.unlink_held(&lock_path);
         }
         if let Ok(entries) = fs::read_dir(&staging) {
             for entry in entries.flatten() {
@@ -1499,15 +1573,90 @@ impl MemoryStore {
                 if staging.join(txid).exists() {
                     continue;
                 }
-                let Some(_lock) = crate::fsutil::FileLock::try_exclusive(&path)? else {
+                let Some(lock) = crate::fsutil::FileLock::try_exclusive(&path)? else {
                     continue;
                 };
-                let _ = self.index.clear_split_tx(txid);
-                drop(_lock);
-                let _ = fs::remove_file(&path);
+                if self.index.split_tx_rows(txid)?.is_empty() {
+                    let _ = lock.unlink_held(&path);
+                } else {
+                    drop(lock);
+                }
+            }
+        }
+        self.reconcile_missing_split_txs()?;
+        Ok(())
+    }
+
+    fn quarantine_dir(&self) -> PathBuf {
+        self.config.vault_root.join(".staging-quarantine")
+    }
+
+    fn quarantine_file(&self, source: &Path, name: &str) -> Result<()> {
+        if !source.is_file() {
+            return Ok(());
+        }
+        let quarantine = self.quarantine_dir();
+        fs::create_dir_all(&quarantine)?;
+        let dest = quarantine.join(name);
+        if dest.exists() {
+            return Ok(());
+        }
+        fs::rename(source, dest)?;
+        Ok(())
+    }
+
+    fn reconcile_missing_split_txs(&self) -> Result<()> {
+        let staging = self.config.vault_root.join(".staging");
+        for txid in self.index.split_tx_ids()? {
+            if staging.join(&txid).is_dir() {
+                continue;
+            }
+            for (id, hash, path) in self.index.split_tx_rows(&txid)? {
+                let dest = self.config.vault_root.join(&path);
+                if dest.is_file() {
+                    let matches = read_note(&self.config.vault_root, Path::new(&path))
+                        .ok()
+                        .and_then(|note| note.content_hash().ok())
+                        .is_some_and(|computed| computed == hash);
+                    if matches {
+                        continue;
+                    }
+                    self.quarantine_file(&dest, &format!("{txid}-{id}.md"))?;
+                    continue;
+                }
+                if let Some(found) = self.find_note_file(&id)? {
+                    self.quarantine_file(&found, &format!("{txid}-{id}.md"))?;
+                }
             }
         }
         Ok(())
+    }
+
+    fn find_note_file(&self, id: &str) -> Result<Option<PathBuf>> {
+        for entry in WalkDir::new(&self.config.vault_root)
+            .into_iter()
+            .filter_map(|entry| entry.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(&self.config.vault_root) else {
+                continue;
+            };
+            if is_staging_relative(relative) {
+                continue;
+            }
+            if let Ok(note) = read_note(&self.config.vault_root, relative) {
+                if note.id().as_deref() == Some(id) {
+                    return Ok(Some(path.to_path_buf()));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn recover_staging_dir(&self, dir: &Path) -> Result<()> {
@@ -1563,10 +1712,7 @@ impl MemoryStore {
                 // A committed split whose staged bytes no longer match the
                 // recorded hash is evidence of tampering. Keep the file for
                 // inspection and let verify report it.
-                let quarantine = self.config.vault_root.join(".staging").join("quarantine");
-                let _ = fs::create_dir_all(&quarantine);
-                let quarantined = quarantine.join(format!("{txid}-{staged}"));
-                let _ = fs::rename(&staged_path, &quarantined);
+                let _ = self.quarantine_file(&staged_path, &format!("{txid}-{staged}"));
                 continue;
             }
             let dest_path = resolve_in_vault(&self.config.vault_root, Path::new(&recorded_path))?;
@@ -1970,7 +2116,7 @@ impl MemoryStore {
                 });
             }
         }
-        let quarantine = self.config.vault_root.join(".staging").join("quarantine");
+        let quarantine = self.quarantine_dir();
         if quarantine.is_dir() {
             let held = fs::read_dir(&quarantine)
                 .map(|entries| entries.flatten().count())
@@ -1983,6 +2129,20 @@ impl MemoryStore {
                     failure: Some(crate::audit::VerifyFailure {
                         seq: 0,
                         reason: format!("staging quarantine holds {held} tampered split file(s)"),
+                    }),
+                });
+            }
+        }
+        if let Ok(txids) = self.index.split_tx_ids() {
+            let staging = self.config.vault_root.join(".staging");
+            if txids.iter().any(|txid| !staging.join(txid).is_dir()) {
+                return Ok(crate::audit::VerifyReport {
+                    ok: false,
+                    entries: entries.len() as u64,
+                    head_hash: crate::audit::verify_journal(&entries).head_hash,
+                    failure: Some(crate::audit::VerifyFailure {
+                        seq: 0,
+                        reason: "split transaction folder is missing".to_string(),
                     }),
                 });
             }
@@ -2570,13 +2730,23 @@ impl MemoryStore {
         purpose: Option<&str>,
     ) -> Result<serde_json::Value> {
         require(principal, Capability::WriteVerified)?;
-        let original = self.get_as(principal, id)?;
+        let original = self.load_note_authorized(principal, id)?;
         let namespace = original
             .namespace()
             .unwrap_or_else(|| "default".to_string());
         authorize_namespace(principal, Some(&namespace))?;
         self.check_policy(principal, Some(&namespace), Some(original.origin_kind()))?;
-        let original_hash = original.get_str("hash");
+        if self
+            .index
+            .get(id)?
+            .is_some_and(|row| row.superseded_at.is_some())
+            || self.index.has_active_successor(&namespace, id)?
+        {
+            return Err(Error::Message(
+                "split_note refused because the source note is already split".into(),
+            ));
+        }
+        let original_hash = original.get_str("hash").unwrap_or(original.content_hash()?);
         let original_body = original.body.clone();
         let origin = original.origin_kind();
         let facts = crate::digest::split_atomic_facts(&original_body);
@@ -2585,15 +2755,15 @@ impl MemoryStore {
                 "split_note needs at least two atomic facts".into(),
             ));
         }
-        if let Some(expected) = &original_hash {
-            let actual = original.content_hash()?;
-            if expected != &actual && original.get_str("hash").as_deref() != Some(expected) {
-                return Err(Error::StaleHash {
-                    id: id.to_string(),
-                    expected: expected.clone(),
-                    actual,
-                });
-            }
+        let actual = original.content_hash()?;
+        if original_hash != actual
+            && original.get_str("hash").as_deref() != Some(original_hash.as_str())
+        {
+            return Err(Error::StaleHash {
+                id: id.to_string(),
+                expected: original_hash.clone(),
+                actual,
+            });
         }
         let author = original.get_str("author");
         let source_ref = original.get_str("source_ref");
@@ -2717,7 +2887,7 @@ impl MemoryStore {
                         summary,
                         purpose,
                         supersedes: None,
-                        expected_hash: original_hash.clone(),
+                        expected_hash: Some(original_hash.clone()),
                         taint,
                     },
                     &staging_dir,
@@ -2740,7 +2910,7 @@ impl MemoryStore {
                     summary: Some(format!("{} atomic facts", atom_ids.len())),
                     purpose,
                     supersedes: Some(id.to_string()),
-                    expected_hash: original_hash.clone(),
+                    expected_hash: Some(original_hash.clone()),
                     taint: successor_scored.taint,
                 },
                 &staging_dir,
@@ -2758,6 +2928,14 @@ impl MemoryStore {
             }
         };
 
+        let current = self.load_note_by_id(id)?;
+        if current.content_hash()? != original.content_hash()? || current.body != original_body {
+            let _ = fs::remove_dir_all(&staging_dir);
+            let _ = _staging_lock.unlink_held(&staging_root.join(format!("{txid}.lock")));
+            return Err(Error::Message(
+                "split_note source changed before commit".into(),
+            ));
+        }
         let commit = self.index.with_immediate(|index| {
             for item in prepared.iter().chain(std::iter::once(&successor)) {
                 index.upsert_note(&item.indexed)?;
@@ -2809,7 +2987,7 @@ impl MemoryStore {
         }
         let _ = fs::remove_dir_all(&staging_dir);
         self.index.clear_split_tx(&txid)?;
-        let _ = fs::remove_file(staging_root.join(format!("{txid}.lock")));
+        let _ = _staging_lock.unlink_held(&staging_root.join(format!("{txid}.lock")));
         for features in observations {
             self.baselines
                 .entry(namespace.clone())
@@ -2824,12 +3002,6 @@ impl MemoryStore {
             let _ = self.index.save_baseline(&namespace, &payload);
         }
         self.flush_audit_outbox()?;
-        let still = self.load_note_by_id(id)?;
-        if still.body != original_body {
-            return Err(Error::Message(
-                "split_note mutated the original note body".into(),
-            ));
-        }
         Ok(serde_json::json!({
             "original_id": id,
             "successor_id": successor.id,
@@ -3897,10 +4069,12 @@ fn write_staging_manifest(
 }
 
 fn is_staging_relative(relative: &Path) -> bool {
-    relative
-        .components()
-        .next()
-        .is_some_and(|part| part.as_os_str() == ".staging")
+    relative.components().next().is_some_and(|part| {
+        matches!(
+            part.as_os_str().to_str(),
+            Some(".staging" | ".staging-quarantine")
+        )
+    })
 }
 
 fn full_resync_required() -> serde_json::Value {

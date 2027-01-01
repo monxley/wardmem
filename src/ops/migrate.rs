@@ -91,10 +91,12 @@ fn has_markdown(root: &Path) -> bool {
         .filter_map(|e| e.ok())
         .any(|e| {
             e.path().extension().and_then(|s| s.to_str()) == Some("md")
-                && !e
-                    .path()
-                    .components()
-                    .any(|part| part.as_os_str() == ".staging")
+                && !e.path().components().any(|part| {
+                    matches!(
+                        part.as_os_str().to_str(),
+                        Some(".staging" | ".staging-quarantine")
+                    )
+                })
         })
 }
 
@@ -176,10 +178,12 @@ pub fn migrate_store(
             .filter_map(|e| e.ok())
             .filter(|e| {
                 e.path().extension().and_then(|s| s.to_str()) == Some("md")
-                    && !e
-                        .path()
-                        .components()
-                        .any(|part| part.as_os_str() == ".staging")
+                    && !e.path().components().any(|part| {
+                        matches!(
+                            part.as_os_str().to_str(),
+                            Some(".staging" | ".staging-quarantine")
+                        )
+                    })
             })
             .count();
     }
