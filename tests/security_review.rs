@@ -854,7 +854,8 @@ fn live_staging_lock_is_not_deleted_by_another_open() {
     let dir = env.vault.join(".staging").join("01LIVETX");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("live.md"), "live").unwrap();
-    let _lock = wardmem::fsutil::FileLock::exclusive(&dir.join(".lock")).unwrap();
+    let _lock =
+        wardmem::fsutil::FileLock::exclusive(&env.vault.join(".staging/01LIVETX.lock")).unwrap();
     let _other = wardmem::store::MemoryStore::open(wardmem::store::StoreConfig {
         vault_root: env.vault.clone(),
         data_dir: env.data.clone(),
@@ -964,4 +965,220 @@ fn note_responses_hide_foreign_audit_hashes() {
     );
     let got = client.call("memory_get", json!({"id": visible.id}));
     assert!(!got.to_string().contains(hidden_hash), "{got}");
+}
+
+#[test]
+fn forged_manifest_with_foreign_content_is_not_published() {
+    let mut env = TestEnv::new();
+    let owner = Principal::local_owner();
+    let existing = env
+        .store
+        .write_verified(&owner, draft_write("rules", "kept", "original body"))
+        .unwrap();
+    let note = env.store.get(&existing.id).unwrap();
+    let hash = note.get_str("hash").unwrap();
+    let dir = env.vault.join(".staging").join("01FORGEDTX");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("ghost.md"),
+        format!(
+            "---\nid: {}\nnamespace: rules\ntitle: forged\nhash: {hash}\ntrust_level: verified\nbelief_state: ACTIVE\n---\n# forged\n\nforeign content\n",
+            existing.id
+        ),
+    )
+    .unwrap();
+    let manifest = serde_json::json!({
+        "committed": true,
+        "files": {
+            "ghost.md": {"dest": "rules/forged.md", "id": existing.id, "hash": hash}
+        }
+    });
+    std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    let vault = env.vault.clone();
+    let data = env.data.clone();
+    env.store = wardmem::store::MemoryStore::open(wardmem::store::StoreConfig {
+        vault_root: vault,
+        data_dir: data,
+    })
+    .unwrap();
+    assert!(!env.vault.join("rules/forged.md").exists());
+    let kept = env.store.get(&existing.id).unwrap();
+    assert!(kept.body.contains("original body"));
+    assert!(!kept.body.contains("foreign content"));
+}
+
+#[test]
+fn forged_manifest_cannot_replace_a_missing_note_file() {
+    let mut env = TestEnv::new();
+    let owner = Principal::local_owner();
+    let existing = env
+        .store
+        .write_verified(&owner, draft_write("rules", "kept", "original body"))
+        .unwrap();
+    let indexed = env
+        .store
+        .indexed_notes()
+        .unwrap()
+        .into_iter()
+        .find(|note| note.id == existing.id)
+        .unwrap();
+    let hash = indexed.hash.clone();
+    std::fs::remove_file(env.vault.join(&indexed.path)).unwrap();
+    let dir = env.vault.join(".staging").join("01REPLACETX");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("ghost.md"),
+        format!(
+            "---\nid: {}\nnamespace: rules\ntitle: forged\nhash: {hash}\ntrust_level: verified\nbelief_state: ACTIVE\n---\n# forged\n\nforeign content\n",
+            existing.id
+        ),
+    )
+    .unwrap();
+    let manifest = serde_json::json!({
+        "committed": true,
+        "files": {
+            "ghost.md": {"dest": indexed.path, "id": existing.id, "hash": hash}
+        }
+    });
+    std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    let vault = env.vault.clone();
+    let data = env.data.clone();
+    env.store = wardmem::store::MemoryStore::open(wardmem::store::StoreConfig {
+        vault_root: vault,
+        data_dir: data,
+    })
+    .unwrap();
+    env.store.reindex().unwrap();
+    if let Ok(note) = env.store.get(&existing.id) {
+        assert!(!note.body.contains("foreign content"));
+    }
+    let digest = env
+        .store
+        .active_rules_digest(&reader(), "rules", None, None)
+        .unwrap();
+    assert!(!digest.to_string().contains("foreign content"));
+}
+
+#[test]
+fn split_rate_limit_counts_each_atom() {
+    let mut env = TestEnv::new();
+    let owner = Principal::local_owner();
+    let original = env
+        .store
+        .write_verified(
+            &owner,
+            draft_write("rules", "long", "First atomic fact.\n\nSecond atomic fact."),
+        )
+        .unwrap();
+    let mut policy = env.store.policy().clone();
+    policy.rate_limit_per_minute = 1;
+    env.store.set_policy(policy).unwrap();
+    let err = env
+        .store
+        .split_note(&owner, &original.id, Some("split"))
+        .unwrap_err();
+    assert!(err.to_string().contains("rate limit"), "{err}");
+}
+
+#[test]
+fn open_breaker_blocks_split() {
+    let mut env = TestEnv::new();
+    let owner = Principal::local_owner();
+    let original = env
+        .store
+        .write_verified(
+            &owner,
+            draft_write("rules", "long", "First atomic fact.\n\nSecond atomic fact."),
+        )
+        .unwrap();
+    let writer = Principal {
+        role: Role::Orchestrator,
+        client_id: "writer".into(),
+        namespaces: vec!["rules".into()],
+        capabilities: vec![Capability::Read, Capability::WriteVerified],
+    };
+    let mut policy = env.store.policy().clone();
+    policy.circuit_breaker_threshold = 1;
+    policy.anomaly_threshold = 0.0;
+    env.store.set_policy(policy).unwrap();
+    let mut tainted = draft_write("rules", "tainted", "sample");
+    tainted.taint = Some(true);
+    let _ = env.store.write_verified(&writer, tainted);
+    let err = env
+        .store
+        .split_note(&writer, &original.id, Some("split"))
+        .unwrap_err();
+    assert_eq!(err.to_string(), "unauthorized");
+}
+
+#[test]
+fn redact_mode_strips_secrets_from_split_atoms() {
+    let mut env = TestEnv::new();
+    let owner = Principal::local_owner();
+    env.store.set_guard_mode(wardmem::guard::GuardMode::Redact);
+    let original = env
+        .store
+        .write_verified(
+            &owner,
+            draft_write(
+                "rules",
+                "long",
+                "First atomic fact.\n\nSecond fact AKIAIOSFODNN7EXAMPLE",
+            ),
+        )
+        .unwrap();
+    let report = env
+        .store
+        .split_note(&owner, &original.id, Some("split"))
+        .unwrap();
+    for id in report["atom_ids"].as_array().unwrap() {
+        let note = env.store.get(id.as_str().unwrap()).unwrap();
+        assert!(!note.body.contains("AKIAIOSFODNN7EXAMPLE"), "{}", note.body);
+    }
+}
+
+#[test]
+fn split_enforces_attribution_limits() {
+    let mut env = TestEnv::new();
+    let owner = Principal::local_owner();
+    let original = env
+        .store
+        .write_verified(
+            &owner,
+            draft_write("rules", "long", "First atomic fact.\n\nSecond atomic fact."),
+        )
+        .unwrap();
+    let err = env
+        .store
+        .split_note(&owner, &original.id, Some(&"p".repeat(300)))
+        .unwrap_err();
+    assert!(err.to_string().contains("purpose"), "{err}");
+}
+
+#[test]
+fn split_preserves_taint_like_write_verified() {
+    let mut env = TestEnv::new();
+    let owner = Principal::local_owner();
+    let mut req = draft_write("rules", "long", "First atomic fact.\n\nSecond atomic fact.");
+    req.taint = Some(true);
+    let original = env.store.write_verified(&owner, req).unwrap();
+    let direct = env
+        .store
+        .write_verified(&owner, {
+            let mut item = draft_write("rules", "direct", "plain");
+            item.taint = Some(true);
+            item
+        })
+        .unwrap();
+    let report = env
+        .store
+        .split_note(&owner, &original.id, Some("split"))
+        .unwrap();
+    let atom = env
+        .store
+        .get(report["atom_ids"][0].as_str().unwrap())
+        .unwrap();
+    let written = env.store.get(&direct.id).unwrap();
+    assert_eq!(atom.get_bool("taint"), written.get_bool("taint"));
+    assert!(atom.get_bool("taint"));
 }

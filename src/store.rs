@@ -320,43 +320,34 @@ impl MemoryStore {
         self.write_as(principal, req)
     }
 
-    fn write_as(&mut self, principal: &Principal, mut req: WriteRequest) -> Result<WriteResult> {
-        self.check_policy(principal, Some(&req.namespace), Some(req.origin_kind))?;
-        crate::index::validate_attribution(
-            req.author.as_deref(),
-            req.purpose.as_deref(),
-            req.local_time.as_deref(),
-        )?;
-        if req
-            .source_ref
-            .as_deref()
-            .is_some_and(|value| value.len() > 512)
-        {
+    fn admit_write(&mut self, req: AdmitWrite<'_>) -> Result<crate::guard::GuardReport> {
+        let AdmitWrite {
+            principal,
+            namespace,
+            title,
+            body,
+            author,
+            purpose,
+            local_time,
+            source_ref,
+        } = req;
+        crate::index::validate_attribution(author, purpose, local_time)?;
+        if source_ref.is_some_and(|value| value.len() > 512) {
             return Err(Error::Message(
                 "source_ref must be at most 512 bytes".to_string(),
             ));
         }
-        if req.author.as_deref().is_some_and(|value| value.len() > 512) {
+        if author.is_some_and(|value| value.len() > 512) {
             return Err(Error::Message(
                 "author must be at most 512 bytes".to_string(),
             ));
         }
-        if req
-            .purpose
-            .as_deref()
-            .is_some_and(|value| value.len() > 512)
-        {
+        if purpose.is_some_and(|value| value.len() > 512) {
             return Err(Error::Message(
                 "purpose must be at most 512 bytes".to_string(),
             ));
         }
-        if req.write_verified {
-            require(principal, Capability::WriteVerified)?;
-        } else if !principal.has(Capability::Propose) && !principal.has(Capability::WriteVerified) {
-            return Err(Error::Unauthorized);
-        }
-        req.client_id = principal.client_id.clone();
-        check_payload(&req.title, &req.body, self.policy.max_payload_bytes)?;
+        check_payload(title, body, self.policy.max_payload_bytes)?;
         let mut limit = self.policy.rate_limit_per_minute;
         if principal.role == Role::ExternalAgent {
             let external = self.policy.external_agent_rate_limit_per_minute;
@@ -365,14 +356,13 @@ impl MemoryStore {
             }
         }
         self.limiter.check(&principal.client_id, limit)?;
-        if self.breaker.is_open(&req.namespace) && !principal_is_owner(principal) {
+        if self.breaker.is_open(namespace) && !principal_is_owner(principal) {
             crate::metrics::global().inc_acl_denied();
             self.breaker
-                .record_reject(&req.namespace, self.policy.circuit_breaker_threshold);
+                .record_reject(namespace, self.policy.circuit_breaker_threshold);
             return Err(Error::Unauthorized);
         }
-
-        let mut report = scan_text(&format!("{}\n{}", req.title, req.body), self.guard_mode);
+        let mut report = scan_text(&format!("{title}\n{body}"), self.guard_mode);
         if report.has_secrets() {
             if self.guard_mode == GuardMode::Reject {
                 let rule_ids = report.secret_rule_ids();
@@ -381,7 +371,7 @@ impl MemoryStore {
                     ts: &now,
                     op: "reject_secret",
                     id: "",
-                    namespace: &req.namespace,
+                    namespace,
                     client_id: &principal.client_id,
                     trust_level: TrustLevel::Quarantined,
                     content_hash: "",
@@ -389,10 +379,110 @@ impl MemoryStore {
                 });
                 return Err(Error::GuardRejected { rule_ids });
             }
-            req.body = crate::guard::secrets::redact_secrets(&req.body);
-            req.title = crate::guard::secrets::redact_secrets(&req.title);
-            report = scan_text(&format!("{}\n{}", req.title, req.body), self.guard_mode);
+            *body = crate::guard::secrets::redact_secrets(body);
+            *title = crate::guard::secrets::redact_secrets(title);
+            report = scan_text(&format!("{title}\n{body}"), self.guard_mode);
         }
+        Ok(report)
+    }
+
+    fn score_write(&mut self, req: ScoreWrite<'_>) -> ScoredWrite {
+        let ScoreWrite {
+            principal,
+            origin,
+            namespace,
+            title,
+            body,
+            tags,
+            write_verified,
+            force_trust,
+            taint,
+            entity,
+        } = req;
+        let injection = scan_text(&format!("{title}\n{body}"), self.guard_mode).has_heuristics();
+        let mut trust = if let Some(forced) = force_trust {
+            forced
+        } else {
+            assign_trust(origin, principal, write_verified, injection)
+        };
+        let owner = principal_is_owner(principal);
+        let mut anomaly_score = None;
+        let mut observation = None;
+        let score_anomaly = !owner && (!write_verified || origin != OriginKind::Owner);
+        let taint_flag = taint.unwrap_or_else(|| taint_for_origin(origin));
+        if score_anomaly {
+            let baseline = self.baselines.get(namespace).cloned().unwrap_or_default();
+            let features = EntryFeatures::from_note(
+                title,
+                body,
+                tags,
+                origin,
+                entity,
+                taint_flag,
+                &baseline.entities,
+            );
+            let scored = crate::guard::anomaly::score_entry(
+                &features,
+                &baseline,
+                self.policy.anomaly_threshold,
+            );
+            anomaly_score = Some(scored.score);
+            if scored.flagged {
+                trust = TrustLevel::Quarantined;
+                crate::metrics::global().inc_anomaly_reject();
+                self.breaker
+                    .record_reject(namespace, self.policy.circuit_breaker_threshold);
+            } else {
+                observation = Some(features);
+            }
+        }
+        let quarantine_first = self.policy.quarantine_first(namespace)
+            && !owner
+            && !principal.has(Capability::Promote);
+        let belief = if trust == TrustLevel::Quarantined {
+            BeliefState::Quarantined
+        } else if principal.role == Role::Agent || quarantine_first {
+            BeliefState::Proposed
+        } else {
+            BeliefState::Active
+        };
+        ScoredWrite {
+            trust,
+            belief,
+            anomaly_score,
+            observation,
+            taint: taint_flag,
+        }
+    }
+
+    fn write_as(&mut self, principal: &Principal, mut req: WriteRequest) -> Result<WriteResult> {
+        self.check_policy(principal, Some(&req.namespace), Some(req.origin_kind))?;
+        crate::index::validate_attribution(
+            req.author.as_deref(),
+            req.purpose.as_deref(),
+            req.local_time.as_deref(),
+        )?;
+        if req.write_verified {
+            require(principal, Capability::WriteVerified)?;
+        } else if !principal.has(Capability::Propose) && !principal.has(Capability::WriteVerified) {
+            return Err(Error::Unauthorized);
+        }
+        req.client_id = principal.client_id.clone();
+        let namespace = req.namespace.clone();
+        let author = req.author.clone();
+        let purpose = req.purpose.clone();
+        let local_time = req.local_time.clone();
+        let source_ref = req.source_ref.clone();
+        let report = self.admit_write(AdmitWrite {
+            principal,
+            namespace: &namespace,
+            title: &mut req.title,
+            body: &mut req.body,
+            author: author.as_deref(),
+            purpose: purpose.as_deref(),
+            local_time: local_time.as_deref(),
+            source_ref: source_ref.as_deref(),
+        })?;
 
         let mut revision = 1u32;
         let supersedes = req.supersedes.clone();
@@ -429,59 +519,23 @@ impl MemoryStore {
             });
         }
 
-        let injection = report.has_heuristics();
-        let mut trust = if let Some(forced) = req.force_trust {
-            forced
-        } else {
-            assign_trust(req.origin_kind, principal, req.write_verified, injection)
-        };
+        let scored = self.score_write(ScoreWrite {
+            principal,
+            origin: req.origin_kind,
+            namespace: &req.namespace,
+            title: &req.title,
+            body: &req.body,
+            tags: &req.tags,
+            write_verified: req.write_verified,
+            force_trust: req.force_trust,
+            taint: req.taint,
+            entity: req.entity.as_deref(),
+        });
+        let trust = scored.trust;
         let owner = principal_is_owner(principal);
-        let mut anomaly_score = None;
-        let mut observation = None;
-        let score_anomaly = !owner && (!req.write_verified || req.origin_kind != OriginKind::Owner);
-        if score_anomaly {
-            let baseline = self
-                .baselines
-                .get(&req.namespace)
-                .cloned()
-                .unwrap_or_default();
-            let taint_flag = req
-                .taint
-                .unwrap_or_else(|| taint_for_origin(req.origin_kind));
-            let features = EntryFeatures::from_note(
-                &req.title,
-                &req.body,
-                &req.tags,
-                req.origin_kind,
-                req.entity.as_deref(),
-                taint_flag,
-                &baseline.entities,
-            );
-            let scored = crate::guard::anomaly::score_entry(
-                &features,
-                &baseline,
-                self.policy.anomaly_threshold,
-            );
-            anomaly_score = Some(scored.score);
-            if scored.flagged {
-                trust = TrustLevel::Quarantined;
-                crate::metrics::global().inc_anomaly_reject();
-                self.breaker
-                    .record_reject(&req.namespace, self.policy.circuit_breaker_threshold);
-            } else {
-                observation = Some(features);
-            }
-        }
-        let quarantine_first = self.policy.quarantine_first(&req.namespace)
-            && !owner
-            && !principal.has(Capability::Promote);
-        let mut belief_state = if trust == TrustLevel::Quarantined {
-            BeliefState::Quarantined
-        } else if principal.role == Role::Agent || quarantine_first {
-            BeliefState::Proposed
-        } else {
-            BeliefState::Active
-        };
+        let anomaly_score = scored.anomaly_score;
+        let observation = scored.observation;
+        let mut belief_state = scored.belief;
 
         // A retry can only reuse a note with the same authorization outcome.
         if req.supersedes.is_none() {
@@ -1366,11 +1420,17 @@ impl MemoryStore {
         for entry in fs::read_dir(&staging)? {
             let entry = entry?;
             let dir = entry.path();
+            if dir.extension().and_then(|ext| ext.to_str()) == Some("lock") {
+                continue;
+            }
             if !dir.is_dir() {
                 let _ = fs::remove_file(&dir);
                 continue;
             }
-            let Some(_lock) = crate::fsutil::FileLock::try_exclusive(&dir.join(".lock"))? else {
+            let txid = dir.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            let Some(_lock) =
+                crate::fsutil::FileLock::try_exclusive(&staging.join(format!("{txid}.lock")))?
+            else {
                 continue;
             };
             let _ = self.recover_staging_dir(&dir);
@@ -1388,7 +1448,11 @@ impl MemoryStore {
             Ok(files) => files,
             Err(_) => return Ok(()),
         };
-        let pending = self.index.pending_outbox()?;
+        let txid = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_string();
         for (staged, file) in files {
             if staged.contains('/') || staged.contains('\\') || staged == ".lock" {
                 continue;
@@ -1397,27 +1461,38 @@ impl MemoryStore {
             if !staged_path.is_file() {
                 continue;
             }
-            let dest_rel = Path::new(&file.dest);
-            let Ok(dest_path) = resolve_in_vault(&self.config.vault_root, dest_rel) else {
-                continue;
-            };
             if fs::symlink_metadata(&staged_path)
                 .map(|meta| meta.file_type().is_symlink())
                 .unwrap_or(true)
             {
                 continue;
             }
-            let committed = self
-                .index
-                .get(&file.id)?
-                .is_some_and(|note| note.hash == file.hash)
-                || pending
-                    .iter()
-                    .any(|event| event.id == file.id && event.content_hash == file.hash);
-            if !committed {
+            let staged_rel = Path::new(".staging").join(&txid).join(&staged);
+            let Ok(note) = read_note(&self.config.vault_root, &staged_rel) else {
+                let _ = fs::remove_file(&staged_path);
+                continue;
+            };
+            let Ok(computed) = note.content_hash() else {
+                let _ = fs::remove_file(&staged_path);
+                continue;
+            };
+            let Some(id) = note.id() else {
+                let _ = fs::remove_file(&staged_path);
+                continue;
+            };
+            let Some((recorded_hash, recorded_path)) = self.index.split_tx_note(&txid, &id)? else {
+                let _ = fs::remove_file(&staged_path);
+                continue;
+            };
+            let index_path = self.index.get(&id)?.map(|row| row.path);
+            let dest_ok = file.dest == recorded_path
+                && index_path.as_deref() == Some(recorded_path.as_str())
+                && computed == recorded_hash;
+            if !dest_ok {
                 let _ = fs::remove_file(&staged_path);
                 continue;
             }
+            let dest_path = resolve_in_vault(&self.config.vault_root, Path::new(&recorded_path))?;
             if !dest_path.exists() {
                 if let Some(parent) = dest_path.parent() {
                     fs::create_dir_all(parent)?;
@@ -2415,54 +2490,87 @@ impl MemoryStore {
                 });
             }
         }
+        let author = original.get_str("author");
+        let source_ref = original.get_str("source_ref");
+        let split_purpose = purpose
+            .map(ToOwned::to_owned)
+            .or_else(|| original.get_str("purpose"));
+        let original_taint = original.get_bool("taint");
         let mut planned = Vec::new();
         for (idx, fact) in facts.iter().enumerate() {
-            let title = format!("{} ({})", original.title(), idx + 1);
-            check_payload(&title, fact, self.policy.max_payload_bytes)?;
-            let (trust, belief) = self.evaluate_split_write(
+            let mut title = format!("{} ({})", original.title(), idx + 1);
+            let mut body = fact.clone();
+            self.admit_write(AdmitWrite {
+                principal,
+                namespace: &namespace,
+                title: &mut title,
+                body: &mut body,
+                author: author.as_deref(),
+                purpose: split_purpose.as_deref(),
+                local_time: None,
+                source_ref: source_ref.as_deref(),
+            })?;
+            let tags = original.tags();
+            let scored = self.score_write(ScoreWrite {
                 principal,
                 origin,
-                &namespace,
-                &title,
-                fact,
-                &original.tags(),
-            )?;
-            if trust == TrustLevel::Quarantined || belief == BeliefState::Quarantined {
+                namespace: &namespace,
+                title: &title,
+                body: &body,
+                tags: &tags,
+                write_verified: true,
+                force_trust: None,
+                taint: Some(original_taint),
+                entity: None,
+            });
+            if scored.trust == TrustLevel::Quarantined || scored.belief == BeliefState::Quarantined
+            {
                 return Err(Error::Message(
                     "split_note refused because an atom would be quarantined".into(),
                 ));
             }
             planned.push((
                 title,
-                fact.clone(),
-                Some(fact.chars().take(160).collect::<String>()),
-                trust,
-                belief,
+                body.clone(),
+                Some(body.chars().take(160).collect::<String>()),
+                scored.trust,
+                scored.belief,
+                scored.taint,
             ));
         }
-        let successor_title = format!("{} (split)", original.title());
-        let successor_body = format!(
+        let mut successor_title = format!("{} (split)", original.title());
+        let mut successor_body = format!(
             "Split into atomic facts: {}",
             (1..=facts.len())
                 .map(|n| n.to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        check_payload(
-            &successor_title,
-            &successor_body,
-            self.policy.max_payload_bytes,
-        )?;
-        let (successor_trust, successor_belief) = self.evaluate_split_write(
+        self.admit_write(AdmitWrite {
+            principal,
+            namespace: &namespace,
+            title: &mut successor_title,
+            body: &mut successor_body,
+            author: author.as_deref(),
+            purpose: split_purpose.as_deref(),
+            local_time: None,
+            source_ref: source_ref.as_deref(),
+        })?;
+        let successor_tags = original.tags();
+        let successor_scored = self.score_write(ScoreWrite {
             principal,
             origin,
-            &namespace,
-            &successor_title,
-            &successor_body,
-            &original.tags(),
-        )?;
-        if successor_trust == TrustLevel::Quarantined
-            || successor_belief == BeliefState::Quarantined
+            namespace: &namespace,
+            title: &successor_title,
+            body: &successor_body,
+            tags: &successor_tags,
+            write_verified: true,
+            force_trust: None,
+            taint: Some(original_taint),
+            entity: None,
+        });
+        if successor_scored.trust == TrustLevel::Quarantined
+            || successor_scored.belief == BeliefState::Quarantined
         {
             return Err(Error::Message(
                 "split_note refused because the successor would be quarantined".into(),
@@ -2470,12 +2578,17 @@ impl MemoryStore {
         }
 
         let txid = Ulid::generate().to_string();
-        let staging_dir = self.config.vault_root.join(".staging").join(&txid);
+        let staging_root = self.config.vault_root.join(".staging");
+        fs::create_dir_all(&staging_root)?;
+        let _staging_lock =
+            crate::fsutil::FileLock::exclusive(&staging_root.join(format!("{txid}.lock")))?;
+        let staging_dir = staging_root.join(&txid);
         fs::create_dir_all(&staging_dir)?;
-        let _staging_lock = crate::fsutil::FileLock::exclusive(&staging_dir.join(".lock"))?;
         let staged = (|| {
             let mut prepared = Vec::new();
-            for (idx, (title, body, summary, trust, belief)) in planned.into_iter().enumerate() {
+            for (idx, (title, body, summary, trust, belief, taint)) in
+                planned.into_iter().enumerate()
+            {
                 #[cfg(not(feature = "test-hooks"))]
                 let _ = idx;
                 #[cfg(feature = "test-hooks")]
@@ -2493,6 +2606,7 @@ impl MemoryStore {
                         purpose,
                         supersedes: None,
                         expected_hash: original_hash.clone(),
+                        taint,
                     },
                     &staging_dir,
                     trust,
@@ -2510,15 +2624,16 @@ impl MemoryStore {
                     namespace: &namespace,
                     origin,
                     title: successor_title,
-                    body: format!("Split into atomic facts: {}", atom_ids.join(", ")),
+                    body: successor_body,
                     summary: Some(format!("{} atomic facts", atom_ids.len())),
                     purpose,
                     supersedes: Some(id.to_string()),
                     expected_hash: original_hash.clone(),
+                    taint: successor_scored.taint,
                 },
                 &staging_dir,
-                successor_trust,
-                successor_belief,
+                successor_scored.trust,
+                successor_scored.belief,
             )?;
             write_staging_manifest(&staging_dir, false, &prepared, &successor)?;
             Ok((prepared, successor, atom_ids))
@@ -2548,7 +2663,9 @@ impl MemoryStore {
                     trust_level: item.trust.as_str().to_string(),
                     content_hash: item.hash.clone(),
                     rule_ids: Vec::new(),
+                    txid: txid.clone(),
                 })?;
+                index.record_split_tx(&txid, &item.id, &item.hash, &item.dest_relative)?;
             }
             index.set_superseded_at(id, &successor.valid_from)?;
             Ok(())
@@ -2579,6 +2696,7 @@ impl MemoryStore {
             fs::rename(staging_dir.join(&item.staged_name), &dest)?;
         }
         let _ = fs::remove_dir_all(&staging_dir);
+        self.index.clear_split_tx(&txid)?;
         self.flush_audit_outbox()?;
         let still = self.load_note_by_id(id)?;
         if still.body != original_body {
@@ -2592,58 +2710,6 @@ impl MemoryStore {
             "atom_ids": atom_ids,
             "original_unchanged": true,
         }))
-    }
-
-    fn evaluate_split_write(
-        &self,
-        principal: &Principal,
-        origin: OriginKind,
-        namespace: &str,
-        title: &str,
-        body: &str,
-        tags: &[String],
-    ) -> Result<(TrustLevel, BeliefState)> {
-        let report = scan_text(&format!("{title}\n{body}"), self.guard_mode);
-        if report.has_secrets() && self.guard_mode == GuardMode::Reject {
-            return Err(Error::GuardRejected {
-                rule_ids: report.secret_rule_ids(),
-            });
-        }
-        let injection = report.has_heuristics();
-        let mut trust = assign_trust(origin, principal, true, injection);
-        let owner = principal_is_owner(principal);
-        let score_anomaly = !owner && origin != OriginKind::Owner;
-        if score_anomaly {
-            let baseline = self.baselines.get(namespace).cloned().unwrap_or_default();
-            let features = EntryFeatures::from_note(
-                title,
-                body,
-                tags,
-                origin,
-                None,
-                taint_for_origin(origin),
-                &baseline.entities,
-            );
-            let scored = crate::guard::anomaly::score_entry(
-                &features,
-                &baseline,
-                self.policy.anomaly_threshold,
-            );
-            if scored.flagged {
-                trust = TrustLevel::Quarantined;
-            }
-        }
-        let quarantine_first = self.policy.quarantine_first(namespace)
-            && !owner
-            && !principal.has(Capability::Promote);
-        let belief = if trust == TrustLevel::Quarantined {
-            BeliefState::Quarantined
-        } else if principal.role == Role::Agent || quarantine_first {
-            BeliefState::Proposed
-        } else {
-            BeliefState::Active
-        };
-        Ok((trust, belief))
     }
 
     fn stage_split_note(
@@ -2678,6 +2744,13 @@ impl MemoryStore {
         note.set_tags(&stage.original.tags());
         note.set_str("trust_level", trust.as_str());
         note.set_str("origin_kind", stage.origin.as_str());
+        note.set_bool("taint", stage.taint);
+        if let Some(author) = stage.original.get_str("author") {
+            note.set_str("author", author);
+        }
+        if let Some(source_ref) = stage.original.get_str("source_ref") {
+            note.set_str("source_ref", source_ref);
+        }
         note.set_str("belief_state", belief.as_str());
         note.set_str("valid_from", now.clone());
         note.set_str("recorded_at", now.clone());
@@ -3568,6 +3641,39 @@ struct SplitStage<'a> {
     purpose: Option<&'a str>,
     supersedes: Option<String>,
     expected_hash: Option<String>,
+    taint: bool,
+}
+
+struct AdmitWrite<'a> {
+    principal: &'a Principal,
+    namespace: &'a str,
+    title: &'a mut String,
+    body: &'a mut String,
+    author: Option<&'a str>,
+    purpose: Option<&'a str>,
+    local_time: Option<&'a str>,
+    source_ref: Option<&'a str>,
+}
+
+struct ScoreWrite<'a> {
+    principal: &'a Principal,
+    origin: OriginKind,
+    namespace: &'a str,
+    title: &'a str,
+    body: &'a str,
+    tags: &'a [String],
+    write_verified: bool,
+    force_trust: Option<TrustLevel>,
+    taint: Option<bool>,
+    entity: Option<&'a str>,
+}
+
+struct ScoredWrite {
+    trust: TrustLevel,
+    belief: BeliefState,
+    anomaly_score: Option<f64>,
+    observation: Option<EntryFeatures>,
+    taint: bool,
 }
 
 struct StagedNote {

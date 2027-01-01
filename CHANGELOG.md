@@ -14,6 +14,7 @@
 - Stage `split_note` files under `vault/.staging`, run atoms through the write guard and quarantine pipeline, flush audit events from a SQLite outbox, hide tombstones for notes the caller never saw, and issue `changes_since` cursors as entry hashes.
 - Page delta, core, and `changes_since` MCP results under the 0.7.1 result-size cap.
 - Recover staged split files only when the index or outbox already committed that atom, lock each staging transaction, and reject staging manifests that escape the vault.
+- Hash staged split files during recovery, restore only ids recorded for that transaction, and run `split_note` through the same pre-write checks as `write_verified`.
 
 ## [0.7.1] - 2027-01-02
 

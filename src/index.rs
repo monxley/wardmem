@@ -113,6 +113,7 @@ pub struct OutboxEvent {
     pub trust_level: String,
     pub content_hash: String,
     pub rule_ids: Vec<String>,
+    pub txid: String,
 }
 
 pub struct Index {
@@ -250,7 +251,15 @@ impl Index {
                 client_id TEXT NOT NULL,
                 trust_level TEXT NOT NULL,
                 content_hash TEXT NOT NULL,
-                rule_ids TEXT NOT NULL
+                rule_ids TEXT NOT NULL,
+                txid TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS split_tx_notes (
+                txid TEXT NOT NULL,
+                id TEXT NOT NULL,
+                hash TEXT NOT NULL,
+                path TEXT NOT NULL,
+                PRIMARY KEY (txid, id)
             );
             "#,
         )?;
@@ -260,6 +269,17 @@ impl Index {
             [],
         )?;
         self.migrate_write_label_namespace()?;
+        let mut stmt = self.conn.prepare("PRAGMA table_info(audit_outbox)")?;
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if !cols.iter().any(|col| col == "txid") {
+            self.conn.execute(
+                "ALTER TABLE audit_outbox ADD COLUMN txid TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -848,8 +868,8 @@ impl Index {
     pub fn enqueue_outbox(&self, event: &OutboxEvent) -> Result<()> {
         self.conn.execute(
             "INSERT OR IGNORE INTO audit_outbox
-             (event_id, ts, op, id, namespace, client_id, trust_level, content_hash, rule_ids)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (event_id, ts, op, id, namespace, client_id, trust_level, content_hash, rule_ids, txid)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 event.event_id,
                 event.ts,
@@ -859,7 +879,8 @@ impl Index {
                 event.client_id,
                 event.trust_level,
                 event.content_hash,
-                serde_json::to_string(&event.rule_ids)?
+                serde_json::to_string(&event.rule_ids)?,
+                event.txid
             ],
         )?;
         Ok(())
@@ -867,7 +888,7 @@ impl Index {
 
     pub fn pending_outbox(&self) -> Result<Vec<OutboxEvent>> {
         let mut stmt = self.conn.prepare(
-            "SELECT event_id, ts, op, id, namespace, client_id, trust_level, content_hash, rule_ids
+            "SELECT event_id, ts, op, id, namespace, client_id, trust_level, content_hash, rule_ids, txid
              FROM audit_outbox ORDER BY rowid",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -882,6 +903,7 @@ impl Index {
                 trust_level: row.get(6)?,
                 content_hash: row.get(7)?,
                 rule_ids: serde_json::from_str(&rule_ids).unwrap_or_default(),
+                txid: row.get(9)?,
             })
         })?;
         let mut out = Vec::new();
@@ -889,6 +911,32 @@ impl Index {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    pub fn record_split_tx(&self, txid: &str, id: &str, hash: &str, path: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO split_tx_notes (txid, id, hash, path) VALUES (?1, ?2, ?3, ?4)",
+            params![txid, id, hash, path],
+        )?;
+        Ok(())
+    }
+
+    pub fn split_tx_note(&self, txid: &str, id: &str) -> Result<Option<(String, String)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT hash, path FROM split_tx_notes WHERE txid=?1 AND id=?2",
+                params![txid, id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn clear_split_tx(&self, txid: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM split_tx_notes WHERE txid=?1", params![txid])?;
+        Ok(())
     }
 
     pub fn delete_outbox(&self, event_id: &str) -> Result<()> {

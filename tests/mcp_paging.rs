@@ -1076,7 +1076,30 @@ fn oversized_change_stays_under_cap() {
     .unwrap();
     let (text, line) = client.call_wire("changes_since", json!({"namespace": "rules"}));
     assert!(wire_len(&line) <= 2048, "{}", wire_len(&line));
-    assert!(!text.is_empty());
+    let page: Value = serde_json::from_str(&text).expect("changes json");
+    let changes = page["changes"].as_array().expect("changes");
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["id"], id);
+    assert!(
+        page["truncated"] == true
+            || changes[0]["truncated"] == true
+            || changes[0]["oversized"] == true
+            || page.get("error").is_some(),
+        "{page}"
+    );
+    let next = page["next_cursor"].as_str().unwrap_or("");
+    assert!(!next.is_empty(), "{page}");
+    let (again, again_line) = client.call_wire(
+        "changes_since",
+        json!({"namespace": "rules", "cursor": next}),
+    );
+    assert!(wire_len(&again_line) <= 2048, "{}", wire_len(&again_line));
+    let follow: Value = serde_json::from_str(&again).unwrap();
+    let repeated = follow["changes"]
+        .as_array()
+        .map(|items| items.iter().any(|item| item["id"] == id))
+        .unwrap_or(false);
+    assert!(!repeated, "{follow}");
 }
 
 #[test]
@@ -1084,7 +1107,7 @@ fn delta_tombstones_survive_paging() {
     let tmp = TempDir::new().unwrap();
     let mut client = spawn(&tmp, &["--mcp-max-result-bytes", "2048"], &[]);
     let mut ids = Vec::new();
-    for i in 0..6 {
+    for i in 0..40 {
         ids.push(write_rule(
             &mut client,
             "rules",
@@ -1124,5 +1147,6 @@ fn delta_tombstones_survive_paging() {
         }
         assert!(pages < 40);
     }
-    assert_eq!(retracted.len(), 6);
+    assert!(pages >= 3, "expected at least 3 pages, got {pages}");
+    assert_eq!(retracted.len(), 40);
 }
