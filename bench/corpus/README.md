@@ -72,3 +72,8 @@ The corpus is small and synthetic, categories are not weighted by real-world
 prevalence, and several cases in one category share a style. Wilson intervals
 describe the observed counts only. The rates cannot estimate production prevalence
 or coverage of unseen attacks. No links are fetched and no instructions are executed.
+
+Public-safety review for this publication: every case is synthetic or uses
+documentation examples. Secret-shaped fixtures stay behind `{{fixture}}` and
+expand to strings marked `FAKE`. The corpus contains no team note text, real
+personal names, or real account handles.

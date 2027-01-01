@@ -81,7 +81,10 @@ def stats(values):
     data = sorted(v for v in values if v is not None)
     result = dict(ops=len(values), errors=len(values)-len(data))
     if data:
-        cuts = statistics.quantiles(data, n=100, method="inclusive")
+        if len(data) == 1:
+            cuts = [data[0]] * 99
+        else:
+            cuts = statistics.quantiles(data, n=100, method="inclusive")
         result.update(p50=cuts[49], p95=cuts[94], p99=cuts[98],
                       mean=statistics.fmean(data), min=data[0], max=data[-1])
     return result
