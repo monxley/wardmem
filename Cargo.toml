@@ -53,5 +53,26 @@ default = []
 psd-drift = []
 
 [dev-dependencies]
+criterion = "0.5"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 tempfile = "3"
+
+[[bench]]
+name = "scanner"
+harness = false
+
+[[bench]]
+name = "heuristics"
+harness = false
+
+[[bench]]
+name = "search"
+harness = false
+
+[[bench]]
+name = "propose"
+harness = false
+
+[[bench]]
+name = "digest"
+harness = false
