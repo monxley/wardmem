@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Add `if_version` and `since_version` to `active_rules_digest` so agents can skip unchanged rule bodies or fetch only added, superseded, retracted, and revoked ids.
+- Add `mode: "core"` for a budgeted hard-rule digest (`hard` tag, or pinned plus `priority:N`) that never silently drops a hard rule.
+- Select `memory_pack` facts with lazy greedy coverage, SimHash redundancy, age decay (`λ = 0.01` / day), and usage counts. Hard-core rules stay in the pack.
+- Add optional note `summary` and `split_note` to break a long note into atomic facts without rewriting history.
+- Hint default stdio Agents to pass `--stdio-namespace` or a token when a digest is empty or the namespace is hidden.
+- Document the startup pattern in `docs/TOKEN_ECONOMY.md`. Measure with `scripts/token_economy.py`.
+
 ## [0.7.1] - 2027-01-02
 
 Correctness hotfix: large MCP tool results are dropped by some hosts, so agents that read rules through an MCP connector can receive an empty result and act without those rules.

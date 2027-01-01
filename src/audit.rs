@@ -154,6 +154,11 @@ impl AuditLog {
         Ok(self.refresh_tail()?.head_hash)
     }
 
+    pub fn last_seq(&self) -> Result<u64> {
+        let _lock = FileLock::exclusive(&self.lock_path())?;
+        Ok(self.refresh_tail()?.seq)
+    }
+
     pub fn append(&self, draft: AuditAppend<'_>) -> Result<AuditEntry> {
         let _lock = FileLock::exclusive(&self.lock_path())?;
         let tail = self.refresh_tail()?;

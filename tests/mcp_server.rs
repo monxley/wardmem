@@ -29,7 +29,7 @@ fn stdio_tools_cover_search_promote_history_verify_export_and_secrets() {
     let mut client = StdioClient::spawn(&vault, &data, &export_root, &["--owner"], &[]);
     let listed = client.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
     let readonly = [
         "active_rules_digest",
         "changes_since",

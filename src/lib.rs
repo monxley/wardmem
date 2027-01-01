@@ -4,6 +4,7 @@ pub mod acl;
 pub mod amcp;
 pub mod audit;
 pub mod clock;
+pub mod digest;
 pub mod engine;
 pub mod error;
 pub mod fsutil;

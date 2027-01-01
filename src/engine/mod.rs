@@ -21,8 +21,8 @@ pub use info::{
     bhattacharyya_fidelity, fuchs_van_de_graaf_holds, note_distribution, trace_distance, SparseDist,
 };
 pub use pack::{
-    compact_budget_fits_cell, estimate_tokens, pack_facts, packed_amcp_bytes, PackResult,
-    PackedFact,
+    compact_budget_fits_cell, estimate_tokens, pack_budgeted, pack_facts, packed_amcp_bytes,
+    PackCandidate, PackResult, PackedFact, PACK_AGE_LAMBDA,
 };
 pub use retrieve::{hybrid_fuse, HybridCandidate, RRF_K};
 pub use taint::{derived_closure, RetractReport};

@@ -40,6 +40,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "derived_from",
     "phase",
     "pinned",
+    "summary",
     "trust_vector",
     "anomaly_score",
     "content_fp",

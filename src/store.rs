@@ -11,8 +11,8 @@ use crate::clock::{now_rfc3339, today_utc};
 use crate::engine::trust::{apply_verify, consolidation_gate, TrustVector};
 use crate::engine::{
     activation, belief_key, dag_hash, dag_hash_matches, derived_closure, fact_visible_as_of,
-    hybrid_fuse, pack_facts, parse_parent_hashes, record_now_unix, resolve_belief, unix_seconds,
-    AuthorityWrite, BeliefDecision, HybridCandidate,
+    hybrid_fuse, pack_budgeted, parse_parent_hashes, record_now_unix, resolve_belief, unix_seconds,
+    AuthorityWrite, BeliefDecision, HybridCandidate, PackCandidate,
 };
 use crate::error::{Error, Result};
 use crate::guard::anomaly::{supersedes_anomalies, EntryFeatures, NamespaceBaseline};
@@ -82,6 +82,7 @@ pub struct WriteRequest {
     pub derived_from: Vec<String>,
     pub phase: Option<MemoryPhase>,
     pub pinned: bool,
+    pub summary: Option<String>,
     pub client_id: String,
     pub extra: yaml_serde::Mapping,
     pub write_verified: bool,
@@ -123,6 +124,7 @@ impl WriteRequest {
             derived_from: Vec::new(),
             phase: None,
             pinned: false,
+            summary: None,
             client_id: "local".to_string(),
             extra: yaml_serde::Mapping::new(),
             write_verified: false,
@@ -577,6 +579,9 @@ impl MemoryStore {
         };
         note.set_str("phase", phase.as_str());
         note.set_bool("pinned", pinned);
+        if let Some(summary) = &req.summary {
+            note.set_str("summary", summary.clone());
+        }
 
         let mut trust_vector = TrustVector::from_trust_level(trust);
         if taint {
@@ -814,7 +819,8 @@ impl MemoryStore {
         use std::cmp::Reverse;
         self.check_read_limit(principal)?;
         self.check_policy(principal, Some(namespace), None)?;
-        let min_trust = TrustLevel::parse(min_trust.unwrap_or("agent_draft"))?;
+        let min_trust_raw = min_trust.unwrap_or("agent_draft");
+        let min_trust = TrustLevel::parse(min_trust_raw)?;
         let query = SearchQuery {
             namespace: Some(namespace.to_owned()),
             min_trust,
@@ -830,12 +836,7 @@ impl MemoryStore {
                     && n.trust_level.meets_min(min_trust)
             })
             .map(|n| {
-                let priority = n
-                    .tag_list
-                    .iter()
-                    .filter_map(|t| t.strip_prefix("priority:")?.parse::<i64>().ok())
-                    .max()
-                    .unwrap_or_default();
+                let priority = crate::digest::rule_priority(&n);
                 (n, priority)
             })
             .collect::<Vec<_>>();
@@ -883,6 +884,116 @@ impl MemoryStore {
         ))
     }
 
+    pub fn active_rules_digest_with(
+        &self,
+        principal: &Principal,
+        request: crate::digest::DigestRequest<'_>,
+    ) -> Result<serde_json::Value> {
+        use serde_json::json;
+        use std::cmp::Reverse;
+        let namespace = request.namespace;
+        require(principal, Capability::Read)?;
+        self.check_read_limit(principal)?;
+        self.check_policy(principal, Some(namespace), None)?;
+        let min_trust_raw = request.min_trust.unwrap_or("agent_draft");
+        let min_trust = TrustLevel::parse(min_trust_raw)?;
+        let query = SearchQuery {
+            namespace: Some(namespace.to_owned()),
+            min_trust,
+            ..Default::default()
+        };
+        let mut notes = self
+            .index
+            .candidates(&query)?
+            .into_iter()
+            .filter(|n| {
+                n.belief_state == "ACTIVE"
+                    && n.trust_level != TrustLevel::Quarantined
+                    && n.trust_level.meets_min(min_trust)
+            })
+            .map(|n| {
+                let priority = crate::digest::rule_priority(&n);
+                (n, priority)
+            })
+            .collect::<Vec<_>>();
+        notes.sort_by(|(a, pa), (b, pb)| {
+            (
+                Reverse(a.pinned),
+                Reverse(pa),
+                Reverse(&a.recorded_at),
+                &a.id,
+            )
+                .cmp(&(
+                    Reverse(b.pinned),
+                    Reverse(pb),
+                    Reverse(&b.recorded_at),
+                    &b.id,
+                ))
+        });
+        let total_active = notes.len();
+        let slice_limit = request.limit.unwrap_or(50).clamp(1, 200);
+        let slice: Vec<_> = notes.into_iter().take(slice_limit).collect();
+        let rules_version = crate::digest::hash_slice(namespace, &slice);
+        let _ = request.cursor;
+        let watermark = self.audit.last_seq()?;
+        crate::digest::store_snapshot(
+            &self.config.data_dir,
+            &rules_version,
+            crate::digest::VersionSnapshot {
+                namespace: namespace.to_owned(),
+                min_trust: min_trust_raw.to_owned(),
+                limit: slice_limit,
+                watermark,
+                members: slice
+                    .iter()
+                    .map(|(n, _)| crate::digest::RuleMember {
+                        id: n.id.clone(),
+                        hash: n.hash.clone(),
+                    })
+                    .collect(),
+            },
+        )?;
+        for (note, _) in &slice {
+            let _ = self.index.record_access(&note.id, record_now_unix());
+        }
+
+        if request.mode == Some("core") {
+            return self.hard_rules_core(principal, namespace, min_trust, &rules_version);
+        }
+
+        if request
+            .if_version
+            .is_some_and(|version| version == rules_version)
+        {
+            return Ok(crate::digest::not_modified(&rules_version));
+        }
+
+        if let Some(since) = request.since_version {
+            return self.rules_delta(
+                namespace,
+                since,
+                &rules_version,
+                DeltaSlice {
+                    watermark,
+                    min_trust: min_trust_raw,
+                    limit: slice_limit,
+                    total_active,
+                    notes: &slice,
+                },
+            );
+        }
+
+        let rules = slice
+            .iter()
+            .map(|(n, priority)| crate::digest::rule_json(namespace, n, *priority))
+            .collect::<Vec<_>>();
+        Ok(json!({
+            "namespace": namespace,
+            "rules_version": rules_version,
+            "total_active": total_active, "count": rules.len(), "rules": rules,
+        }))
+    }
+
     pub fn active_rules_digest(
         &self,
         principal: &Principal,
@@ -890,15 +1001,136 @@ impl MemoryStore {
         min_trust: Option<&str>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value> {
-        use serde_json::json;
-        let (rules_version, total_active, mut rules) =
-            self.active_rules_snapshot(principal, namespace, min_trust)?;
-        rules.truncate(limit.unwrap_or(50).clamp(1, 200));
-        Ok(json!({
-            "namespace": namespace,
-            "rules_version": rules_version,
-            "total_active": total_active, "count": rules.len(), "rules": rules,
-        }))
+        self.active_rules_digest_with(
+            principal,
+            crate::digest::DigestRequest {
+                namespace,
+                min_trust,
+                limit,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn hard_rules_core(
+        &self,
+        principal: &Principal,
+        namespace: &str,
+        min_trust: TrustLevel,
+        rules_version: &str,
+    ) -> Result<serde_json::Value> {
+        let query = SearchQuery {
+            namespace: Some(namespace.to_owned()),
+            min_trust,
+            ..Default::default()
+        };
+        let mut notes = self
+            .index
+            .candidates(&query)?
+            .into_iter()
+            .filter(|n| {
+                principal.allows_namespace(&n.namespace)
+                    && n.belief_state == "ACTIVE"
+                    && n.trust_level != TrustLevel::Quarantined
+                    && n.trust_level.meets_min(min_trust)
+                    && crate::digest::is_hard_rule(n)
+            })
+            .collect::<Vec<_>>();
+        notes.sort_by(|a, b| {
+            (
+                std::cmp::Reverse(a.pinned),
+                std::cmp::Reverse(crate::digest::rule_priority(a)),
+                std::cmp::Reverse(&a.recorded_at),
+                &a.id,
+            )
+                .cmp(&(
+                    std::cmp::Reverse(b.pinned),
+                    std::cmp::Reverse(crate::digest::rule_priority(b)),
+                    std::cmp::Reverse(&b.recorded_at),
+                    &b.id,
+                ))
+        });
+        let mut core = Vec::new();
+        for note in notes {
+            let summary = self
+                .load_note_by_id(&note.id)
+                .ok()
+                .and_then(|loaded| loaded.get_str("summary"));
+            core.push(crate::digest::CoreRule {
+                id: note.id.clone(),
+                title: note.title.clone(),
+                summary: crate::digest::note_summary(&note, summary.as_deref()),
+                hash: note.hash.clone(),
+            });
+        }
+        crate::digest::build_core(
+            namespace,
+            rules_version,
+            &core,
+            crate::digest::CORE_TOKEN_BUDGET,
+        )
+    }
+
+    fn rules_delta(
+        &self,
+        namespace: &str,
+        since_version: &str,
+        rules_version: &str,
+        slice: DeltaSlice<'_>,
+    ) -> Result<serde_json::Value> {
+        let snapshots = crate::digest::load_snapshots(&self.config.data_dir)?;
+        let Some(previous) = snapshots.get(since_version) else {
+            let rules = slice
+                .notes
+                .iter()
+                .map(|(n, priority)| crate::digest::rule_json(namespace, n, *priority))
+                .collect::<Vec<_>>();
+            return Ok(crate::digest::full_resync(
+                namespace,
+                rules_version,
+                slice.total_active,
+                rules,
+            ));
+        };
+        if previous.namespace != namespace
+            || previous.min_trust != slice.min_trust
+            || previous.limit != slice.limit
+        {
+            let rules = slice
+                .notes
+                .iter()
+                .map(|(n, priority)| crate::digest::rule_json(namespace, n, *priority))
+                .collect::<Vec<_>>();
+            return Ok(crate::digest::full_resync(
+                namespace,
+                rules_version,
+                slice.total_active,
+                rules,
+            ));
+        }
+        let mut removals = HashMap::new();
+        let current_ids: std::collections::HashSet<&str> =
+            slice.notes.iter().map(|(n, _)| n.id.as_str()).collect();
+        for member in &previous.members {
+            if current_ids.contains(member.id.as_str()) {
+                continue;
+            }
+            let note = self.index.get(&member.id)?;
+            let successor = self.index.has_active_successor(namespace, &member.id)?;
+            removals.insert(
+                member.id.clone(),
+                crate::digest::classify_removal(note.as_ref(), successor),
+            );
+        }
+        Ok(crate::digest::build_delta(
+            namespace,
+            since_version,
+            rules_version,
+            slice.watermark,
+            previous,
+            slice.notes,
+            &removals,
+        ))
     }
 
     fn check_read_limit(&self, principal: &Principal) -> Result<()> {
@@ -1201,6 +1433,7 @@ impl MemoryStore {
         req.author = note.get_str("author");
         req.purpose = note.get_str("purpose");
         req.local_time = note.get_str("local_time");
+        req.summary = note.get_str("summary");
         req.force_trust = Some(to);
         self.write_as(principal, req).map_err(|err| match err {
             Error::UnauthorizedPolicy { .. } => Error::Unauthorized,
@@ -1770,6 +2003,18 @@ impl MemoryStore {
         namespace: Option<&str>,
         budget_tokens: usize,
     ) -> Result<crate::engine::PackResult> {
+        self.pack_as_filtered(principal, query, namespace, budget_tokens, None, None)
+    }
+
+    pub fn pack_as_filtered(
+        &self,
+        principal: &Principal,
+        query: &str,
+        namespace: Option<&str>,
+        budget_tokens: usize,
+        tags: Option<&[String]>,
+        role: Option<&str>,
+    ) -> Result<crate::engine::PackResult> {
         require(principal, Capability::Read)?;
         authorize_namespace(principal, namespace)?;
         let hits = self.search_as(
@@ -1785,6 +2030,8 @@ impl MemoryStore {
             },
         )?;
         let mut candidates = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let now = record_now_unix();
         for hit in hits {
             if !principal.allows_namespace(&hit.namespace) {
                 crate::metrics::global().inc_acl_violation_blocked();
@@ -1798,10 +2045,24 @@ impl MemoryStore {
             {
                 continue;
             }
+            if let Some(note) = indexed.as_ref() {
+                if !pack_tags_match(note, tags, role) {
+                    continue;
+                }
+            }
             let note = self.load_note_by_id(&hit.id)?;
-            candidates.push((hit.id, hit.title, note.body, hit.score.max(0.01)));
+            let indexed = indexed.unwrap();
+            seen.insert(hit.id.clone());
+            candidates.push(pack_candidate(
+                &self.index,
+                &indexed,
+                note.body,
+                hit.score.max(0.01),
+                now,
+            )?);
         }
-        let packed = pack_facts(query, budget_tokens, &candidates);
+        self.append_hard_pack_candidates(principal, namespace, now, &mut seen, &mut candidates)?;
+        let packed = pack_budgeted(query, budget_tokens, &candidates);
         for fact in &packed.facts {
             let indexed = self.index.get(&fact.id)?;
             let allowed = indexed
@@ -1819,9 +2080,120 @@ impl MemoryStore {
                         return Err(Error::Unauthorized);
                     }
                 }
+                let _ = self.index.record_access(&fact.id, now);
             }
         }
         Ok(packed)
+    }
+
+    fn append_hard_pack_candidates(
+        &self,
+        principal: &Principal,
+        namespace: Option<&str>,
+        now: f64,
+        seen: &mut std::collections::HashSet<String>,
+        candidates: &mut Vec<PackCandidate>,
+    ) -> Result<()> {
+        let query = SearchQuery {
+            namespace: namespace.map(ToOwned::to_owned),
+            min_trust: TrustLevel::AgentDraft,
+            ..Default::default()
+        };
+        for note in self.index.candidates(&query)? {
+            if !principal.allows_namespace(&note.namespace) {
+                continue;
+            }
+            if note.belief_state != "ACTIVE"
+                || note.trust_level == TrustLevel::Quarantined
+                || !crate::digest::is_hard_rule(&note)
+            {
+                continue;
+            }
+            if !seen.insert(note.id.clone()) {
+                if let Some(existing) = candidates.iter_mut().find(|item| item.id == note.id) {
+                    existing.hard = true;
+                }
+                continue;
+            }
+            candidates.push(pack_candidate(
+                &self.index,
+                &note,
+                note.body.clone(),
+                0.01,
+                now,
+            )?);
+        }
+        Ok(())
+    }
+
+    pub fn split_note(
+        &mut self,
+        principal: &Principal,
+        id: &str,
+        purpose: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        require(principal, Capability::WriteVerified)?;
+        let original = self.get_as(principal, id)?;
+        let namespace = original
+            .namespace()
+            .unwrap_or_else(|| "default".to_string());
+        authorize_namespace(principal, Some(&namespace))?;
+        let original_hash = original.get_str("hash");
+        let original_body = original.body.clone();
+        let facts = crate::digest::split_atomic_facts(&original_body);
+        if facts.len() < 2 {
+            return Err(Error::Message(
+                "split_note needs at least two atomic facts".into(),
+            ));
+        }
+        let mut atom_ids = Vec::new();
+        for (idx, fact) in facts.iter().enumerate() {
+            let mut req = WriteRequest::new(
+                namespace.clone(),
+                format!("{} ({})", original.title(), idx + 1),
+                fact.clone(),
+            );
+            req.origin_kind = OriginKind::Owner;
+            req.tags = original.tags();
+            req.derived_from = vec![id.to_string()];
+            req.author = original.get_str("author");
+            req.purpose = purpose
+                .map(ToOwned::to_owned)
+                .or_else(|| original.get_str("purpose"));
+            req.summary = Some(fact.chars().take(160).collect());
+            req.client_id = principal.client_id.clone();
+            let written = self.write_verified(principal, req)?;
+            atom_ids.push(written.id);
+        }
+        let mut successor = WriteRequest::new(
+            namespace,
+            format!("{} (split)", original.title()),
+            format!("Split into atomic facts: {}", atom_ids.join(", ")),
+        );
+        successor.origin_kind = OriginKind::Owner;
+        successor.tags = original.tags();
+        successor.supersedes = Some(id.to_string());
+        successor.expected_hash = original_hash;
+        successor.derived_from = {
+            let mut parents = vec![id.to_string()];
+            parents.extend(atom_ids.iter().cloned());
+            parents
+        };
+        successor.purpose = purpose.map(ToOwned::to_owned);
+        successor.summary = Some(format!("{} atomic facts", atom_ids.len()));
+        let written = self.write_verified(principal, successor)?;
+        let still = self.load_note_by_id(id)?;
+        if still.body != original_body {
+            return Err(Error::Message(
+                "split_note mutated the original note body".into(),
+            ));
+        }
+        Ok(serde_json::json!({
+            "original_id": id,
+            "successor_id": written.id,
+            "atom_ids": atom_ids,
+            "original_unchanged": true,
+        }))
     }
 
     pub fn conflicts(&self) -> Result<Vec<(String, String)>> {
@@ -2651,6 +3023,81 @@ fn unique_filename(
 fn fallback_id(relative: &Path) -> String {
     let digest = blake3::hash(relative.to_string_lossy().as_bytes());
     format!("path-{}", &digest.to_hex()[..26])
+}
+
+struct DeltaSlice<'a> {
+    watermark: u64,
+    min_trust: &'a str,
+    limit: usize,
+    total_active: usize,
+    notes: &'a [(crate::index::IndexedNote, i64)],
+}
+
+fn pack_tags_match(
+    note: &crate::index::IndexedNote,
+    tags: Option<&[String]>,
+    role: Option<&str>,
+) -> bool {
+    if let Some(wanted) = tags {
+        if !wanted.is_empty()
+            && !wanted.iter().any(|tag| {
+                note.tag_list
+                    .iter()
+                    .any(|have| have.eq_ignore_ascii_case(tag))
+            })
+        {
+            return false;
+        }
+    }
+    if let Some(role) = role {
+        let role_tag = format!("role:{role}");
+        let has_role_tags = note
+            .tag_list
+            .iter()
+            .any(|tag| tag.to_ascii_lowercase().starts_with("role:"));
+        if has_role_tags
+            && !note
+                .tag_list
+                .iter()
+                .any(|tag| tag.eq_ignore_ascii_case(&role_tag) || tag.eq_ignore_ascii_case(role))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn pack_candidate(
+    index: &Index,
+    note: &crate::index::IndexedNote,
+    body: String,
+    relevance: f64,
+    now: f64,
+) -> Result<PackCandidate> {
+    let recorded = note.recorded_at.as_deref().map(unix_seconds).unwrap_or(now);
+    let age_days = ((now - recorded).max(0.0)) / 86_400.0;
+    let usage = index.access_count(&note.id).unwrap_or(0);
+    let priority = crate::digest::rule_priority(note) as f64;
+    let mut importance = 1.0 + priority.max(0.0);
+    if note.pinned {
+        importance += 4.0;
+    }
+    if crate::digest::is_hard_rule(note) {
+        importance += 8.0;
+    }
+    if note.trust_level == TrustLevel::Verified {
+        importance += 0.5;
+    }
+    Ok(PackCandidate {
+        id: note.id.clone(),
+        title: note.title.clone(),
+        body,
+        relevance,
+        importance,
+        age_days,
+        usage,
+        hard: crate::digest::is_hard_rule(note),
+    })
 }
 
 fn drop_index(index: &mut Index, path: &Path) -> Result<()> {

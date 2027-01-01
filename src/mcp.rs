@@ -155,6 +155,9 @@ struct DigestArgs {
     namespace: String,
     min_trust: Option<String>,
     limit: Option<usize>,
+    if_version: Option<String>,
+    since_version: Option<String>,
+    mode: Option<String>,
     cursor: Option<String>,
     fields: Option<String>,
 }
@@ -201,6 +204,7 @@ struct WriteArgs {
     source_ref: Option<String>,
     supersedes: Option<String>,
     expected_hash: Option<String>,
+    summary: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -240,6 +244,14 @@ struct PackArgs {
     cursor: Option<String>,
     fields: Option<String>,
     limit: Option<usize>,
+    tags: Option<Vec<String>>,
+    role: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SplitArgs {
+    id: String,
+    purpose: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -256,7 +268,7 @@ struct ExportArgs {
 #[tool_router]
 impl WardmemServer {
     #[tool(
-        description = "Return ordered active rules and a version digest for the whole matching slice. Results are paged to stay under the MCP result-size cap. Follow next_cursor until it is absent. An empty or absent result is not proof that no rules exist. Pass fields=summary to list id, title, tags, priority, hash, and trust without bodies, then fetch bodies with memory_get. If stale_cursor is true, restart from the first page. Minimum trust defaults to agent_draft. Limit is the maximum rules per page (default 50, 1-200).",
+        description = "Return ordered active rules and a version digest for the whole matching slice. Results are paged to stay under the MCP result-size cap. Follow next_cursor until it is absent. An empty or absent result is not proof that no rules exist. Pass fields=summary to list id, title, tags, priority, hash, and trust without bodies, then fetch bodies with memory_get. If stale_cursor is true, restart from the first page. Minimum trust defaults to agent_draft. Limit is the maximum rules per page (default 50, 1-200). Optional if_version returns not_modified; since_version returns a membership delta; mode=core returns the hard-rule core.",
         annotations(read_only_hint = true)
     )]
     async fn active_rules_digest(
@@ -267,6 +279,28 @@ impl WardmemServer {
         let principal = self.principal_for(&ctx).await?;
         let cap = self.result_cap();
         let request_id = request_id_json(&ctx.id);
+        if args.if_version.is_some() || args.since_version.is_some() || args.mode.is_some() {
+            let mut value = match self.store.lock().await.active_rules_digest_with(
+                &principal,
+                crate::digest::DigestRequest {
+                    namespace: &args.namespace,
+                    min_trust: args.min_trust.as_deref(),
+                    limit: args.limit,
+                    if_version: args.if_version.as_deref(),
+                    since_version: args.since_version.as_deref(),
+                    mode: args.mode.as_deref(),
+                    cursor: args.cursor.as_deref(),
+                },
+            ) {
+                Ok(value) => value,
+                Err(err) => {
+                    return self.tool_error_with_hint(&principal, Some(&args.namespace), err)
+                }
+            };
+            self.attach_stdio_hint(&principal, &args.namespace, &mut value);
+            enforce_cap(&mut value, cap, &request_id);
+            return self.ok_capped(value, &ctx);
+        }
         let snapshot = {
             let store = self.store.lock().await;
             store.active_rules_snapshot(&principal, &args.namespace, args.min_trust.as_deref())
@@ -351,7 +385,7 @@ impl WardmemServer {
                 cap_changes_page(&mut value, cap, &request_id);
                 self.ok_capped(value, &ctx)
             }
-            Err(err) => tool_store_error(err),
+            Err(err) => self.tool_error_with_hint(&principal, args.namespace.as_deref(), err),
         }
     }
 
@@ -760,11 +794,13 @@ impl WardmemServer {
         let page_limit = args.limit.unwrap_or(50).clamp(1, 200);
         let request_id = request_id_json(&ctx.id);
         let store = self.store.lock().await;
-        match store.pack_as(
+        match store.pack_as_filtered(
             &principal,
             &args.query,
             args.namespace.as_deref(),
             args.budget_tokens,
+            args.tags.as_deref(),
+            args.role.as_deref(),
         ) {
             Ok(packed) => {
                 let mut facts = Vec::new();
@@ -830,6 +866,29 @@ impl WardmemServer {
                 );
                 self.ok_capped(page, &ctx)
             }
+            Err(err) => self.tool_error_with_hint(&principal, args.namespace.as_deref(), err),
+        }
+    }
+
+    #[tool(
+        description = "Split a long note into atomic facts linked by derived_from, then supersede the original with an index note. Existing history is not mutated.",
+        annotations(read_only_hint = false)
+    )]
+    async fn split_note(
+        &self,
+        Parameters(args): Parameters<SplitArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, McpError> {
+        let principal = self.principal_for(&ctx).await?;
+        let mut store = self.store.lock().await;
+        match store.split_note(&principal, &args.id, args.purpose.as_deref()) {
+            Ok(value) => {
+                let cap = self.result_cap();
+                let request_id = request_id_json(&ctx.id);
+                let mut value = value;
+                enforce_cap(&mut value, cap, &request_id);
+                self.ok_capped(value, &ctx)
+            }
             Err(err) => tool_store_error(err),
         }
     }
@@ -887,6 +946,7 @@ impl WardmemServer {
         req.source_ref = args.source_ref;
         req.supersedes = args.supersedes;
         req.expected_hash = args.expected_hash;
+        req.summary = args.summary;
         let mut store = self.store.lock().await;
         let result = if verified {
             store.write_verified(&principal, req)
@@ -1462,6 +1522,59 @@ fn tool_store_error(err: Error) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::error(vec![ContentBlock::text(
         public_error(&err),
     )]))
+}
+
+impl WardmemServer {
+    fn default_stdio_agent(&self, principal: &Principal) -> bool {
+        self.transport == TransportKind::Stdio
+            && principal.role == Role::Agent
+            && principal.namespaces == ["default"]
+    }
+
+    fn stdio_namespace_hint(
+        &self,
+        principal: &Principal,
+        namespace: Option<&str>,
+    ) -> Option<String> {
+        if !self.default_stdio_agent(principal) {
+            return None;
+        }
+        let ns = namespace.unwrap_or("<ns>");
+        Some(format!(
+            "This stdio Agent can see only the default namespace. Use `--stdio-namespace {ns}` or connect with a token."
+        ))
+    }
+
+    fn attach_stdio_hint(&self, principal: &Principal, namespace: &str, value: &mut Value) {
+        let empty = value
+            .get("count")
+            .and_then(Value::as_u64)
+            .is_some_and(|count| count == 0)
+            || value
+                .get("rules")
+                .and_then(Value::as_array)
+                .is_some_and(|rules| rules.is_empty());
+        if empty {
+            if let Some(hint) = self.stdio_namespace_hint(principal, Some(namespace)) {
+                value["hint"] = json!(hint);
+            }
+        }
+    }
+
+    fn tool_error_with_hint(
+        &self,
+        principal: &Principal,
+        namespace: Option<&str>,
+        err: Error,
+    ) -> Result<CallToolResult, McpError> {
+        let mut message = public_error(&err);
+        if matches!(err, Error::UnauthorizedPolicy { .. } | Error::Unauthorized) {
+            if let Some(hint) = self.stdio_namespace_hint(principal, namespace) {
+                message = format!("{message}. {hint}");
+            }
+        }
+        Ok(CallToolResult::error(vec![ContentBlock::text(message)]))
+    }
 }
 
 fn public_error(err: &Error) -> String {

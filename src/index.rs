@@ -727,6 +727,29 @@ impl Index {
         Ok(out)
     }
 
+    pub fn access_count(&self, id: &str) -> Result<u64> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM accesses WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        Ok(count as u64)
+    }
+
+    pub fn has_active_successor(&self, namespace: &str, id: &str) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM notes WHERE namespace=?1 AND supersedes=?2
+                 AND COALESCE(belief_state,'ACTIVE')='ACTIVE' AND valid_to IS NULL
+                 LIMIT 1",
+                params![namespace, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     pub fn accesses(&self, id: &str) -> Result<Vec<f64>> {
         let mut stmt = self
             .conn
