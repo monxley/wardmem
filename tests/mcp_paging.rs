@@ -1053,3 +1053,76 @@ fn large_delta_pages_under_cap_without_loss() {
     assert!(pages > 1, "expected a large delta to page");
     assert_eq!(seen.len(), 8);
 }
+
+#[test]
+fn oversized_change_stays_under_cap() {
+    let tmp = TempDir::new().unwrap();
+    let mut client = spawn(&tmp, &["--mcp-max-result-bytes", "2048"], &[]);
+    let written = client.call(
+        "memory_write",
+        json!({
+            "namespace": "rules",
+            "title": "oversized change",
+            "body": "short",
+            "origin_kind": "agent",
+        }),
+    );
+    let id = written["id"].as_str().expect("id").to_string();
+    let conn = rusqlite::Connection::open(tmp.path().join("data/index.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE notes SET title=?1 WHERE id=?2",
+        rusqlite::params!["T".repeat(4000), id],
+    )
+    .unwrap();
+    let (text, line) = client.call_wire("changes_since", json!({"namespace": "rules"}));
+    assert!(wire_len(&line) <= 2048, "{}", wire_len(&line));
+    assert!(!text.is_empty());
+}
+
+#[test]
+fn delta_tombstones_survive_paging() {
+    let tmp = TempDir::new().unwrap();
+    let mut client = spawn(&tmp, &["--mcp-max-result-bytes", "2048"], &[]);
+    let mut ids = Vec::new();
+    for i in 0..6 {
+        ids.push(write_rule(
+            &mut client,
+            "rules",
+            &format!("rule {i}"),
+            &format!("body {i} {}", "z".repeat(80)),
+            &[],
+        ));
+    }
+    let first = client.call(
+        "active_rules_digest",
+        json!({"namespace": "rules", "limit": 50, "since_version": "blake3:missing"}),
+    );
+    let version = first["rules_version"].as_str().unwrap().to_string();
+    for id in &ids {
+        client.call("memory_retract", json!({"id": id, "reason": "gone"}));
+    }
+    let mut cursor = None;
+    let mut retracted = BTreeSet::new();
+    let mut pages = 0;
+    loop {
+        let mut args = json!({"namespace": "rules", "since_version": version, "limit": 50});
+        if let Some(cursor) = &cursor {
+            args["cursor"] = json!(cursor);
+        }
+        let (text, line) = client.call_wire("active_rules_digest", args);
+        assert!(wire_len(&line) <= 2048, "{}", wire_len(&line));
+        let page: Value = serde_json::from_str(&text).unwrap();
+        pages += 1;
+        if let Some(items) = page["retracted"].as_array() {
+            for id in items {
+                retracted.insert(id.as_str().unwrap().to_string());
+            }
+        }
+        match page.get("next_cursor").and_then(Value::as_str) {
+            Some(next) if !next.is_empty() => cursor = Some(next.to_string()),
+            _ => break,
+        }
+        assert!(pages < 40);
+    }
+    assert_eq!(retracted.len(), 6);
+}

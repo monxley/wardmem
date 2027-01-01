@@ -13,6 +13,7 @@
 - Return retract, revoke, and supersede tombstones to agents, bind `changes_since` cursors to the audit hash chain, and commit `split_note` in one index transaction.
 - Stage `split_note` files under `vault/.staging`, run atoms through the write guard and quarantine pipeline, flush audit events from a SQLite outbox, hide tombstones for notes the caller never saw, and issue `changes_since` cursors as entry hashes.
 - Page delta, core, and `changes_since` MCP results under the 0.7.1 result-size cap.
+- Recover staged split files only when the index or outbox already committed that atom, lock each staging transaction, and reject staging manifests that escape the vault.
 
 ## [0.7.1] - 2027-01-02
 

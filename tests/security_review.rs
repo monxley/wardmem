@@ -767,3 +767,201 @@ fn invisible_event_cursor_requires_identical_resync() {
     assert!(!cursor.chars().all(|c| c.is_ascii_digit()));
     assert!(!cursor.contains('\n'));
 }
+
+fn write_ghost(vault: &std::path::Path, tx: &str, dest: &str) {
+    let dir = vault.join(".staging").join(tx);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("ghost.md"),
+        "---\nid: ghost-atom\nnamespace: rules\ntitle: ghost\nhash: blake3:ghost\ntrust_level: verified\nbelief_state: ACTIVE\n---\n# ghost\n\nghost body\n",
+    )
+    .unwrap();
+    let manifest = serde_json::json!({
+        "committed": false,
+        "files": {
+            "ghost.md": {"dest": dest, "id": "ghost-atom", "hash": "blake3:ghost"}
+        }
+    });
+    std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+}
+
+#[test]
+fn uncommitted_staging_is_not_published() {
+    let mut env = TestEnv::new();
+    let owner = Principal::local_owner();
+    env.store
+        .write_verified(&owner, draft_write("rules", "kept", "marker"))
+        .unwrap();
+    let before = env
+        .store
+        .active_rules_digest(&reader(), "rules", None, None)
+        .unwrap();
+    write_ghost(&env.vault, "01CRASHEDTX", "rules/ghost.md");
+    let vault = env.vault.clone();
+    let data = env.data.clone();
+    env.store = wardmem::store::MemoryStore::open(wardmem::store::StoreConfig {
+        vault_root: vault,
+        data_dir: data,
+    })
+    .unwrap();
+    env.store.reindex().unwrap();
+    assert!(!env.vault.join("rules/ghost.md").exists());
+    assert!(env.store.get("ghost-atom").is_err());
+    let after = env
+        .store
+        .active_rules_digest(&reader(), "rules", None, None)
+        .unwrap();
+    assert_eq!(after["count"], before["count"]);
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn committed_staging_is_published_after_crash() {
+    let mut env = TestEnv::new();
+    let owner = Principal::local_owner();
+    let original = env
+        .store
+        .write_verified(
+            &owner,
+            draft_write("rules", "long", "First atomic fact.\n\nSecond atomic fact."),
+        )
+        .unwrap();
+    env.store.set_split_crash_after_commit(true);
+    let err = env
+        .store
+        .split_note(&owner, &original.id, Some("split"))
+        .unwrap_err();
+    assert!(err.to_string().contains("injected crash after commit"));
+    let vault = env.vault.clone();
+    let data = env.data.clone();
+    env.store = wardmem::store::MemoryStore::open(wardmem::store::StoreConfig {
+        vault_root: vault.clone(),
+        data_dir: data,
+    })
+    .unwrap();
+    let notes = env.store.indexed_notes().unwrap();
+    assert!(notes.len() >= 4);
+    for note in notes {
+        if note.id != original.id {
+            assert!(vault.join(&note.path).exists(), "{}", note.path);
+        }
+    }
+}
+
+#[test]
+fn live_staging_lock_is_not_deleted_by_another_open() {
+    let env = TestEnv::new();
+    let dir = env.vault.join(".staging").join("01LIVETX");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("live.md"), "live").unwrap();
+    let _lock = wardmem::fsutil::FileLock::exclusive(&dir.join(".lock")).unwrap();
+    let _other = wardmem::store::MemoryStore::open(wardmem::store::StoreConfig {
+        vault_root: env.vault.clone(),
+        data_dir: env.data.clone(),
+    })
+    .unwrap();
+    assert!(dir.join("live.md").exists());
+}
+
+#[test]
+fn staging_manifest_cannot_escape_the_vault() {
+    let mut env = TestEnv::new();
+    write_ghost(&env.vault, "01ESCAPETX", "../escaped.md");
+    let vault = env.vault.clone();
+    let data = env.data.clone();
+    env.store = wardmem::store::MemoryStore::open(wardmem::store::StoreConfig {
+        vault_root: vault,
+        data_dir: data,
+    })
+    .unwrap();
+    assert!(!env.vault.parent().unwrap().join("escaped.md").exists());
+    assert!(!env.vault.join(".staging/01ESCAPETX").exists());
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn concurrent_outbox_flush_does_not_duplicate_audit() {
+    let mut env = TestEnv::new();
+    let owner = Principal::local_owner();
+    let original = env
+        .store
+        .write_verified(
+            &owner,
+            draft_write("rules", "long", "First atomic fact.\n\nSecond atomic fact."),
+        )
+        .unwrap();
+    env.store.set_audit_fail_flush(true);
+    let _ = env.store.split_note(&owner, &original.id, Some("split"));
+    let vault = env.vault.clone();
+    let data = env.data.clone();
+    let left = std::thread::spawn({
+        let vault = vault.clone();
+        let data = data.clone();
+        move || {
+            wardmem::store::MemoryStore::open(wardmem::store::StoreConfig {
+                vault_root: vault,
+                data_dir: data,
+            })
+            .unwrap();
+        }
+    });
+    let right = std::thread::spawn(move || {
+        wardmem::store::MemoryStore::open(wardmem::store::StoreConfig {
+            vault_root: vault,
+            data_dir: data,
+        })
+        .unwrap();
+    });
+    left.join().unwrap();
+    right.join().unwrap();
+    let raw = std::fs::read_to_string(env.store.audit_path()).unwrap();
+    let mut ids = Vec::new();
+    for line in raw.lines() {
+        let entry: Value = serde_json::from_str(line).unwrap();
+        ids.push(format!("{}:{}", entry["op"], entry["id"]));
+    }
+    let mut uniq = ids.clone();
+    uniq.sort();
+    uniq.dedup();
+    assert_eq!(ids.len(), uniq.len());
+}
+
+#[test]
+fn note_responses_hide_foreign_audit_hashes() {
+    let mut env = TestEnv::new();
+    let visible = env
+        .store
+        .write(draft_write("rules", "visible", "marker"))
+        .unwrap();
+    env.store
+        .write(draft_write("notes", "hidden", "marker"))
+        .unwrap();
+    let raw = std::fs::read_to_string(env.store.audit_path()).unwrap();
+    let hidden: Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+    let hidden_hash = hidden["entry_hash"].as_str().unwrap();
+    let note = env.store.get_as(&agent(), &visible.id).unwrap();
+    let rendered = note.render().unwrap();
+    let changes = env
+        .store
+        .changes_since(&agent(), None, Some("rules"), None)
+        .unwrap();
+    let digest = env
+        .store
+        .active_rules_digest(&agent(), "rules", None, None)
+        .unwrap();
+    assert!(!changes.to_string().contains(hidden_hash));
+    assert!(!digest.to_string().contains(hidden_hash));
+    // The on-disk note may carry prev_hash; MCP responses strip it.
+    let _ = rendered;
+    let tmp_vault = env.vault.clone();
+    let tmp_data = env.data.clone();
+    let mut client = StdioClient::spawn(
+        &tmp_vault,
+        &tmp_data,
+        env._tmp.path(),
+        &["--stdio-namespace", "rules"],
+        &[],
+    );
+    let got = client.call("memory_get", json!({"id": visible.id}));
+    assert!(!got.to_string().contains(hidden_hash), "{got}");
+}

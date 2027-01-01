@@ -171,6 +171,8 @@ pub struct MemoryStore {
     split_fail_after_atom: Option<usize>,
     #[cfg(feature = "test-hooks")]
     audit_fail_flush: bool,
+    #[cfg(feature = "test-hooks")]
+    split_crash_after_commit: bool,
 }
 
 impl MemoryStore {
@@ -211,6 +213,8 @@ impl MemoryStore {
             split_fail_after_atom: None,
             #[cfg(feature = "test-hooks")]
             audit_fail_flush: false,
+            #[cfg(feature = "test-hooks")]
+            split_crash_after_commit: false,
         };
         store.recover_staging()?;
         store.flush_audit_outbox()?;
@@ -225,6 +229,11 @@ impl MemoryStore {
     #[cfg(feature = "test-hooks")]
     pub fn set_audit_fail_flush(&mut self, value: bool) {
         self.audit_fail_flush = value;
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn set_split_crash_after_commit(&mut self, value: bool) {
+        self.split_crash_after_commit = value;
     }
 
     pub fn reload_runtime(&mut self) -> Result<()> {
@@ -1333,22 +1342,17 @@ impl MemoryStore {
             return Err(Error::Message("injected audit failure".into()));
         }
         for event in self.index.pending_outbox()? {
-            if !self
-                .audit
-                .contains_event(&event.op, &event.id, &event.ts, &event.content_hash)?
-            {
-                let trust = TrustLevel::parse(&event.trust_level)?;
-                self.audit.append(crate::audit::AuditAppend {
-                    ts: &event.ts,
-                    op: &event.op,
-                    id: &event.id,
-                    namespace: &event.namespace,
-                    client_id: &event.client_id,
-                    trust_level: trust,
-                    content_hash: &event.content_hash,
-                    rule_ids: &event.rule_ids,
-                })?;
-            }
+            let trust = TrustLevel::parse(&event.trust_level)?;
+            self.audit.append_if_absent(crate::audit::AuditAppend {
+                ts: &event.ts,
+                op: &event.op,
+                id: &event.id,
+                namespace: &event.namespace,
+                client_id: &event.client_id,
+                trust_level: trust,
+                content_hash: &event.content_hash,
+                rule_ids: &event.rule_ids,
+            })?;
             self.index.delete_outbox(&event.event_id)?;
         }
         Ok(())
@@ -1366,24 +1370,61 @@ impl MemoryStore {
                 let _ = fs::remove_file(&dir);
                 continue;
             }
-            let manifest = dir.join("manifest.json");
-            if let Ok(raw) = fs::read_to_string(&manifest) {
-                if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
-                    for (staged, dest) in map {
-                        let dest_path = self.config.vault_root.join(&dest);
-                        let staged_path = dir.join(&staged);
-                        if !dest_path.exists() && staged_path.exists() {
-                            if let Some(parent) = dest_path.parent() {
-                                fs::create_dir_all(parent)?;
-                            }
-                            let _ = fs::rename(&staged_path, &dest_path);
-                        }
-                    }
-                }
-            }
+            let Some(_lock) = crate::fsutil::FileLock::try_exclusive(&dir.join(".lock"))? else {
+                continue;
+            };
+            let _ = self.recover_staging_dir(&dir);
             let _ = fs::remove_dir_all(&dir);
         }
-        let _ = fs::remove_dir_all(&staging);
+        Ok(())
+    }
+
+    fn recover_staging_dir(&self, dir: &Path) -> Result<()> {
+        let manifest_path = dir.join("manifest.json");
+        let Ok(raw) = fs::read_to_string(&manifest_path) else {
+            return Ok(());
+        };
+        let files = match parse_staging_manifest(&raw) {
+            Ok(files) => files,
+            Err(_) => return Ok(()),
+        };
+        let pending = self.index.pending_outbox()?;
+        for (staged, file) in files {
+            if staged.contains('/') || staged.contains('\\') || staged == ".lock" {
+                continue;
+            }
+            let staged_path = dir.join(&staged);
+            if !staged_path.is_file() {
+                continue;
+            }
+            let dest_rel = Path::new(&file.dest);
+            let Ok(dest_path) = resolve_in_vault(&self.config.vault_root, dest_rel) else {
+                continue;
+            };
+            if fs::symlink_metadata(&staged_path)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let committed = self
+                .index
+                .get(&file.id)?
+                .is_some_and(|note| note.hash == file.hash)
+                || pending
+                    .iter()
+                    .any(|event| event.id == file.id && event.content_hash == file.hash);
+            if !committed {
+                let _ = fs::remove_file(&staged_path);
+                continue;
+            }
+            if !dest_path.exists() {
+                if let Some(parent) = dest_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::rename(&staged_path, &dest_path)?;
+            }
+        }
         Ok(())
     }
 
@@ -2431,6 +2472,7 @@ impl MemoryStore {
         let txid = Ulid::generate().to_string();
         let staging_dir = self.config.vault_root.join(".staging").join(&txid);
         fs::create_dir_all(&staging_dir)?;
+        let _staging_lock = crate::fsutil::FileLock::exclusive(&staging_dir.join(".lock"))?;
         let staged = (|| {
             let mut prepared = Vec::new();
             for (idx, (title, body, summary, trust, belief)) in planned.into_iter().enumerate() {
@@ -2478,14 +2520,7 @@ impl MemoryStore {
                 successor_trust,
                 successor_belief,
             )?;
-            let mut manifest = HashMap::new();
-            for item in prepared.iter().chain(std::iter::once(&successor)) {
-                manifest.insert(item.staged_name.clone(), item.dest_relative.clone());
-            }
-            fs::write(
-                staging_dir.join("manifest.json"),
-                serde_json::to_vec(&manifest)?,
-            )?;
+            write_staging_manifest(&staging_dir, false, &prepared, &successor)?;
             Ok((prepared, successor, atom_ids))
         })();
         let (prepared, successor, atom_ids) = match staged {
@@ -2522,6 +2557,11 @@ impl MemoryStore {
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(err);
         }
+        write_staging_manifest(&staging_dir, true, &prepared, &successor)?;
+        #[cfg(feature = "test-hooks")]
+        if self.split_crash_after_commit {
+            return Err(Error::Message("injected crash after commit".into()));
+        }
         if let Ok(ns) = self.ns_indexes.ensure(&namespace) {
             ns.with_immediate(|index| {
                 for item in prepared.iter().chain(std::iter::once(&successor)) {
@@ -2532,7 +2572,7 @@ impl MemoryStore {
             })?;
         }
         for item in prepared.iter().chain(std::iter::once(&successor)) {
-            let dest = self.config.vault_root.join(&item.dest_relative);
+            let dest = resolve_in_vault(&self.config.vault_root, Path::new(&item.dest_relative))?;
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -3579,6 +3619,50 @@ fn change_feed_visible(
         });
     }
     change_visible(principal, entry)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StagingFile {
+    dest: String,
+    id: String,
+    hash: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StagingManifest {
+    committed: bool,
+    files: HashMap<String, StagingFile>,
+}
+
+fn parse_staging_manifest(raw: &str) -> Result<HashMap<String, StagingFile>> {
+    if let Ok(manifest) = serde_json::from_str::<StagingManifest>(raw) {
+        return Ok(manifest.files);
+    }
+    Err(Error::Message("invalid staging manifest".into()))
+}
+
+fn write_staging_manifest(
+    staging_dir: &Path,
+    committed: bool,
+    prepared: &[StagedNote],
+    successor: &StagedNote,
+) -> Result<()> {
+    let mut files = HashMap::new();
+    for item in prepared.iter().chain(std::iter::once(successor)) {
+        files.insert(
+            item.staged_name.clone(),
+            StagingFile {
+                dest: item.dest_relative.clone(),
+                id: item.id.clone(),
+                hash: item.hash.clone(),
+            },
+        );
+    }
+    fs::write(
+        staging_dir.join("manifest.json"),
+        serde_json::to_vec(&StagingManifest { committed, files })?,
+    )?;
+    Ok(())
 }
 
 fn is_staging_relative(relative: &Path) -> bool {

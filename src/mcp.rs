@@ -1930,6 +1930,9 @@ fn frontmatter_json(note: &Note) -> Value {
     let mut map = serde_json::Map::new();
     for (key, value) in note.raw.iter() {
         if let Some(key) = key.as_str() {
+            if key == "prev_hash" {
+                continue;
+            }
             map.insert(key.to_string(), yaml_to_json(value));
         }
     }
