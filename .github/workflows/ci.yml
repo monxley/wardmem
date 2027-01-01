@@ -14,6 +14,7 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - run: cargo test --locked
+      - run: cargo test --locked --features test-hooks
       - run: cargo test --locked --features psd-drift
       - run: cargo build --locked
       - run: python3 contrib/wardmem_bridge_test.py

@@ -11,6 +11,7 @@
 - Keep digest snapshots per namespace, omit global audit watermarks from deltas, rate-limit External Agent digest reads, and emit audit events for implicit belief revisions.
 - Hide quarantined `changes_since` rows from roles without promote, return `full_resync_required` after epoch or cursor skew, and make MCP authorization errors uniformly `unauthorized`.
 - Return retract, revoke, and supersede tombstones to agents, bind `changes_since` cursors to the audit hash chain, and commit `split_note` in one index transaction.
+- Stage `split_note` files under `vault/.staging`, run atoms through the write guard and quarantine pipeline, flush audit events from a SQLite outbox, hide tombstones for notes the caller never saw, and issue `changes_since` cursors as entry hashes.
 
 ## [0.7.1] - 2027-01-02
 

@@ -109,7 +109,11 @@ Hard-core rules stay in the pack even when they do not match the query.
 `split_note` writes one new note per atomic paragraph, each with
 `derived_from` pointing at the original, then writes a successor that
 `supersedes` the original and lists the atom ids. The original Markdown file
-and its audit history stay unchanged.
+and its audit history stay unchanged. Each atom goes through the same guard,
+anomaly, and quarantine checks as `write_verified`. If any atom would be
+quarantined or rejected, the whole split fails and no atom is indexed. Files
+are written under `vault/.staging` until the index commit, then renamed into
+place. Vault scanners ignore `.staging`.
 
 ## Default stdio Agent hint
 

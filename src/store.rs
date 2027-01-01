@@ -167,7 +167,10 @@ pub struct MemoryStore {
     breaker: CircuitBreaker,
     baselines: HashMap<String, NamespaceBaseline>,
     sync_trust: HashMap<String, TrustLevel>,
+    #[cfg(feature = "test-hooks")]
     split_fail_after_atom: Option<usize>,
+    #[cfg(feature = "test-hooks")]
+    audit_fail_flush: bool,
 }
 
 impl MemoryStore {
@@ -191,7 +194,7 @@ impl MemoryStore {
             }
         }
         migrate_legacy_snapshots(&config.data_dir)?;
-        Ok(Self {
+        let store = Self {
             config,
             audit,
             index,
@@ -204,12 +207,24 @@ impl MemoryStore {
             breaker: CircuitBreaker::default(),
             baselines,
             sync_trust,
+            #[cfg(feature = "test-hooks")]
             split_fail_after_atom: None,
-        })
+            #[cfg(feature = "test-hooks")]
+            audit_fail_flush: false,
+        };
+        store.recover_staging()?;
+        store.flush_audit_outbox()?;
+        Ok(store)
     }
 
+    #[cfg(feature = "test-hooks")]
     pub fn set_split_fail_after_atom(&mut self, value: Option<usize>) {
         self.split_fail_after_atom = value;
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub fn set_audit_fail_flush(&mut self, value: bool) {
+        self.audit_fail_flush = value;
     }
 
     pub fn reload_runtime(&mut self) -> Result<()> {
@@ -1227,35 +1242,30 @@ impl MemoryStore {
         limit: Option<usize>,
     ) -> Result<serde_json::Value> {
         use serde_json::json;
+        self.flush_audit_outbox()?;
         self.check_read_limit(principal)?;
         self.check_policy(principal, namespace, None)?;
         let limit = limit.unwrap_or(50).clamp(1, 200);
-        let start_seq = match decode_change_cursor(cursor) {
-            Ok(Some((seq, hash))) => {
-                if !self.cursor_matches(seq, &hash)? {
-                    return Ok(full_resync_required());
-                }
-                seq
-            }
-            Ok(None) => 0,
-            Err(_) => return Ok(full_resync_required()),
+        let start_seq = match self.resolve_change_cursor(principal, namespace, cursor)? {
+            Some(seq) => seq,
+            None => return Ok(full_resync_required()),
         };
+        let history = self.audit.read_all()?;
         let mut entries = self.audit.visible_after(start_seq, limit + 1, |entry| {
-            entry_visible(principal, namespace, &entry.namespace)
-                && change_visible(principal, entry)
+            change_feed_visible(principal, namespace, entry, &history)
         })?;
         let has_more = entries.len() > limit;
         entries.truncate(limit);
         let next_cursor = if let Some(last) = entries.last() {
-            encode_change_cursor(last.seq, &last.entry_hash)
+            last.entry_hash.clone()
         } else if let Some(token) = cursor {
             token.to_string()
         } else {
-            encode_change_cursor(0, &crate::hash::genesis_hash())
+            crate::hash::genesis_hash()
         };
         let mut changes = Vec::with_capacity(entries.len());
         for entry in entries {
-            let tombstone = matches!(entry.op.as_str(), "retract" | "revoke" | "supersede");
+            let tombstone = matches!(entry.op.as_str(), "retract" | "revoke");
             if tombstone {
                 changes.push(json!({
                     "op": entry.op,
@@ -1289,20 +1299,90 @@ impl MemoryStore {
         }))
     }
 
-    fn cursor_matches(&self, seq: u64, hash: &str) -> Result<bool> {
-        if seq == 0 {
-            return Ok(crate::acl::constant_time_eq(
-                hash.as_bytes(),
-                crate::hash::genesis_hash().as_bytes(),
-            ));
-        }
-        let Some(entry) = self.audit.entry_by_seq(seq)? else {
-            return Ok(false);
+    fn resolve_change_cursor(
+        &self,
+        principal: &Principal,
+        namespace: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<Option<u64>> {
+        let Some(cursor) = cursor.filter(|value| !value.is_empty()) else {
+            return Ok(Some(0));
         };
-        Ok(crate::acl::constant_time_eq(
-            hash.as_bytes(),
-            entry.entry_hash.as_bytes(),
-        ))
+        let genesis = crate::hash::genesis_hash();
+        if crate::acl::constant_time_eq(cursor.as_bytes(), genesis.as_bytes()) {
+            return Ok(Some(0));
+        }
+        let Some(entry) = self.audit.entry_by_hash(cursor)? else {
+            return Ok(None);
+        };
+        if !crate::acl::constant_time_eq(cursor.as_bytes(), entry.entry_hash.as_bytes()) {
+            return Ok(None);
+        }
+        let history = self.audit.read_all()?;
+        if !change_feed_visible(principal, namespace, &entry, &history) {
+            return Ok(None);
+        }
+        Ok(Some(entry.seq))
+    }
+
+    fn flush_audit_outbox(&self) -> Result<()> {
+        #[cfg(feature = "test-hooks")]
+        if self.audit_fail_flush {
+            return Err(Error::Message("injected audit failure".into()));
+        }
+        for event in self.index.pending_outbox()? {
+            if !self
+                .audit
+                .contains_event(&event.op, &event.id, &event.ts, &event.content_hash)?
+            {
+                let trust = TrustLevel::parse(&event.trust_level)?;
+                self.audit.append(crate::audit::AuditAppend {
+                    ts: &event.ts,
+                    op: &event.op,
+                    id: &event.id,
+                    namespace: &event.namespace,
+                    client_id: &event.client_id,
+                    trust_level: trust,
+                    content_hash: &event.content_hash,
+                    rule_ids: &event.rule_ids,
+                })?;
+            }
+            self.index.delete_outbox(&event.event_id)?;
+        }
+        Ok(())
+    }
+
+    fn recover_staging(&self) -> Result<()> {
+        let staging = self.config.vault_root.join(".staging");
+        if !staging.exists() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(&staging)? {
+            let entry = entry?;
+            let dir = entry.path();
+            if !dir.is_dir() {
+                let _ = fs::remove_file(&dir);
+                continue;
+            }
+            let manifest = dir.join("manifest.json");
+            if let Ok(raw) = fs::read_to_string(&manifest) {
+                if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
+                    for (staged, dest) in map {
+                        let dest_path = self.config.vault_root.join(&dest);
+                        let staged_path = dir.join(&staged);
+                        if !dest_path.exists() && staged_path.exists() {
+                            if let Some(parent) = dest_path.parent() {
+                                fs::create_dir_all(parent)?;
+                            }
+                            let _ = fs::rename(&staged_path, &dest_path);
+                        }
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+        let _ = fs::remove_dir_all(&staging);
+        Ok(())
     }
 
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>> {
@@ -1605,6 +1685,8 @@ impl MemoryStore {
     }
 
     pub fn reindex(&mut self) -> Result<usize> {
+        self.flush_audit_outbox()?;
+        self.recover_staging()?;
         drop_index(&mut self.index, &self.config.index_path())?;
         self.index = Index::open(self.config.index_path())?;
         self.index.clear()?;
@@ -1627,6 +1709,9 @@ impl MemoryStore {
                 .strip_prefix(fs::canonicalize(&self.config.vault_root)?)
                 .or_else(|_| path.strip_prefix(&self.config.vault_root))
                 .map_err(|_| Error::PathEscape(path.to_path_buf()))?;
+            if is_staging_relative(relative) {
+                continue;
+            }
             let _ = resolve_in_vault(&self.config.vault_root, relative)?;
             let note = read_note(&self.config.vault_root, relative)?;
             let fallback_id = fallback_id(relative);
@@ -1672,6 +1757,9 @@ impl MemoryStore {
                     path.strip_prefix(fs::canonicalize(&self.config.vault_root).unwrap_or_default())
                 })
                 .map_err(|_| Error::PathEscape(path.to_path_buf()))?;
+            if is_staging_relative(relative) {
+                continue;
+            }
             let note = read_note(&self.config.vault_root, relative)?;
             if let Some(id) = note.id() {
                 notes.push((id, note));
@@ -1833,6 +1921,9 @@ impl MemoryStore {
                     path.strip_prefix(fs::canonicalize(&self.config.vault_root).unwrap_or_default())
                 })
                 .map_err(|_| Error::PathEscape(path.to_path_buf()))?;
+            if is_staging_relative(relative) {
+                continue;
+            }
             let note = read_note(&self.config.vault_root, relative)?;
             if let Some(id) = note.id() {
                 notes.push((id, note));
@@ -2281,29 +2372,32 @@ impl MemoryStore {
                 });
             }
         }
-        let mut staged: Vec<(String, String, Option<String>, Option<String>)> = Vec::new();
+        let mut planned = Vec::new();
         for (idx, fact) in facts.iter().enumerate() {
-            check_payload(
-                &format!("{} ({})", original.title(), idx + 1),
+            let title = format!("{} ({})", original.title(), idx + 1);
+            check_payload(&title, fact, self.policy.max_payload_bytes)?;
+            let (trust, belief) = self.evaluate_split_write(
+                principal,
+                origin,
+                &namespace,
+                &title,
                 fact,
-                self.policy.max_payload_bytes,
+                &original.tags(),
             )?;
-            let report = scan_text(
-                &format!("{} ({})\n{fact}", original.title(), idx + 1),
-                self.guard_mode,
-            );
-            if report.has_secrets() && self.guard_mode == GuardMode::Reject {
-                return Err(Error::GuardRejected {
-                    rule_ids: report.secret_rule_ids(),
-                });
+            if trust == TrustLevel::Quarantined || belief == BeliefState::Quarantined {
+                return Err(Error::Message(
+                    "split_note refused because an atom would be quarantined".into(),
+                ));
             }
-            staged.push((
-                format!("{} ({})", original.title(), idx + 1),
+            planned.push((
+                title,
                 fact.clone(),
                 Some(fact.chars().take(160).collect::<String>()),
-                None,
+                trust,
+                belief,
             ));
         }
+        let successor_title = format!("{} (split)", original.title());
         let successor_body = format!(
             "Split into atomic facts: {}",
             (1..=facts.len())
@@ -2312,54 +2406,120 @@ impl MemoryStore {
                 .join(", ")
         );
         check_payload(
-            &format!("{} (split)", original.title()),
+            &successor_title,
             &successor_body,
             self.policy.max_payload_bytes,
         )?;
+        let (successor_trust, successor_belief) = self.evaluate_split_write(
+            principal,
+            origin,
+            &namespace,
+            &successor_title,
+            &successor_body,
+            &original.tags(),
+        )?;
+        if successor_trust == TrustLevel::Quarantined
+            || successor_belief == BeliefState::Quarantined
+        {
+            return Err(Error::Message(
+                "split_note refused because the successor would be quarantined".into(),
+            ));
+        }
 
-        let mut prepared = Vec::new();
-        for (idx, (title, body, summary, _)) in staged.into_iter().enumerate() {
-            let _ = idx;
-            if self.split_fail_after_atom == Some(idx) {
+        let txid = Ulid::generate().to_string();
+        let staging_dir = self.config.vault_root.join(".staging").join(&txid);
+        fs::create_dir_all(&staging_dir)?;
+        let staged = (|| {
+            let mut prepared = Vec::new();
+            for (idx, (title, body, summary, trust, belief)) in planned.into_iter().enumerate() {
+                #[cfg(not(feature = "test-hooks"))]
+                let _ = idx;
+                #[cfg(feature = "test-hooks")]
+                if self.split_fail_after_atom == Some(idx) {
+                    return Err(Error::Message("injected split failure".into()));
+                }
+                prepared.push(self.stage_split_note(
+                    SplitStage {
+                        original: &original,
+                        namespace: &namespace,
+                        origin,
+                        title,
+                        body,
+                        summary,
+                        purpose,
+                        supersedes: None,
+                        expected_hash: original_hash.clone(),
+                    },
+                    &staging_dir,
+                    trust,
+                    belief,
+                )?);
+            }
+            #[cfg(feature = "test-hooks")]
+            if self.split_fail_after_atom == Some(prepared.len()) {
                 return Err(Error::Message("injected split failure".into()));
             }
-            prepared.push(self.stage_split_note(SplitStage {
-                principal,
-                original: &original,
-                namespace: &namespace,
-                origin,
-                title,
-                body,
-                summary,
-                purpose,
-                supersedes: None,
-                expected_hash: original_hash.clone(),
-            })?);
-        }
-        if self.split_fail_after_atom == Some(prepared.len()) {
-            return Err(Error::Message("injected split failure".into()));
-        }
-        let atom_ids: Vec<String> = prepared.iter().map(|item| item.id.clone()).collect();
-        let successor = self.stage_split_note(SplitStage {
-            principal,
-            original: &original,
-            namespace: &namespace,
-            origin,
-            title: format!("{} (split)", original.title()),
-            body: format!("Split into atomic facts: {}", atom_ids.join(", ")),
-            summary: Some(format!("{} atomic facts", atom_ids.len())),
-            purpose,
-            supersedes: Some(id.to_string()),
-            expected_hash: original_hash.clone(),
-        })?;
+            let atom_ids: Vec<String> = prepared.iter().map(|item| item.id.clone()).collect();
+            let successor = self.stage_split_note(
+                SplitStage {
+                    original: &original,
+                    namespace: &namespace,
+                    origin,
+                    title: successor_title,
+                    body: format!("Split into atomic facts: {}", atom_ids.join(", ")),
+                    summary: Some(format!("{} atomic facts", atom_ids.len())),
+                    purpose,
+                    supersedes: Some(id.to_string()),
+                    expected_hash: original_hash.clone(),
+                },
+                &staging_dir,
+                successor_trust,
+                successor_belief,
+            )?;
+            let mut manifest = HashMap::new();
+            for item in prepared.iter().chain(std::iter::once(&successor)) {
+                manifest.insert(item.staged_name.clone(), item.dest_relative.clone());
+            }
+            fs::write(
+                staging_dir.join("manifest.json"),
+                serde_json::to_vec(&manifest)?,
+            )?;
+            Ok((prepared, successor, atom_ids))
+        })();
+        let (prepared, successor, atom_ids) = match staged {
+            Ok(value) => value,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(err);
+            }
+        };
 
-        self.index.with_immediate(|index| {
+        let commit = self.index.with_immediate(|index| {
             for item in prepared.iter().chain(std::iter::once(&successor)) {
                 index.upsert_note(&item.indexed)?;
+                index.enqueue_outbox(&crate::index::OutboxEvent {
+                    event_id: item.id.clone(),
+                    ts: item.valid_from.clone(),
+                    op: if item.supersedes.is_some() {
+                        "supersede".into()
+                    } else {
+                        "write".into()
+                    },
+                    id: item.id.clone(),
+                    namespace: namespace.clone(),
+                    client_id: principal.client_id.clone(),
+                    trust_level: item.trust.as_str().to_string(),
+                    content_hash: item.hash.clone(),
+                    rule_ids: Vec::new(),
+                })?;
             }
             index.set_superseded_at(id, &successor.valid_from)?;
             Ok(())
-        })?;
+        });
+        if let Err(err) = commit {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
         if let Ok(ns) = self.ns_indexes.ensure(&namespace) {
             ns.with_immediate(|index| {
                 for item in prepared.iter().chain(std::iter::once(&successor)) {
@@ -2370,21 +2530,14 @@ impl MemoryStore {
             })?;
         }
         for item in prepared.iter().chain(std::iter::once(&successor)) {
-            self.audit.append(crate::audit::AuditAppend {
-                ts: &item.valid_from,
-                op: if item.supersedes.is_some() {
-                    "supersede"
-                } else {
-                    "write"
-                },
-                id: &item.id,
-                namespace: &namespace,
-                client_id: &principal.client_id,
-                trust_level: item.trust,
-                content_hash: &item.hash,
-                rule_ids: &[],
-            })?;
+            let dest = self.config.vault_root.join(&item.dest_relative);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::rename(staging_dir.join(&item.staged_name), &dest)?;
         }
+        let _ = fs::remove_dir_all(&staging_dir);
+        self.flush_audit_outbox()?;
         let still = self.load_note_by_id(id)?;
         if still.body != original_body {
             return Err(Error::Message(
@@ -2399,7 +2552,65 @@ impl MemoryStore {
         }))
     }
 
-    fn stage_split_note(&self, stage: SplitStage<'_>) -> Result<StagedNote> {
+    fn evaluate_split_write(
+        &self,
+        principal: &Principal,
+        origin: OriginKind,
+        namespace: &str,
+        title: &str,
+        body: &str,
+        tags: &[String],
+    ) -> Result<(TrustLevel, BeliefState)> {
+        let report = scan_text(&format!("{title}\n{body}"), self.guard_mode);
+        if report.has_secrets() && self.guard_mode == GuardMode::Reject {
+            return Err(Error::GuardRejected {
+                rule_ids: report.secret_rule_ids(),
+            });
+        }
+        let injection = report.has_heuristics();
+        let mut trust = assign_trust(origin, principal, true, injection);
+        let owner = principal_is_owner(principal);
+        let score_anomaly = !owner && origin != OriginKind::Owner;
+        if score_anomaly {
+            let baseline = self.baselines.get(namespace).cloned().unwrap_or_default();
+            let features = EntryFeatures::from_note(
+                title,
+                body,
+                tags,
+                origin,
+                None,
+                taint_for_origin(origin),
+                &baseline.entities,
+            );
+            let scored = crate::guard::anomaly::score_entry(
+                &features,
+                &baseline,
+                self.policy.anomaly_threshold,
+            );
+            if scored.flagged {
+                trust = TrustLevel::Quarantined;
+            }
+        }
+        let quarantine_first = self.policy.quarantine_first(namespace)
+            && !owner
+            && !principal.has(Capability::Promote);
+        let belief = if trust == TrustLevel::Quarantined {
+            BeliefState::Quarantined
+        } else if principal.role == Role::Agent || quarantine_first {
+            BeliefState::Proposed
+        } else {
+            BeliefState::Active
+        };
+        Ok((trust, belief))
+    }
+
+    fn stage_split_note(
+        &self,
+        stage: SplitStage<'_>,
+        staging_dir: &Path,
+        trust: TrustLevel,
+        belief: BeliefState,
+    ) -> Result<StagedNote> {
         if let Some(prev) = &stage.supersedes {
             let previous = self.load_note_by_id(prev)?;
             let actual = previous.get_str("hash").unwrap_or(previous.content_hash()?);
@@ -2413,7 +2624,6 @@ impl MemoryStore {
         }
         let id = Ulid::generate().to_string();
         let now = now_rfc3339();
-        let trust = crate::policy::assign_trust(stage.origin, stage.principal, true, false);
         let mut note = Note {
             path: None,
             has_frontmatter: true,
@@ -2426,7 +2636,7 @@ impl MemoryStore {
         note.set_tags(&stage.original.tags());
         note.set_str("trust_level", trust.as_str());
         note.set_str("origin_kind", stage.origin.as_str());
-        note.set_str("belief_state", BeliefState::Active.as_str());
+        note.set_str("belief_state", belief.as_str());
         note.set_str("valid_from", now.clone());
         note.set_str("recorded_at", now.clone());
         note.set_list("derived_from", &[stage.original.id().unwrap_or_default()]);
@@ -2453,7 +2663,11 @@ impl MemoryStore {
             1,
         )?;
         let relative = note_relative_path(stage.namespace, &filename)?;
-        write_note(&self.config.vault_root, &relative, &note)?;
+        let staged_name = filename.clone();
+        let staged_rel = Path::new(".staging")
+            .join(staging_dir.file_name().unwrap_or_default())
+            .join(&staged_name);
+        write_note(&self.config.vault_root, &staged_rel, &note)?;
         let indexed = indexed_from_note(&note, &relative.to_string_lossy(), &id)?;
         Ok(StagedNote {
             id,
@@ -2461,6 +2675,8 @@ impl MemoryStore {
             trust,
             valid_from: now,
             supersedes: stage.supersedes,
+            staged_name,
+            dest_relative: relative.to_string_lossy().to_string(),
             indexed,
         })
     }
@@ -2508,6 +2724,9 @@ impl MemoryStore {
             let Ok(relative) = path.strip_prefix(&self.config.vault_root) else {
                 continue;
             };
+            if is_staging_relative(relative) {
+                continue;
+            }
             let rel = relative.to_string_lossy().to_string();
             if indexed_paths.contains(&rel) {
                 continue;
@@ -2855,6 +3074,9 @@ impl MemoryStore {
                 continue;
             }
             if let Ok(relative) = path.strip_prefix(&self.config.vault_root) {
+                if is_staging_relative(relative) {
+                    continue;
+                }
                 if let Ok(mut note) = read_note(&self.config.vault_root, relative) {
                     if note.id().as_deref() == Some(id) {
                         self.overlay_note_trust(id, &mut note);
@@ -3295,7 +3517,6 @@ fn fallback_id(relative: &Path) -> String {
 }
 
 struct SplitStage<'a> {
-    principal: &'a Principal,
     original: &'a Note,
     namespace: &'a str,
     origin: OriginKind,
@@ -3313,6 +3534,8 @@ struct StagedNote {
     trust: TrustLevel,
     valid_from: String,
     supersedes: Option<String>,
+    staged_name: String,
+    dest_relative: String,
     indexed: crate::index::IndexedNote,
 }
 
@@ -3325,13 +3548,42 @@ struct DeltaSlice<'a> {
 }
 
 fn change_visible(principal: &Principal, entry: &crate::audit::AuditEntry) -> bool {
-    if matches!(entry.op.as_str(), "retract" | "revoke" | "supersede") {
-        return true;
-    }
     if principal.has(Capability::Promote) {
         return true;
     }
     entry.trust_level != TrustLevel::Quarantined.as_str()
+}
+
+fn is_tombstone_op(op: &str) -> bool {
+    matches!(op, "retract" | "revoke")
+}
+
+fn change_feed_visible(
+    principal: &Principal,
+    namespace: Option<&str>,
+    entry: &crate::audit::AuditEntry,
+    history: &[crate::audit::AuditEntry],
+) -> bool {
+    if !entry_visible(principal, namespace, &entry.namespace) {
+        return false;
+    }
+    if is_tombstone_op(&entry.op) {
+        return history.iter().any(|prior| {
+            prior.seq < entry.seq
+                && prior.id == entry.id
+                && entry_visible(principal, namespace, &prior.namespace)
+                && change_visible(principal, prior)
+                && !is_tombstone_op(&prior.op)
+        });
+    }
+    change_visible(principal, entry)
+}
+
+fn is_staging_relative(relative: &Path) -> bool {
+    relative
+        .components()
+        .next()
+        .is_some_and(|part| part.as_os_str() == ".staging")
 }
 
 fn full_resync_required() -> serde_json::Value {
@@ -3340,39 +3592,6 @@ fn full_resync_required() -> serde_json::Value {
         "changes": [],
         "has_more": false,
     })
-}
-
-fn encode_change_cursor(seq: u64, hash: &str) -> String {
-    let raw = format!("{seq}\n{hash}");
-    raw.as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-fn decode_change_cursor(cursor: Option<&str>) -> Result<Option<(u64, String)>> {
-    let Some(cursor) = cursor.filter(|value| !value.is_empty()) else {
-        return Ok(None);
-    };
-    if !cursor.len().is_multiple_of(2) || !cursor.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Error::Message("invalid cursor".into()));
-    }
-    let mut bytes = Vec::with_capacity(cursor.len() / 2);
-    for chunk in cursor.as_bytes().chunks(2) {
-        let hex =
-            std::str::from_utf8(chunk).map_err(|_| Error::Message("invalid cursor".into()))?;
-        bytes.push(
-            u8::from_str_radix(hex, 16).map_err(|_| Error::Message("invalid cursor".into()))?,
-        );
-    }
-    let raw = String::from_utf8(bytes).map_err(|_| Error::Message("invalid cursor".into()))?;
-    let (seq, hash) = raw
-        .split_once('\n')
-        .ok_or_else(|| Error::Message("invalid cursor".into()))?;
-    let seq = seq
-        .parse::<u64>()
-        .map_err(|_| Error::Message("invalid cursor".into()))?;
-    Ok(Some((seq, hash.to_string())))
 }
 
 fn migrate_legacy_snapshots(data_dir: &Path) -> Result<()> {

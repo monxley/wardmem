@@ -102,6 +102,19 @@ pub struct SearchHit {
     pub valid_to: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct OutboxEvent {
+    pub event_id: String,
+    pub ts: String,
+    pub op: String,
+    pub id: String,
+    pub namespace: String,
+    pub client_id: String,
+    pub trust_level: String,
+    pub content_hash: String,
+    pub rule_ids: Vec<String>,
+}
+
 pub struct Index {
     path: PathBuf,
     conn: Connection,
@@ -228,6 +241,17 @@ impl Index {
             );
             CREATE INDEX IF NOT EXISTS rules_snapshots_ns
                 ON rules_snapshots(namespace, stamp);
+            CREATE TABLE IF NOT EXISTS audit_outbox (
+                event_id TEXT PRIMARY KEY,
+                ts TEXT NOT NULL,
+                op TEXT NOT NULL,
+                id TEXT NOT NULL,
+                namespace TEXT NOT NULL,
+                client_id TEXT NOT NULL,
+                trust_level TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                rule_ids TEXT NOT NULL
+            );
             "#,
         )?;
         self.migrate_note_columns()?;
@@ -819,6 +843,60 @@ impl Index {
                 Err(err)
             }
         }
+    }
+
+    pub fn enqueue_outbox(&self, event: &OutboxEvent) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO audit_outbox
+             (event_id, ts, op, id, namespace, client_id, trust_level, content_hash, rule_ids)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                event.event_id,
+                event.ts,
+                event.op,
+                event.id,
+                event.namespace,
+                event.client_id,
+                event.trust_level,
+                event.content_hash,
+                serde_json::to_string(&event.rule_ids)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_outbox(&self) -> Result<Vec<OutboxEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT event_id, ts, op, id, namespace, client_id, trust_level, content_hash, rule_ids
+             FROM audit_outbox ORDER BY rowid",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let rule_ids: String = row.get(8)?;
+            Ok(OutboxEvent {
+                event_id: row.get(0)?,
+                ts: row.get(1)?,
+                op: row.get(2)?,
+                id: row.get(3)?,
+                namespace: row.get(4)?,
+                client_id: row.get(5)?,
+                trust_level: row.get(6)?,
+                content_hash: row.get(7)?,
+                rule_ids: serde_json::from_str(&rule_ids).unwrap_or_default(),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_outbox(&self, event_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM audit_outbox WHERE event_id=?1",
+            params![event_id],
+        )?;
+        Ok(())
     }
 
     pub fn snapshot_count(&self, namespace: &str) -> Result<u64> {

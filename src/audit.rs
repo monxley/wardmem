@@ -159,6 +159,24 @@ impl AuditLog {
         Ok(self.refresh_tail()?.seq)
     }
 
+    pub fn entry_by_hash(&self, hash: &str) -> Result<Option<AuditEntry>> {
+        let _lock = FileLock::exclusive(&self.lock_path())?;
+        let mut found = None;
+        for entry in read_all_unlocked(&self.path)? {
+            if crate::acl::constant_time_eq(hash.as_bytes(), entry.entry_hash.as_bytes()) {
+                found = Some(entry);
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn contains_event(&self, op: &str, id: &str, ts: &str, content_hash: &str) -> Result<bool> {
+        let _lock = FileLock::exclusive(&self.lock_path())?;
+        Ok(read_all_unlocked(&self.path)?.iter().any(|entry| {
+            entry.op == op && entry.id == id && entry.ts == ts && entry.content_hash == content_hash
+        }))
+    }
+
     pub fn entry_by_seq(&self, seq: u64) -> Result<Option<AuditEntry>> {
         let _lock = FileLock::exclusive(&self.lock_path())?;
         if seq == 0 {
