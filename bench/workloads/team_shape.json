@@ -1,0 +1,11 @@
+{
+  "namespaces": {
+    "davyd-rules": 0.41, "borisoff-content": 0.24, "borisoff-sales": 0.13,
+    "davyd-profile": 0.11, "davyd-metrics": 0.05, "davyd-knowledge": 0.03, "team-rnd": 0.03
+  },
+  "operations": {
+    "memory_search": 55, "active_rules_digest": 15, "memory_get": 12,
+    "changes_since": 5, "memory_write": 10, "memory_propose": 2, "memory_verify": 1
+  },
+  "sizes": [[0, 320], [0.5, 2500], [0.9, 7300], [0.99, 16600], [1, 25600]]
+}
