@@ -1,19 +1,17 @@
 //! Active-rule digest, delta sync, and the hard-rule core.
 //!
 //! `rules_version` is a BLAKE3 digest of an ordered slice, not a sequence
-//! number. Delta sync therefore stores a version→membership snapshot (plus the
-//! audit watermark observed when that version was issued) and diffs membership
-//! by id and content hash. A client that applies the delta cannot keep a
-//! superseded, retracted, or revoked rule: those ids leave the current slice
-//! and are listed explicitly.
+//! number. Delta sync therefore stores a version→membership snapshot and diffs
+//! membership by id plus the hashed tuple (hash, trust, priority, pinned). A
+//! client that applies the delta cannot keep a superseded, retracted, or
+//! revoked rule: those ids leave the current slice and are listed explicitly.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::acl::constant_time_eq;
 use crate::engine::estimate_tokens;
 use crate::error::{Error, Result};
 use crate::index::IndexedNote;
@@ -25,7 +23,7 @@ pub const CORE_TOKEN_BUDGET: usize = 1500;
 /// Marker appended when a hard-rule summary is shortened to stay inside budget.
 pub const CORE_TRUNCATION_MARKER: &str = " [truncated]";
 
-const SNAPSHOT_KEEP: usize = 64;
+pub const SNAPSHOT_KEEP_PER_NAMESPACE: usize = 64;
 
 #[derive(Debug, Clone, Default)]
 pub struct DigestRequest<'a> {
@@ -38,12 +36,35 @@ pub struct DigestRequest<'a> {
     /// Reserved for a later size-cap pager. Accepted so clients can round-trip
     /// `next_cursor` once that hotfix lands; ignored until then.
     pub cursor: Option<&'a str>,
+    pub epoch: Option<&'a str>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RuleMember {
     pub id: String,
     pub hash: String,
+    pub trust_level: String,
+    pub priority: i64,
+    pub pinned: bool,
+}
+
+impl RuleMember {
+    pub fn from_note(note: &IndexedNote, priority: i64) -> Self {
+        Self {
+            id: note.id.clone(),
+            hash: note.hash.clone(),
+            trust_level: note.trust_level.as_str().to_string(),
+            priority,
+            pinned: note.pinned,
+        }
+    }
+
+    pub fn matches(&self, note: &IndexedNote, priority: i64) -> bool {
+        self.hash == note.hash
+            && self.trust_level == note.trust_level.as_str()
+            && self.priority == priority
+            && self.pinned == note.pinned
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,49 +72,12 @@ pub struct VersionSnapshot {
     pub namespace: String,
     pub min_trust: String,
     pub limit: usize,
-    pub watermark: u64,
+    pub mode: String,
     pub members: Vec<RuleMember>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct SnapshotFile {
-    versions: BTreeMap<String, VersionSnapshot>,
-}
-
-pub fn snapshot_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("rules_versions.json")
-}
-
-pub fn load_snapshots(data_dir: &Path) -> Result<BTreeMap<String, VersionSnapshot>> {
-    let path = snapshot_path(data_dir);
-    if !path.exists() {
-        return Ok(BTreeMap::new());
-    }
-    let raw = fs::read_to_string(path)?;
-    if raw.trim().is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let file: SnapshotFile = serde_json::from_str(&raw)?;
-    Ok(file.versions)
-}
-
-pub fn store_snapshot(data_dir: &Path, version: &str, snapshot: VersionSnapshot) -> Result<()> {
-    let mut versions = load_snapshots(data_dir)?;
-    versions.insert(version.to_string(), snapshot);
-    if versions.len() > SNAPSHOT_KEEP {
-        let drop = versions.len() - SNAPSHOT_KEEP;
-        let keys: Vec<String> = versions.keys().take(drop).cloned().collect();
-        for key in keys {
-            versions.remove(&key);
-        }
-    }
-    let path = snapshot_path(data_dir);
-    fs::write(
-        &path,
-        serde_json::to_vec_pretty(&SnapshotFile { versions })?,
-    )?;
-    crate::fsutil::set_private(&path)?;
-    Ok(())
+pub fn versions_equal(left: &str, right: &str) -> bool {
+    constant_time_eq(left.as_bytes(), right.as_bytes())
 }
 
 pub fn rule_priority(note: &IndexedNote) -> i64 {
@@ -147,8 +131,22 @@ pub fn rule_json(namespace: &str, note: &IndexedNote, priority: i64) -> Value {
     })
 }
 
-pub fn hash_slice(namespace: &str, notes: &[(IndexedNote, i64)]) -> String {
+fn hash_field(hasher: &mut blake3::Hasher, field: &str) {
+    hasher.update(&(field.len() as u64).to_le_bytes());
+    hasher.update(field.as_bytes());
+}
+
+pub fn hash_slice(
+    namespace: &str,
+    min_trust: &str,
+    limit: usize,
+    mode: &str,
+    notes: &[(IndexedNote, i64)],
+) -> String {
     let mut hasher = blake3::Hasher::new_derive_key("wardmem.active_rules_digest.v1");
+    for field in [namespace, min_trust, &limit.to_string(), mode] {
+        hash_field(&mut hasher, field);
+    }
     for (n, priority) in notes {
         for field in [
             namespace,
@@ -157,9 +155,28 @@ pub fn hash_slice(namespace: &str, notes: &[(IndexedNote, i64)]) -> String {
             &priority.to_string(),
             n.recorded_at.as_deref().unwrap_or_default(),
             n.trust_level.as_str(),
+            if n.pinned { "1" } else { "0" },
         ] {
-            hasher.update(&(field.len() as u64).to_le_bytes());
-            hasher.update(field.as_bytes());
+            hash_field(&mut hasher, field);
+        }
+    }
+    format!("blake3:{}", hasher.finalize().to_hex())
+}
+
+pub fn hash_core(namespace: &str, min_trust: &str, rules: &[CoreRule]) -> String {
+    let mut hasher = blake3::Hasher::new_derive_key("wardmem.active_rules_digest.v1");
+    for field in [namespace, min_trust, "core"] {
+        hash_field(&mut hasher, field);
+    }
+    for rule in rules {
+        for field in [
+            namespace,
+            rule.id.as_str(),
+            rule.hash.as_str(),
+            rule.title.as_str(),
+            rule.summary.as_str(),
+        ] {
+            hash_field(&mut hasher, field);
         }
     }
     format!("blake3:{}", hasher.finalize().to_hex())
@@ -209,16 +226,15 @@ pub fn build_delta(
     namespace: &str,
     since_version: &str,
     rules_version: &str,
-    watermark: u64,
     previous: &VersionSnapshot,
     current: &[(IndexedNote, i64)],
     removals: &HashMap<String, RemovalKind>,
 ) -> Value {
     let current_ids: HashSet<&str> = current.iter().map(|(n, _)| n.id.as_str()).collect();
-    let previous_map: HashMap<&str, &str> = previous
+    let previous_map: HashMap<&str, &RuleMember> = previous
         .members
         .iter()
-        .map(|m| (m.id.as_str(), m.hash.as_str()))
+        .map(|m| (m.id.as_str(), m))
         .collect();
 
     let mut added = Vec::new();
@@ -226,7 +242,7 @@ pub fn build_delta(
     for (note, priority) in current {
         match previous_map.get(note.id.as_str()) {
             None => added.push(rule_json(namespace, note, *priority)),
-            Some(old_hash) if *old_hash != note.hash => {
+            Some(previous) if !previous.matches(note, *priority) => {
                 changed.push(rule_json(namespace, note, *priority));
             }
             Some(_) => {}
@@ -257,8 +273,6 @@ pub fn build_delta(
         "namespace": namespace,
         "since_version": since_version,
         "rules_version": rules_version,
-        "watermark": watermark,
-        "previous_watermark": previous.watermark,
         "added": added,
         "changed": changed,
         "superseded": superseded,
@@ -460,6 +474,17 @@ mod tests {
     fn split_keeps_paragraphs_as_atomic_facts() {
         let facts = split_atomic_facts("# Title\n\nFirst fact.\n\nSecond fact.\n");
         assert_eq!(facts, vec!["First fact.", "Second fact."]);
+    }
+
+    #[test]
+    fn empty_slice_versions_include_namespace_and_limit() {
+        let a = hash_slice("alpha", "agent_draft", 50, "full", &[]);
+        let b = hash_slice("beta", "agent_draft", 50, "full", &[]);
+        let c = hash_slice("alpha", "agent_draft", 10, "full", &[]);
+        let d = hash_slice("alpha", "verified", 50, "full", &[]);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, d);
     }
 
     #[test]

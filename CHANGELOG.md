@@ -8,6 +8,8 @@
 - Add optional note `summary` and `split_note` to break a long note into atomic facts without rewriting history.
 - Hint default stdio Agents to pass `--stdio-namespace` or a token when a digest is empty or the namespace is hidden.
 - Document the startup pattern in `docs/TOKEN_ECONOMY.md`. Measure with `scripts/token_economy.py`.
+- Keep digest snapshots per namespace, omit global audit watermarks from deltas, rate-limit External Agent digest reads, and emit audit events for implicit belief revisions.
+- Hide quarantined `changes_since` rows from roles without promote, return `full_resync_required` after epoch or cursor skew, and make MCP authorization errors uniformly `unauthorized`.
 
 ## [0.7.1] - 2027-01-02
 

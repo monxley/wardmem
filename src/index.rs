@@ -220,6 +220,14 @@ impl Index {
                 namespace TEXT PRIMARY KEY,
                 payload TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS rules_snapshots (
+                version TEXT PRIMARY KEY,
+                namespace TEXT NOT NULL,
+                stamp INTEGER NOT NULL,
+                payload TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS rules_snapshots_ns
+                ON rules_snapshots(namespace, stamp);
             "#,
         )?;
         self.migrate_note_columns()?;
@@ -285,7 +293,7 @@ impl Index {
             "DELETE FROM notes; DELETE FROM notes_fts; DELETE FROM links;
              DELETE FROM vectors; DELETE FROM accesses; DELETE FROM derived;
              DELETE FROM beliefs; DELETE FROM write_labels;
-             DELETE FROM anomaly_baselines;",
+             DELETE FROM anomaly_baselines; DELETE FROM rules_snapshots;",
         )?;
         Ok(())
     }
@@ -725,6 +733,88 @@ impl Index {
             out.insert(ns, payload);
         }
         Ok(out)
+    }
+
+    pub fn with_immediate<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        match f(self) {
+            Ok(value) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(value)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn snapshot_exists(&self, version: &str) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM rules_snapshots WHERE version=?1",
+                params![version],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn load_snapshot(&self, version: &str) -> Result<Option<crate::digest::VersionSnapshot>> {
+        let payload: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload FROM rules_snapshots WHERE version=?1",
+                params![version],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match payload {
+            Some(raw) => Ok(serde_json::from_str(&raw).ok()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn store_snapshot(
+        &self,
+        version: &str,
+        snapshot: &crate::digest::VersionSnapshot,
+    ) -> Result<()> {
+        if self.snapshot_exists(version)? {
+            return Ok(());
+        }
+        let stamp: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(stamp), 0) + 1 FROM rules_snapshots WHERE namespace=?1",
+            params![snapshot.namespace],
+            |row| row.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO rules_snapshots (version, namespace, stamp, payload) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                version,
+                snapshot.namespace,
+                stamp,
+                serde_json::to_string(snapshot)?
+            ],
+        )?;
+        let keep = crate::digest::SNAPSHOT_KEEP_PER_NAMESPACE as i64;
+        self.conn.execute(
+            "DELETE FROM rules_snapshots WHERE namespace=?1 AND stamp <= (
+                SELECT COALESCE(MAX(stamp), 0) - ?2 FROM rules_snapshots WHERE namespace=?1
+            )",
+            params![snapshot.namespace, keep],
+        )?;
+        Ok(())
+    }
+
+    pub fn snapshot_count(&self, namespace: &str) -> Result<u64> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM rules_snapshots WHERE namespace=?1",
+            params![namespace],
+            |row| row.get(0),
+        )?;
+        Ok(count as u64)
     }
 
     pub fn access_count(&self, id: &str) -> Result<u64> {

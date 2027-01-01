@@ -22,8 +22,8 @@ tokenizer.
    Keep every returned hard rule in context.
 2. Call `memory_pack` with the task query and a token budget. Hard-core rules
    are inserted first and are never evicted.
-3. Store `rules_version` from the digest (full or core; both report the slice
-   version).
+3. Store `rules_version` from the digest. Full and core modes use separate
+   versions over exactly what they return.
 4. On the next start, call `active_rules_digest` with `if_version` set to the
    stored value. If the response is `{"not_modified": true, "rules_version": ...}`,
    reuse the cached rules and skip bodies.
@@ -45,11 +45,15 @@ Old clients that omit the new parameters still receive the legacy digest:
 (`wardmem.active_rules_digest.v1`). It is not a sequence number, so the server
 cannot subtract versions arithmetically.
 
-When a digest is issued, the server stores a snapshot:
+When a digest is issued, the server stores a per-namespace snapshot:
 
-- the slice membership (`id` + content `hash`)
-- `namespace`, `min_trust`, and `limit`
-- the audit watermark (`seq`) observed at issue time
+- the slice membership (`id`, content `hash`, trust, priority, pinned)
+- `namespace`, `min_trust`, `limit`, and mode
+
+The version hash starts with that header, so an empty slice is unique per
+namespace, trust floor, and limit. Snapshots live in SQLite and evict FIFO
+inside one namespace only. Delta responses do not include a global audit
+watermark.
 
 `since_version` looks up that snapshot and recomputes the current slice with
 the same filters. The delta is a membership diff:

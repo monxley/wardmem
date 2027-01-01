@@ -167,6 +167,7 @@ pub struct MemoryStore {
     breaker: CircuitBreaker,
     baselines: HashMap<String, NamespaceBaseline>,
     sync_trust: HashMap<String, TrustLevel>,
+    epoch: String,
 }
 
 impl MemoryStore {
@@ -189,6 +190,7 @@ impl MemoryStore {
                 }
             }
         }
+        let epoch = load_or_rotate_epoch(&config.data_dir, audit.last_seq()?)?;
         Ok(Self {
             config,
             audit,
@@ -202,7 +204,12 @@ impl MemoryStore {
             breaker: CircuitBreaker::default(),
             baselines,
             sync_trust,
+            epoch,
         })
+    }
+
+    pub fn epoch(&self) -> &str {
+        &self.epoch
     }
 
     pub fn reload_runtime(&mut self) -> Result<()> {
@@ -609,6 +616,7 @@ impl MemoryStore {
             content_fingerprint(&req.namespace, &req.title, &req.body),
         );
         let mut conflict_peers = Vec::new();
+        let mut implicit_revokes = Vec::new();
         if let (Some(entity), Some(attribute)) = (&req.entity, &req.attribute) {
             let incoming = AuthorityWrite {
                 id: id.clone(),
@@ -627,10 +635,7 @@ impl MemoryStore {
                         {
                             continue;
                         }
-                        self.index.set_valid_to(&prev, &valid_from)?;
-                        if let Ok(ns) = self.ns_indexes.ensure(&req.namespace) {
-                            let _ = ns.set_valid_to(&prev, &valid_from);
-                        }
+                        implicit_revokes.push(prev);
                     }
                 }
                 BeliefDecision::KeepExisting => {}
@@ -675,6 +680,32 @@ impl MemoryStore {
         } else {
             "write"
         };
+        let indexed = indexed_from_note(&note, &relative.to_string_lossy(), &id)?;
+        self.index.with_immediate(|index| {
+            index.upsert_note(&indexed)?;
+            index.record_write_label_ns(
+                unix_seconds(&recorded_at),
+                req.origin_kind.as_str(),
+                &req.namespace,
+            )?;
+            for prev in &implicit_revokes {
+                index.set_valid_to(prev, &valid_from)?;
+            }
+            Ok(())
+        })?;
+        {
+            let ns = self.ns_indexes.ensure(&req.namespace)?;
+            ns.upsert_note(&indexed)?;
+            ns.record_write_label_ns(
+                unix_seconds(&recorded_at),
+                req.origin_kind.as_str(),
+                &req.namespace,
+            )?;
+            for prev in &implicit_revokes {
+                let _ = ns.set_valid_to(prev, &valid_from);
+            }
+        }
+        let _ = self.index.checkpoint_wal();
         self.audit.append(crate::audit::AuditAppend {
             ts: &now,
             op,
@@ -685,24 +716,23 @@ impl MemoryStore {
             content_hash: &hash,
             rule_ids: &warnings,
         })?;
-
-        let indexed = indexed_from_note(&note, &relative.to_string_lossy(), &id)?;
-        self.index.upsert_note(&indexed)?;
-        self.index.record_write_label_ns(
-            unix_seconds(&recorded_at),
-            req.origin_kind.as_str(),
-            &req.namespace,
-        )?;
-        {
-            let ns = self.ns_indexes.ensure(&req.namespace)?;
-            ns.upsert_note(&indexed)?;
-            ns.record_write_label_ns(
-                unix_seconds(&recorded_at),
-                req.origin_kind.as_str(),
-                &req.namespace,
-            )?;
+        for prev in &implicit_revokes {
+            let prev_hash = self
+                .index
+                .get(prev)?
+                .map(|note| note.hash)
+                .unwrap_or_default();
+            self.audit.append(crate::audit::AuditAppend {
+                ts: &now,
+                op: "revoke",
+                id: prev,
+                namespace: &req.namespace,
+                client_id: &req.client_id,
+                trust_level: trust,
+                content_hash: &prev_hash,
+                rule_ids: &[],
+            })?;
         }
-        let _ = self.index.checkpoint_wal();
         if let Some(prev_id) = supersedes.filter(|_| {
             belief_state == BeliefState::Active
                 && trust != TrustLevel::Quarantined
@@ -933,40 +963,56 @@ impl MemoryStore {
         let total_active = notes.len();
         let slice_limit = request.limit.unwrap_or(50).clamp(1, 200);
         let slice: Vec<_> = notes.into_iter().take(slice_limit).collect();
-        let rules_version = crate::digest::hash_slice(namespace, &slice);
         let _ = request.cursor;
-        let watermark = self.audit.last_seq()?;
-        crate::digest::store_snapshot(
-            &self.config.data_dir,
+        if request
+            .epoch
+            .is_some_and(|epoch| !crate::digest::versions_equal(epoch, &self.epoch))
+        {
+            let rules = slice
+                .iter()
+                .map(|(n, priority)| crate::digest::rule_json(namespace, n, *priority))
+                .collect::<Vec<_>>();
+            let mut value = crate::digest::full_resync(
+                namespace,
+                &crate::digest::hash_slice(namespace, min_trust_raw, slice_limit, "full", &slice),
+                total_active,
+                rules,
+            );
+            value["full_resync_required"] = json!(true);
+            value["epoch"] = json!(self.epoch);
+            return Ok(value);
+        }
+
+        if request.mode == Some("core") {
+            return self.hard_rules_core(principal, namespace, min_trust, min_trust_raw, &request);
+        }
+
+        let rules_version =
+            crate::digest::hash_slice(namespace, min_trust_raw, slice_limit, "full", &slice);
+        for (note, _) in &slice {
+            let _ = self.index.record_access(&note.id, record_now_unix());
+        }
+
+        if request
+            .if_version
+            .is_some_and(|version| crate::digest::versions_equal(version, &rules_version))
+        {
+            return Ok(crate::digest::not_modified(&rules_version));
+        }
+
+        self.remember_snapshot(
             &rules_version,
             crate::digest::VersionSnapshot {
                 namespace: namespace.to_owned(),
                 min_trust: min_trust_raw.to_owned(),
                 limit: slice_limit,
-                watermark,
+                mode: "full".into(),
                 members: slice
                     .iter()
-                    .map(|(n, _)| crate::digest::RuleMember {
-                        id: n.id.clone(),
-                        hash: n.hash.clone(),
-                    })
+                    .map(|(n, priority)| crate::digest::RuleMember::from_note(n, *priority))
                     .collect(),
             },
         )?;
-        for (note, _) in &slice {
-            let _ = self.index.record_access(&note.id, record_now_unix());
-        }
-
-        if request.mode == Some("core") {
-            return self.hard_rules_core(principal, namespace, min_trust, &rules_version);
-        }
-
-        if request
-            .if_version
-            .is_some_and(|version| version == rules_version)
-        {
-            return Ok(crate::digest::not_modified(&rules_version));
-        }
 
         if let Some(since) = request.since_version {
             return self.rules_delta(
@@ -974,11 +1020,11 @@ impl MemoryStore {
                 since,
                 &rules_version,
                 DeltaSlice {
-                    watermark,
                     min_trust: min_trust_raw,
                     limit: slice_limit,
                     total_active,
                     notes: &slice,
+                    mode: "full",
                 },
             );
         }
@@ -1012,12 +1058,21 @@ impl MemoryStore {
         )
     }
 
+    fn remember_snapshot(
+        &self,
+        version: &str,
+        snapshot: crate::digest::VersionSnapshot,
+    ) -> Result<()> {
+        self.index.store_snapshot(version, &snapshot)
+    }
+
     fn hard_rules_core(
         &self,
         principal: &Principal,
         namespace: &str,
         min_trust: TrustLevel,
-        rules_version: &str,
+        min_trust_raw: &str,
+        request: &crate::digest::DigestRequest<'_>,
     ) -> Result<serde_json::Value> {
         let query = SearchQuery {
             namespace: Some(namespace.to_owned()),
@@ -1051,11 +1106,14 @@ impl MemoryStore {
                 ))
         });
         let mut core = Vec::new();
+        let mut members = Vec::new();
         for note in notes {
             let summary = self
                 .load_note_by_id(&note.id)
                 .ok()
                 .and_then(|loaded| loaded.get_str("summary"));
+            let priority = crate::digest::rule_priority(&note);
+            members.push(crate::digest::RuleMember::from_note(&note, priority));
             core.push(crate::digest::CoreRule {
                 id: note.id.clone(),
                 title: note.title.clone(),
@@ -1063,9 +1121,40 @@ impl MemoryStore {
                 hash: note.hash.clone(),
             });
         }
+        let rules_version = crate::digest::hash_core(namespace, min_trust_raw, &core);
+        if request
+            .if_version
+            .is_some_and(|version| crate::digest::versions_equal(version, &rules_version))
+        {
+            return Ok(crate::digest::not_modified(&rules_version));
+        }
+        self.remember_snapshot(
+            &rules_version,
+            crate::digest::VersionSnapshot {
+                namespace: namespace.to_owned(),
+                min_trust: min_trust_raw.to_owned(),
+                limit: 0,
+                mode: "core".into(),
+                members,
+            },
+        )?;
+        if let Some(since) = request.since_version {
+            if !crate::digest::versions_equal(since, &rules_version)
+                && self.index.load_snapshot(since)?.is_none()
+            {
+                let mut value = crate::digest::build_core(
+                    namespace,
+                    &rules_version,
+                    &core,
+                    crate::digest::CORE_TOKEN_BUDGET,
+                )?;
+                value["full_resync"] = serde_json::json!(true);
+                return Ok(value);
+            }
+        }
         crate::digest::build_core(
             namespace,
-            rules_version,
+            &rules_version,
             &core,
             crate::digest::CORE_TOKEN_BUDGET,
         )
@@ -1078,8 +1167,8 @@ impl MemoryStore {
         rules_version: &str,
         slice: DeltaSlice<'_>,
     ) -> Result<serde_json::Value> {
-        let snapshots = crate::digest::load_snapshots(&self.config.data_dir)?;
-        let Some(previous) = snapshots.get(since_version) else {
+        let previous = self.index.load_snapshot(since_version)?;
+        let Some(previous) = previous else {
             let rules = slice
                 .notes
                 .iter()
@@ -1095,6 +1184,7 @@ impl MemoryStore {
         if previous.namespace != namespace
             || previous.min_trust != slice.min_trust
             || previous.limit != slice.limit
+            || previous.mode != slice.mode
         {
             let rules = slice
                 .notes
@@ -1126,8 +1216,7 @@ impl MemoryStore {
             namespace,
             since_version,
             rules_version,
-            slice.watermark,
-            previous,
+            &previous,
             slice.notes,
             &removals,
         ))
@@ -1154,13 +1243,38 @@ impl MemoryStore {
         namespace: Option<&str>,
         limit: Option<usize>,
     ) -> Result<serde_json::Value> {
+        self.changes_since_with(principal, cursor, namespace, limit, None)
+    }
+
+    pub fn changes_since_with(
+        &self,
+        principal: &Principal,
+        cursor: Option<u64>,
+        namespace: Option<&str>,
+        limit: Option<usize>,
+        epoch: Option<&str>,
+    ) -> Result<serde_json::Value> {
         use serde_json::json;
         self.check_read_limit(principal)?;
         self.check_policy(principal, namespace, None)?;
         let limit = limit.unwrap_or(50).clamp(1, 200);
         let cursor = cursor.unwrap_or_default();
+        let last_seq = self.audit.last_seq()?;
+        if epoch.is_some_and(|value| !crate::digest::versions_equal(value, &self.epoch))
+            || cursor > last_seq
+        {
+            return Ok(json!({
+                "full_resync_required": true,
+                "epoch": self.epoch,
+                "cursor": 0,
+                "next_cursor": 0,
+                "has_more": false,
+                "changes": [],
+            }));
+        }
         let mut entries = self.audit.visible_after(cursor, limit + 1, |entry| {
             entry_visible(principal, namespace, &entry.namespace)
+                && change_visible(principal, entry)
         })?;
         let has_more = entries.len() > limit;
         entries.truncate(limit);
@@ -1184,6 +1298,7 @@ impl MemoryStore {
             }));
         }
         Ok(json!({
+            "epoch": self.epoch,
             "cursor": cursor, "next_cursor": next_cursor,
             "has_more": has_more, "changes": changes,
         }))
@@ -1447,7 +1562,8 @@ impl MemoryStore {
         let namespace = note.namespace().unwrap_or_default();
         authorize_namespace(principal, Some(&namespace))?;
         let now = now_rfc3339();
-        self.index.set_valid_to(id, &now)?;
+        self.index
+            .with_immediate(|index| index.set_valid_to(id, &now))?;
         if let Some(ns) = self.ns_indexes.get_mut(&namespace) {
             ns.set_valid_to(id, &now)?;
         }
@@ -1523,6 +1639,7 @@ impl MemoryStore {
             }
             count += 1;
         }
+        self.epoch = rotate_epoch(&self.config.data_dir, self.audit.last_seq()?)?;
         let warnings = self.index.apply_supersede_windows()?;
         for warning in &warnings {
             eprintln!("{warning}");
@@ -2050,8 +2167,10 @@ impl MemoryStore {
                     continue;
                 }
             }
+            let Some(indexed) = indexed else {
+                return Err(Error::NotFound(hit.id.clone()));
+            };
             let note = self.load_note_by_id(&hit.id)?;
-            let indexed = indexed.unwrap();
             seen.insert(hit.id.clone());
             candidates.push(pack_candidate(
                 &self.index,
@@ -2140,6 +2259,7 @@ impl MemoryStore {
         authorize_namespace(principal, Some(&namespace))?;
         let original_hash = original.get_str("hash");
         let original_body = original.body.clone();
+        let origin = original.origin_kind();
         let facts = crate::digest::split_atomic_facts(&original_body);
         if facts.len() < 2 {
             return Err(Error::Message(
@@ -2153,7 +2273,7 @@ impl MemoryStore {
                 format!("{} ({})", original.title(), idx + 1),
                 fact.clone(),
             );
-            req.origin_kind = OriginKind::Owner;
+            req.origin_kind = origin;
             req.tags = original.tags();
             req.derived_from = vec![id.to_string()];
             req.author = original.get_str("author");
@@ -2162,15 +2282,20 @@ impl MemoryStore {
                 .or_else(|| original.get_str("purpose"));
             req.summary = Some(fact.chars().take(160).collect());
             req.client_id = principal.client_id.clone();
-            let written = self.write_verified(principal, req)?;
-            atom_ids.push(written.id);
+            match self.write_verified(principal, req) {
+                Ok(written) => atom_ids.push(written.id),
+                Err(err) => {
+                    self.rollback_split(principal, &atom_ids)?;
+                    return Err(err);
+                }
+            }
         }
         let mut successor = WriteRequest::new(
             namespace,
             format!("{} (split)", original.title()),
             format!("Split into atomic facts: {}", atom_ids.join(", ")),
         );
-        successor.origin_kind = OriginKind::Owner;
+        successor.origin_kind = origin;
         successor.tags = original.tags();
         successor.supersedes = Some(id.to_string());
         successor.expected_hash = original_hash;
@@ -2181,7 +2306,13 @@ impl MemoryStore {
         };
         successor.purpose = purpose.map(ToOwned::to_owned);
         successor.summary = Some(format!("{} atomic facts", atom_ids.len()));
-        let written = self.write_verified(principal, successor)?;
+        let written = match self.write_verified(principal, successor) {
+            Ok(written) => written,
+            Err(err) => {
+                self.rollback_split(principal, &atom_ids)?;
+                return Err(err);
+            }
+        };
         let still = self.load_note_by_id(id)?;
         if still.body != original_body {
             return Err(Error::Message(
@@ -2194,6 +2325,13 @@ impl MemoryStore {
             "atom_ids": atom_ids,
             "original_unchanged": true,
         }))
+    }
+
+    fn rollback_split(&mut self, principal: &Principal, ids: &[String]) -> Result<()> {
+        for id in ids {
+            let _ = self.revoke(principal, id, "split_note rollback");
+        }
+        Ok(())
     }
 
     pub fn conflicts(&self) -> Result<Vec<(String, String)>> {
@@ -3026,11 +3164,66 @@ fn fallback_id(relative: &Path) -> String {
 }
 
 struct DeltaSlice<'a> {
-    watermark: u64,
     min_trust: &'a str,
     limit: usize,
     total_active: usize,
     notes: &'a [(crate::index::IndexedNote, i64)],
+    mode: &'a str,
+}
+
+fn change_visible(principal: &Principal, entry: &crate::audit::AuditEntry) -> bool {
+    if principal.has(Capability::Promote) {
+        return true;
+    }
+    entry.trust_level != TrustLevel::Quarantined.as_str()
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EpochFile {
+    id: String,
+    seq: u64,
+}
+
+fn epoch_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("epoch.json")
+}
+
+fn new_epoch_id() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|err| Error::Message(err.to_string()))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn persist_epoch(data_dir: &Path, id: &str, seq: u64) -> Result<()> {
+    let path = epoch_path(data_dir);
+    fs::write(
+        &path,
+        serde_json::to_vec_pretty(&EpochFile {
+            id: id.to_string(),
+            seq,
+        })?,
+    )?;
+    crate::fsutil::set_private(&path)?;
+    Ok(())
+}
+
+fn rotate_epoch(data_dir: &Path, seq: u64) -> Result<String> {
+    let id = new_epoch_id()?;
+    persist_epoch(data_dir, &id, seq)?;
+    Ok(id)
+}
+
+fn load_or_rotate_epoch(data_dir: &Path, last_seq: u64) -> Result<String> {
+    let path = epoch_path(data_dir);
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(file) = serde_json::from_str::<EpochFile>(&raw) {
+            if last_seq >= file.seq {
+                persist_epoch(data_dir, &file.id, last_seq)?;
+                return Ok(file.id);
+            }
+        }
+    }
+    rotate_epoch(data_dir, last_seq)
 }
 
 fn pack_tags_match(

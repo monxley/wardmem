@@ -375,10 +375,7 @@ fn http_enforces_loopback_auth_headers_and_owner_only_tools() {
     for tool in ["active_rules_digest", "changes_since"] {
         let denial = alpha.call(tool, json!({"namespace":"team-b"}));
         assert_eq!(denial, alpha.call(tool, json!({"namespace":"beta"})));
-        assert!(denial["raw"]
-            .as_str()
-            .unwrap()
-            .contains("allowed_namespaces"));
+        assert_eq!(denial["raw"], "unauthorized");
     }
 
     let supersede = alpha.call(
