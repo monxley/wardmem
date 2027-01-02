@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.8.1] - 2027-01-02
+
+- `active_rules_digest` uses one `rules_version` for the full digest, the summary digest, and delta responses. A version from a normal digest is accepted by `if_version` and `since_version`.
+- `full_resync` returns the whole matching slice and pages with `next_cursor` and `truncated: true` when the default limit or the result cap cannot hold every rule.
+- `wardmem doctor` does not create a missing vault or data directory. It reports a hint and exits 2 until those directories exist.
+- `docs/MCP-PAGING.md` documents `changes_since` cursors as opaque audit entry hashes.
+- Crash recovery removes staging lock files and `split_tx_notes` rows. `split_note` updates anomaly baselines. A staged file tampered after commit is moved to `.staging-quarantine/`, and `verify` reports that quarantine. Redact mode masks a secret that was already on disk.
+- `split_note` reads the raw source note. Read masking applies only to caller-visible results. The source hash is checked before commit, and a retry after a successful split writes nothing.
+- Doctor opens the vault read-only, does not run staging recovery, and reports staging leftovers without deleting them.
+- A missing split transaction folder leaves `split_tx_notes` in place, quarantines any file that can still be found, and makes `verify` fail.
+
+### Known limitations (planned for 0.8.2)
+
+- If a split transaction directory is renamed after the commit, recovery deletes its files instead of moving them to quarantine, because the txid is taken from the directory name. The `split_tx_notes` rows remain and `verify` reports an error. Integrity is not broken, but the evidence is lost.
+- `unlink_held` does not check that the (dev, ino) of the path matches the held file descriptor before unlinking. With unique ULID txids the practical risk is low.
+
 ## [0.8.0] - 2027-01-02
 
 ### BREAKING
@@ -23,13 +39,6 @@
 - Implicit belief revisions emit `revoke` audit events. Quarantined `changes_since` rows stay hidden from roles without promote. Retract and revoke tombstones are returned only when the caller previously saw that id.
 - `split_note` stages files under `vault/.staging`, commits the index and audit outbox together, and recovers a staged file only when the staged content hash and destination match the transaction record.
 - MCP note responses omit `prev_hash`. Authorization errors stay `unauthorized`.
-
-### Known limitations / planned 0.8.1
-
-- Staging lock files and `split_tx_notes` rows are not cleaned up after crash recovery.
-- `split_note` does not update anomaly baselines (`observe`).
-- A staged file tampered after the index commit is deleted on recovery instead of being quarantined.
-- The redact test does not cover a secret that was already on disk before redact mode was enabled.
 
 ## [0.7.1] - 2027-01-02
 

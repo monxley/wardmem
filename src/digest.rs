@@ -135,6 +135,11 @@ fn hash_field(hasher: &mut blake3::Hasher, field: &str) {
     hasher.update(field.as_bytes());
 }
 
+/// Canonical page-size marker for the shared full-slice version.
+/// The digest version covers every matching rule, not one page, so full,
+/// summary, and delta responses issue the same `rules_version`.
+pub const DIGEST_VERSION_LIMIT: usize = 50;
+
 pub fn hash_slice(
     namespace: &str,
     min_trust: &str,

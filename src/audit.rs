@@ -97,6 +97,26 @@ impl AuditLog {
         Ok(log)
     }
 
+    pub fn open_readonly(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        if !path.exists() {
+            return Err(crate::error::Error::Message(format!(
+                "audit log is missing: {}",
+                path.display()
+            )));
+        }
+        let log = Self {
+            path,
+            tail: Mutex::new(TailState {
+                seq: 0,
+                head_hash: genesis_hash(),
+                offset: 0,
+            }),
+        };
+        log.refresh_tail()?;
+        Ok(log)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

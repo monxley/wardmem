@@ -92,7 +92,7 @@ fn digest_hashes_only_the_ordered_visible_slice() {
         .unwrap();
     assert_eq!(limited["total_active"], 3);
     assert_eq!(limited["count"], 1);
-    assert_ne!(limited["rules_version"], initial["rules_version"]);
+    assert_eq!(limited["rules_version"], full["rules_version"]);
     let verified = env
         .store
         .active_rules_digest(&reader(), "rules", Some("verified"), None)

@@ -21,7 +21,7 @@ Pass `fields: "summary"` to `active_rules_digest`, `memory_search`, or `memory_p
 ## Paging tokens
 
 - Digest, search, pack, and history cursors are opaque strings. Pass them back unchanged as `cursor`.
-- `changes_since` keeps its numeric audit cursor.
+- `changes_since` cursors are opaque audit entry hashes. Pass `next_cursor` back unchanged. A missing, invisible, or forged cursor returns `full_resync_required`.
 - `rules_version` on every digest page describes the whole matching slice, not the current page.
 - Do not mix pages from different `rules_version` values.
 

@@ -31,29 +31,67 @@ pub fn doctor(vault: &Path, data_dir: &Path) -> Result<DoctorReport> {
         check_mode("tokens.json", &data_dir.join("tokens.json")),
     ];
 
-    match MemoryStore::open(StoreConfig {
+    // Doctor is a diagnostic. It must not create a missing vault or data
+    // directory: the first run would otherwise fail the existence checks and
+    // the second run would look healthy only because doctor wrote the folders.
+    if !vault.exists() || !data_dir.exists() {
+        checks.push(DoctorCheck {
+            name: "open".to_string(),
+            ok: false,
+            detail: "vault or data directory is missing; create them or start wardmem serve before running doctor".to_string(),
+        });
+        return Ok(DoctorReport {
+            ok: false,
+            version: crate::version::VERSION.to_string(),
+            checks,
+        });
+    }
+
+    match MemoryStore::open_readonly(StoreConfig {
         vault_root: vault.to_path_buf(),
         data_dir: data_dir.to_path_buf(),
     }) {
-        Ok(store) => match store.verify() {
-            Ok(report) => checks.push(DoctorCheck {
-                name: "verify".to_string(),
-                ok: report.ok,
-                detail: if report.ok {
-                    format!("entries={} head={}", report.entries, report.head_hash)
-                } else {
-                    report
-                        .failure
-                        .map(|f| f.reason)
-                        .unwrap_or_else(|| "verify failed".to_string())
-                },
-            }),
-            Err(err) => checks.push(DoctorCheck {
-                name: "verify".to_string(),
-                ok: false,
-                detail: err.to_string(),
-            }),
-        },
+        Ok(store) => {
+            match store.staging_leftovers() {
+                Ok(leftovers) if !leftovers.is_empty() => checks.push(DoctorCheck {
+                    name: "staging".to_string(),
+                    ok: false,
+                    detail: format!(
+                        "staging leftovers present and were left unchanged: {}",
+                        leftovers.join(", ")
+                    ),
+                }),
+                Ok(_) => checks.push(DoctorCheck {
+                    name: "staging".to_string(),
+                    ok: true,
+                    detail: "none".to_string(),
+                }),
+                Err(err) => checks.push(DoctorCheck {
+                    name: "staging".to_string(),
+                    ok: false,
+                    detail: err.to_string(),
+                }),
+            }
+            match store.verify() {
+                Ok(report) => checks.push(DoctorCheck {
+                    name: "verify".to_string(),
+                    ok: report.ok,
+                    detail: if report.ok {
+                        format!("entries={} head={}", report.entries, report.head_hash)
+                    } else {
+                        report
+                            .failure
+                            .map(|f| f.reason)
+                            .unwrap_or_else(|| "verify failed".to_string())
+                    },
+                }),
+                Err(err) => checks.push(DoctorCheck {
+                    name: "verify".to_string(),
+                    ok: false,
+                    detail: err.to_string(),
+                }),
+            }
+        }
         Err(err) => checks.push(DoctorCheck {
             name: "open".to_string(),
             ok: false,

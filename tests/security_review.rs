@@ -201,7 +201,7 @@ fn empty_slice_versions_differ_by_namespace_and_limit() {
         .active_rules_digest(&reader(), "alpha", None, Some(10))
         .unwrap();
     assert_ne!(alpha["rules_version"], beta["rules_version"]);
-    assert_ne!(alpha["rules_version"], limited["rules_version"]);
+    assert_eq!(alpha["rules_version"], limited["rules_version"]);
 }
 
 #[test]

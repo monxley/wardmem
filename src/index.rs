@@ -139,6 +139,22 @@ impl Index {
         Ok(index)
     }
 
+    pub fn open_readonly(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        if !path.exists() {
+            return Err(crate::error::Error::Message(format!(
+                "index is missing: {}",
+                path.display()
+            )));
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        Ok(Self { path, conn })
+    }
+
     pub fn checkpoint_wal(&self) -> Result<()> {
         self.conn.pragma_update(None, "wal_checkpoint", "PASSIVE")?;
         crate::fsutil::set_private(&self.path)?;
@@ -933,6 +949,36 @@ impl Index {
         Ok(row)
     }
 
+    pub fn split_tx_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT txid FROM split_tx_notes ORDER BY txid")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn split_tx_rows(&self, txid: &str) -> Result<Vec<(String, String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, hash, path FROM split_tx_notes WHERE txid=?1")?;
+        let rows = stmt.query_map(params![txid], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn clear_split_tx(&self, txid: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM split_tx_notes WHERE txid=?1", params![txid])?;
@@ -1140,6 +1186,13 @@ pub struct NamespaceIndexes {
 }
 
 impl NamespaceIndexes {
+    pub fn empty(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            indexes: HashMap::new(),
+        }
+    }
+
     pub fn open(data_dir: impl Into<PathBuf>) -> Result<Self> {
         let data_dir = data_dir.into();
         let mut indexes = HashMap::new();
