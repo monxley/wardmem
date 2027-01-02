@@ -11,6 +11,11 @@
 - Doctor opens the vault read-only, does not run staging recovery, and reports staging leftovers without deleting them.
 - A missing split transaction folder leaves `split_tx_notes` in place, quarantines any file that can still be found, and makes `verify` fail.
 
+### Known limitations (planned for 0.8.2)
+
+- If a split transaction directory is renamed after the commit, recovery deletes its files instead of moving them to quarantine, because the txid is taken from the directory name. The `split_tx_notes` rows remain and `verify` reports an error. Integrity is not broken, but the evidence is lost.
+- `unlink_held` does not check that the (dev, ino) of the path matches the held file descriptor before unlinking. With unique ULID txids the practical risk is low.
+
 ## [0.8.0] - 2027-01-02
 
 ### BREAKING
